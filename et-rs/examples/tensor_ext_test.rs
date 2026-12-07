@@ -2,12 +2,17 @@
 //!
 //! Uploads hand-crafted input matrices in the exact hardware data formats
 //! documented in PRM Chapter 9, launches the `tensor-ext-test` kernel on all
-//! available shires, and verifies three subtests across all Minions:
+//! available shires, and verifies five subtests across all Minions:
 //!
 //! 1. **TensorFMA16A32** (fp16 GEMM): expects C = `[5.0, 0.0, 0.0, 0.0]` f32.
 //! 2. **TensorIMA8A32** (int8 GEMM): expects C = `[4, 0, 0, 0]` i32.
 //! 3. **TensorStoreFromScp** (scratchpad passthrough): output bytes match the
 //!    fp16 A input buffer exactly.
+//! 4. **TensorLoadL2Scp** (copy into the shire L2 scratchpad): the three
+//!    lines each Minion reads back from the scratchpad match its source rows.
+//! 5. **TensorLoadInterleave16** (plain fp16 B, 32-byte-aligned rows, into
+//!    the L1 scratchpad) feeding TensorFMA16A32 with BCOLS = 3: expects
+//!    `C[j] = 2.0 * B[0][j] + 3.0 * B[1][j]` for all 16 columns.
 //!
 //! # Input encoding
 //!
@@ -27,6 +32,19 @@
 //!   Results are in the FP register file as int32 bit patterns; tensor_store
 //!   writes them verbatim, so the host reads them back as `i32::from_le_bytes`.
 //!
+//! ## TensorLoadL2Scp
+//! - Source: three blocks of one line per Minion; every 64-bit word is derived
+//!   from a per-launch value, the Minion index, the row and the word index,
+//!   so that each line is distinct and differs between launches.
+//!
+//! ## TensorLoadInterleave16 (ROWS=0, then FMA16A32 with TENB=0, BCOLS=3)
+//! - B row 0: `B[0][j] = j`; B row 1: `B[1][j] = 2j + 1` (fp16, exact).
+//!   Row 0 is at offset 32 of a 64-byte-aligned buffer and row 1 at offset 96;
+//!   the 32 bytes before each row hold `1024.0_f16`, so a load that drops
+//!   address bit 5 is detected.
+//! - Expected: `C[j] = 2j + 3(2j + 1) = 8j + 3`, exact in f32. A load that
+//!   swapped the two rows would give `7j + 2`, which never coincides.
+//!
 //! # Usage
 //! ```text
 //! cargo build --target riscv64imac-unknown-none-elf --release --bin tensor-ext-test
@@ -34,16 +52,45 @@
 //! ```
 
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use et_abi::{
-    DeviceArgs, MINIONS_PER_SHIRE, TENSOR_ALIGN, TENSOR_EXT_TEST_OUT_STRIDE as OUT_STRIDE,
-    TensorExtTestArgs,
+    CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE, TENSOR_ALIGN, TENSOR_EXT_TEST_L2_ROWS as L2_ROWS,
+    TENSOR_EXT_TEST_OUT_STRIDE as OUT_STRIDE, TensorExtTestArgs,
 };
 use et_soc1::{Device, LaunchOptions};
 
 /// Byte written over the whole output buffer before launch. No subtest result
 /// consists of 0xFF bytes, so an unwritten cell fails verification.
 const SENTINEL: u8 = 0xFF;
+
+/// Byte offset in an output cell of the TensorLoadL2Scp read-back.
+const L2_OUT_OFFSET: usize = 3 * CACHE_LINE;
+/// Byte offset in an output cell of the TensorLoadInterleave16 result.
+const INTERLEAVE16_OUT_OFFSET: usize = L2_OUT_OFFSET + L2_ROWS * CACHE_LINE;
+
+/// fp16 encoding of 1024.0, written below each interleave16 B row.
+const FP16_GUARD: u16 = 0x6400;
+
+/// Returns word `word` of row `row` of Minion `minion` in the TensorLoadL2Scp
+/// source. Distinct inputs give distinct words, and the per-launch value
+/// `launch` changes every word between launches.
+fn l2_source_word(launch: u64, minion: usize, row: usize, word: usize) -> u64 {
+    let index = ((minion * L2_ROWS + row) * 8 + word) as u64;
+    launch ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Returns the fp16 encoding of a non-negative integer below 2048, all of
+/// which are exact in fp16.
+fn fp16_from_small_integer(value: u16) -> u16 {
+    assert!(value < 2048);
+    if value == 0 {
+        return 0;
+    }
+    let exponent = 15 - value.leading_zeros() as u16; // floor(log2(value))
+    let mantissa = (value << (10 - exponent)) & 0x3FF;
+    ((exponent + 15) << 10) | mantissa
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -81,7 +128,7 @@ fn run() -> et_soc1::Result<()> {
     let kernel = device.load_kernel(&elf)?;
 
     // -----------------------------------------------------------------------
-    // Output buffer: n_minions * 192 bytes, 64-byte aligned by device.alloc,
+    // Output buffer: n_minions * OUT_STRIDE bytes, 64-byte aligned by device.alloc,
     // prefilled with the sentinel.
     // -----------------------------------------------------------------------
     let out_buf = device.alloc((n_minions * OUT_STRIDE) as u64)?;
@@ -133,6 +180,48 @@ fn run() -> et_soc1::Result<()> {
     device.memcpy_h2d(&b_int8, b_int8_dev.addr)?;
 
     // -----------------------------------------------------------------------
+    // TensorLoadL2Scp source: L2_ROWS blocks of n_minions lines; row r of
+    // Minion i is line r * n_minions + i. The per-launch value comes from the
+    // clock, so that no launch can pass on data left by a previous one.
+    // -----------------------------------------------------------------------
+    let launch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x5EED);
+    let words_per_line = CACHE_LINE / size_of::<u64>();
+    let mut l2_source = vec![0u8; L2_ROWS * n_minions * CACHE_LINE];
+    for row in 0..L2_ROWS {
+        for minion in 0..n_minions {
+            for word in 0..words_per_line {
+                let offset = ((row * n_minions + minion) * words_per_line + word) * 8;
+                l2_source[offset..offset + 8]
+                    .copy_from_slice(&l2_source_word(launch, minion, row, word).to_le_bytes());
+            }
+        }
+    }
+    let l2_source_dev = device.alloc(l2_source.len() as u64)?;
+    device.memcpy_h2d(&l2_source, l2_source_dev.addr)?;
+
+    // -----------------------------------------------------------------------
+    // TensorLoadInterleave16 B: two plain fp16 rows of 16 elements, at offsets
+    // 32 and 96 of a 128-byte buffer (32-byte aligned, row stride 64). The
+    // first 32 bytes of each 64-byte line hold the 1024.0 guard value.
+    // -----------------------------------------------------------------------
+    let b_row0: [u16; 16] = std::array::from_fn(|j| fp16_from_small_integer(j as u16));
+    let b_row1: [u16; 16] = std::array::from_fn(|j| fp16_from_small_integer(2 * j as u16 + 1));
+    let mut b_fp16_rows = Vec::with_capacity(2 * CACHE_LINE);
+    for row in [b_row0, b_row1] {
+        for _ in 0..16 {
+            b_fp16_rows.extend_from_slice(&FP16_GUARD.to_le_bytes());
+        }
+        for element in row {
+            b_fp16_rows.extend_from_slice(&element.to_le_bytes());
+        }
+    }
+    let b_fp16_rows_dev = device.alloc(b_fp16_rows.len() as u64)?;
+    device.memcpy_h2d(&b_fp16_rows, b_fp16_rows_dev.addr)?;
+
+    // -----------------------------------------------------------------------
     // Launch.
     // -----------------------------------------------------------------------
     let args = TensorExtTestArgs {
@@ -142,6 +231,8 @@ fn run() -> et_soc1::Result<()> {
         a_int8: a_int8_dev.addr,
         b_int8: b_int8_dev.addr,
         n_shires: shire_extent as u64,
+        l2_source: l2_source_dev.addr,
+        b_fp16_rows: b_fp16_rows_dev.addr + 32,
     };
     let opts = LaunchOptions::new(topo.shire_mask).with_args(args.as_bytes().to_vec());
     device.launch(&kernel, &opts)?;
@@ -217,12 +308,49 @@ fn run() -> et_soc1::Result<()> {
             eprintln!("    want: {:?}", &a_fp16[..8]);
             fails += 1;
         }
+
+        // --- Subtest 4: TensorLoadL2Scp ---
+        // Row r of the read-back must equal source line r * n_minions + m.
+        for row in 0..L2_ROWS {
+            let got_offset = base + L2_OUT_OFFSET + row * CACHE_LINE;
+            let got = &host_out[got_offset..got_offset + CACHE_LINE];
+            let want_offset = (row * n_minions + m) * CACHE_LINE;
+            let want = &l2_source[want_offset..want_offset + CACHE_LINE];
+            if got != want {
+                let word = |bytes: &[u8]| u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                eprintln!(
+                    "  FAIL minion {m} TensorLoadL2Scp row {row}: first word {:#018x}, want {:#018x}",
+                    word(got),
+                    word(want)
+                );
+                fails += 1;
+            }
+        }
+
+        // --- Subtest 5: TensorLoadInterleave16 + FMA16A32 ---
+        // C[j] = 2.0 * j + 3.0 * (2j + 1) = 8j + 3, exact in f32.
+        let base5 = base + INTERLEAVE16_OUT_OFFSET;
+        let c_interleave: [f32; 16] = std::array::from_fn(|j| {
+            f32::from_le_bytes(
+                host_out[base5 + j * 4..base5 + j * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        let want_interleave: [f32; 16] = std::array::from_fn(|j| (8 * j + 3) as f32);
+        if c_interleave != want_interleave {
+            eprintln!(
+                "  FAIL minion {m} TensorLoadInterleave16: got {c_interleave:?}, \
+                 want {want_interleave:?}"
+            );
+            fails += 1;
+        }
     }
 
     if fails == 0 {
         println!(
-            "tensor_ext_test PASSED ({checked} Minions x 3 subtests: \
-             FMA16A32, IMA8A32, StoreFromScp)"
+            "tensor_ext_test PASSED ({checked} Minions x 5 subtests: \
+             FMA16A32, IMA8A32, StoreFromScp, LoadL2Scp, LoadInterleave16)"
         );
         Ok(())
     } else {

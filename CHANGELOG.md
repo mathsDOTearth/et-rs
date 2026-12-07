@@ -45,9 +45,10 @@ All notable changes to this project are documented here. The format follows
   On aifoundry3 L2 is the fastest level within a shire (median flag round
   trip 0.80 us, about 100 MB/s one way for 64 KiB).
 - **`et-k-rs`**: the `channel-bench-rs` timeout uses a saturating difference
-  of `hpmcounter3` reads. Whilst `evict_va` to L2 is in use the counter can
-  read slightly below an earlier read; the wrapping difference then ended
-  the wait at once, which earlier made invalidation to L2 appear to stall.
+  of `hpmcounter3` reads. When reads are less than 128 cycles apart, as in
+  polls that evict to L2, the counter can read below an earlier read, even
+  with the RTLMIN-6496 workaround. The wrapping difference then ended the
+  wait at once, which earlier made invalidation to L2 appear to stall.
 - **`et-rs`**: `Device::set_staging_capacity`, `Device::staging_capacity` and
   `DEFAULT_STAGING_CAPACITY` (16 MiB) control the combined size of the
   persistent DMA staging buffers.
@@ -65,6 +66,93 @@ All notable changes to this project are documented here. The format follows
   `memcpy_h2d`/`memcpy_d2h` latency and throughput from 64 B to 64 MiB, each
   size verified by a round trip, followed by the same sizes through pinned
   buffers. An optional third argument sets the staging capacity in MiB.
+- **`et-k-rs`**: `tensor_encoding`, compiled for every target, holds the
+  xs-operand builders of the tensor instructions: `tensor_load_xs`,
+  `tensor_load_interleave16_xs`, `tensor_load_b_xs`, `tensor_load_l2_xs`,
+  `tensor_store_xs`, `tensor_store_from_scp_xs`, `tensor_send_xs`,
+  `tensor_recv_xs` and `load_stride_operand`, together with `fma32_xs`,
+  `fma16a32_xs`, `ima8a32_xs`, `TensorEvent` and `ReduceFunct`. The `tensor`
+  wrappers call them, so that each encoding is checked on the host against
+  the PRM field tables, including two cross-checks against the emulator's
+  decode of `TensorLoadL2Scp` and `TensorLoadInterleave16`. All items remain
+  reachable through `tensor`.
+- **CI**: the kernels job runs the `et-k-rs` library tests on the host target
+  (`cargo test --lib --target x86_64-unknown-linux-gnu`).
+- **`et-k-rs`**: `tensor-ext-test` gains two subtests. Subtest 4 loads
+  three lines into the top of the shire's L2 scratchpad with
+  `tensor_load_l2` and reads them back with ordinary loads at
+  `scp_shire_base(shire) + 64 * line`. Subtest 5 loads a plain row-major fp16
+  B matrix from a 32-byte-aligned, not 64-byte-aligned, address with
+  `tensor_load_interleave16` and multiplies it with `tensor_fma16a32` with
+  `tenb` clear. In `et-abi`, `TENSOR_EXT_TEST_L2_ROWS`.
+- **Examples**: `tensor_ext_test` verifies the two new subtests. The L2
+  source data is derived from the clock on every launch, so that stale
+  scratchpad contents cannot pass; the interleave16 input is surrounded by
+  guard values, so that a misaligned read produces a wrong product.
+
+### Fixed
+
+- **`et-k-rs`**: `timestamp` could return a value exactly 128 cycles low. A
+  read of `hpmcounter3` within about 10 cycles after the counter passes a
+  multiple of 128 can combine the new bits 6:0 with the previous bits 63:7;
+  the RTLMIN-6496 workaround of four reads does not prevent this. `timestamp`
+  now issues a single read and repeats it whilst bits 6:0 are below 16 (at
+  most 16 cycles). On aifoundry3 this gave no decreases in 14 x 10^6 reads,
+  against about 6 x 10^5 for a single read (`repro/hpmcounter-backwards`).
+  The repetition stops after `TIMESTAMP_MAX_READS` (32) reads and returns
+  the last value, so `timestamp`, and with it `trace_str`, cannot hang when
+  `hpmcounter3` does not count cycles. `pmu_read` remains a raw read.
+- **`et-rs`**: a DMA command failing within a transfer that needs several
+  commands could leave the device using a buffer the host had reused. The
+  commands awaited by one batch were all removed from the pending list before
+  the first was awaited, so on failure the later ones were neither awaited nor
+  abandoned. Their tags then stayed reserved indefinitely, and a failing
+  status (`Error::Device`) returned the staging or pinned buffer for reuse
+  whilst their DMA could still be in flight. Commands not yet awaited now
+  remain pending, so they are abandoned and the buffer is leaked. The same
+  applied to the argument DMA of a launch.
+- **`et-k-rs`**: `tensor::tensor_load_l2` encoded the starting line at xs
+  bits 58:53, the TensorLoad position. TensorLoadL2Scp takes line-index bits
+  16:2 at bits 62:48 and bits 1:0 at bits 5:4 (PRM Section 9.3.2), so any
+  non-zero `start` addressed the wrong line. `start` is now a `u32` (17-bit
+  index). The documentation described a prefetch into the L2 cache; the
+  instruction writes the L2 scratchpad, bypassing L1 and the L2 cache.
+- **`et-k-rs`**: `tensor::tensor_load_interleave16` masked the address to
+  bits 47:6, but its ADDR field holds bits 47:5, so a 32-byte-aligned address
+  was rounded down by 32 bytes. Its documentation now gives the 32-byte
+  alignment, the `2 * rows + 2` memory rows read, and the B-matrix layout of
+  `tensor_fma16a32` that the instruction produces.
+- **`et-rs`**: `load_kernel` accepted an ELF image with no `PT_LOAD` segment,
+  skipping the entry-point check and returning an entry address at which
+  nothing had been loaded. Such an image is now rejected with `Error::Elf`.
+- **`et-rs`**: `load_kernel` now rejects an image whose `e_flags` select the
+  double- or quad-float ABI, for example a `riscv64gc` build. Such a kernel
+  saves registers with `fsd`/`fld`, which the Minion does not implement, and
+  previously failed only at launch with `EXCEPTION`.
+- **`et-rs`**: a launch with arguments, `without_barrier` and no per-launch
+  timeout awaited its argument DMA without limit, whereas the launch itself
+  falls back to the device default timeout. Both now use the same limit.
+- **`et-k-rs`**: `channel-bench-rs` recorded its round-trip and sender
+  samples as wrapping differences of `timestamp` reads. A counter read below
+  an earlier one would then give a sample of about 2^64 cycles; the
+  differences now saturate.
+- **Examples**: `reset_test` launched the reduction on every present shire
+  with `n_harts` equal to their total hart count. `reduce-rs` numbers harts by
+  global id, so with a gap in the present mask the slices assigned to the
+  missing ids were never summed and the test reported a false mismatch. It
+  now launches on the run of present shires that begins at shire 0, and fails
+  with a clear message if shire 0 is absent.
+- **Tests**: `elf_real` read the kernel from a path that no longer exists, so
+  it always skipped and passed. It now loads the `hello-rs` kernel built by
+  `et-k-rs`; with `ET_RS_REQUIRE_KERNEL_ELF` set, an absent kernel is a
+  failure, and the CI kernels job sets it after building.
+- **Tests**: `blas::validates_zero_shires` constructed an error and checked
+  its own message, without calling `sgemm`. It is replaced by a device-mock
+  test that calls `sgemm` with a zero dimension, `n_shires` of 0 and 64,
+  unsupported scaling, an unaligned pointer and an unaligned leading
+  dimension, and checks that each is rejected before any command is issued.
+  The device-mock launch tests construct their kernel handle directly instead
+  of loading a segment-free ELF.
 
 ### Changed
 
@@ -97,9 +185,24 @@ All notable changes to this project are documented here. The format follows
   `cache_flush` as successive launches by default (optional fourth argument
   `writeback`, `invalidate`, `flush` or `all`). The latter two issue only
   `evict_va`, so they verify on hardware that eviction writes dirty lines back.
+- **`et-abi`**: `TensorExtTestArgs` gains `l2_source: u64` and
+  `b_fp16_rows: u64` (now 64 bytes), and `TENSOR_EXT_TEST_OUT_STRIDE` grows
+  from 192 to 448 bytes per Minion. Hosts constructing the arguments must set
+  both fields and size the output buffer accordingly.
 
 ### Documentation
 
+- **`et-k-rs`**: the `cache` module now records the PRM rule that `evict_va`
+  or `flush_va` on an L2 scratchpad address with destination L3 or memory
+  raises a bus-error interrupt, so the high-level functions, which always
+  target memory, must not be applied to scratchpad addresses. The rule is
+  also stated in their safety sections.
+- **`et-rs`**: the installation instructions in the crate documentation, the
+  README and the user guide gave versions 0.5, 0.4 and 0.2; they now give
+  0.6. The `blas` module and its scaling error no longer refer to "v0.1", and
+  the `sgemm` example no longer states that N must be a multiple of 16.
+- **`et-abi`**: `GemmArgs::n_shires` gave its range as 1..=34; `sgemm`
+  accepts 1..=63, provided shires `0..n_shires` are all present.
 - **`et-k-rs`**: the `cache` module now describes eviction correctly. It was
   documented as discarding dirty L1 lines; it writes them back, and invalidates
   L1 through the level below the destination, not L1 alone. `cache_invalidate`

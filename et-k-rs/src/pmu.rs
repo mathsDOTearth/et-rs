@@ -272,6 +272,11 @@ pub fn pmu_read_instret() -> u64 {
 /// - Counters 7-8: neighbourhood-level events from [`NeighborhoodEvent`].
 ///
 /// Counter 3 (`hpmcounter3`, CSR `0xC03`) is also used by [`crate::timestamp`].
+/// The value comes from the four-read RTLMIN-6496 sequence without the guard
+/// applied by [`crate::timestamp`], so a read of counter 3 shortly after a
+/// multiple of 128 can be exactly 128 low. The guard
+/// is not applied here, since a counter of infrequent events can remain in the
+/// guarded range indefinitely.
 #[inline(always)]
 #[rustfmt::skip] // tabular CSR-to-counter dispatch; keep aligned
 pub fn pmu_read(counter: u8) -> u64 {

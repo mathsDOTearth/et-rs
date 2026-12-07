@@ -45,7 +45,7 @@ typed, inline-asm wrappers for each instruction:
 |---|---|---|
 | `tensor_load` | `0x83F` | Async load from DRAM into L1 scratchpad (ID=0 or ID=1). |
 | `tensor_load_b` | `0x83F` | Async load from DRAM into the TenB register file (bit 52 set). |
-| `tensor_load_l2` | `0x85F` | Async prefetch from DRAM to shire L2 cache (no L1 fill). |
+| `tensor_load_l2` | `0x85F` | Async copy from DRAM into the shire's L2 scratchpad lines (bypasses L1 and the L2 cache). |
 | `tensor_fma32` | `0x801` | Async FMA32: C += A * B (or C = A * B when `mul_only`). |
 | `tensor_store` | `0x87F` | Async store from FP register file to DRAM. |
 | `tensor_wait` | `0x830` | Stall hart until `Load0`, `Load1`, `Fma`, or `Store` event fires. |
@@ -55,6 +55,14 @@ typed, inline-asm wrappers for each instruction:
 
 `fma32_xs` constructs the `xs` bit field for `tensor_fma32`, encoding BCOLS,
 AROWS, ACOLS, AOFFSET, TENB, BSTART, ASTART, MUL, and MSK from PRM Table 9-4.
+The builders for the other instructions (`tensor_load_xs`,
+`tensor_load_l2_xs`, `tensor_store_xs` and the rest) live in
+`tensor_encoding`, which contains no inline assembly and is compiled for every
+target, so that the encodings are unit-tested on the host:
+
+```sh
+cargo test --lib --target x86_64-unknown-linux-gnu
+```
 
 x31 (`t6`) carries the row stride for `tensor_load`, `tensor_load_b`, and
 `tensor_store`; each function sets it atomically with the `CSRRW` inside the

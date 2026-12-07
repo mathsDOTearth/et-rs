@@ -874,6 +874,10 @@ impl<T: Transport> Device<T> {
         // completes, so the DMA is pushed without being awaited and its
         // completion is collected by `wait_launch`. Without `barrier` the
         // launch could overtake it, so it is awaited here.
+        //
+        // The awaited argument DMA and the launch share one limit: the
+        // per-launch timeout, or the device default when none is set.
+        let timeout = opts.timeout.unwrap_or_else(|| self.default_timeout.get());
         let mut pointer_to_args: u64 = 0;
         let mut args_slot = None;
         let mut args_dma = Vec::new();
@@ -884,7 +888,7 @@ impl<T: Transport> Device<T> {
                 .and_then(|addr| {
                     if !opts.barrier {
                         let count = args_dma.len();
-                        self.await_dma(&mut args_dma, count, opts.timeout, "dma-writelist")?;
+                        self.await_dma(&mut args_dma, count, Some(timeout), "dma-writelist")?;
                     }
                     Ok(addr)
                 });
@@ -927,7 +931,7 @@ impl<T: Transport> Device<T> {
         Ok(PendingLaunch {
             tag,
             args_dma,
-            timeout: opts.timeout.unwrap_or_else(|| self.default_timeout.get()),
+            timeout,
         })
     }
 
@@ -1512,6 +1516,9 @@ impl<T: Transport> Device<T> {
     /// oldest first, removing each from `pending` before it is awaited, and
     /// check that each reports success. `command` names the command kind in
     /// the error returned for a failing status.
+    ///
+    /// On failure the commands not yet awaited remain in `pending`, so that
+    /// the caller abandons them and treats their DMA as possibly in flight.
     fn await_dma(
         &self,
         pending: &mut Vec<u16>,
@@ -1519,7 +1526,8 @@ impl<T: Transport> Device<T> {
         timeout: Option<Duration>,
         command: &'static str,
     ) -> Result<()> {
-        for tag in pending.drain(..count).collect::<Vec<_>>() {
+        for _ in 0..count {
+            let tag = pending.remove(0);
             let rsp = self.collect_response(tag, timeout, "DMA completion")?;
             let status = proto::response_status(&rsp.bytes)
                 .ok_or_else(|| Error::Protocol(format!("{command} response truncated")))?;

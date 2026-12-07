@@ -48,6 +48,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --release -- -D warnings
       - run: cargo build --release
+      # The library unit tests (tensor xs encodings, MsgBuf, scp_shire_base)
+      # contain no inline assembly and run on the host target.
+      - run: cargo test --lib --target x86_64-unknown-linux-gnu
+      # Load the hello-rs kernel just built through the host ELF loader; the
+      # environment variable makes an absent kernel a failure, not a skip.
+      # Run from the workspace root, where et-k-rs's config does not apply.
+      - run: cargo test -p et-rs --test elf_real
+        working-directory: .
+        env:
+          ET_RS_REQUIRE_KERNEL_ELF: "1"
 
   msrv:
     name: MSRV 1.98

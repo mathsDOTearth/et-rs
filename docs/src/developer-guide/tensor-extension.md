@@ -20,7 +20,7 @@ ILLEGAL INSTRUCTION exception):
 | `CSR_TENSOR_MASK` | `tensor_mask` | `0x805` | per-row FMA enable bits |
 | `CSR_TENSOR_STORE` | `tensor_store` | `0x87F` | store from FP registers (bit 48=0) or scratchpad (bit 48=1) |
 | `CSR_TENSOR_LOAD` | `tensor_load` | `0x83F` | load to scratchpad (bit 52=0) or TenB register file (bit 52=1) |
-| `CSR_TENSOR_LOAD_L2` | `tensor_load_l2` | `0x85F` | prefetch to shire L2 without L1 scratchpad fill |
+| `CSR_TENSOR_LOAD_L2` | `tensor_load_l2` | `0x85F` | copy from memory into L2 scratchpad lines |
 
 All constants are defined in `et_kernel::tensor` and marked `pub`.
 
@@ -59,7 +59,7 @@ Key ordering rules:
   confirm the FMA completed without fault. The raw `tensor_error()` is also
   available and is `#[must_use]`.
 - `tensor_wait(TensorEvent::LoadL2_0)` / `LoadL2_1` after `tensor_load_l2`:
-  the L2 prefetch fires its own pair of events (2/3), not `CacheOp`.
+  the L2 scratchpad load fires its own pair of events (2/3), not `CacheOp`.
 
 ### Load event IDs
 
@@ -191,9 +191,10 @@ rather than DDR. All functions use `flush_va` (CSR `0x8BF`) and `evict_va`
 Section 8.1.3, committing prior stores to L1) and `tensor_wait(TensorEvent::CacheOp)`
 afterwards, so no caller-side fence or wait is needed.
 
-`tensor_load_l2` (CSR `0x85F`) is a separate path: it prefetches data into the
-shire's L2 cache without filling L1. It fires `TensorEvent::LoadL2_0` (id=false)
-or `LoadL2_1` (id=true), not `CacheOp`.
+`tensor_load_l2` (CSR `0x85F`) is a separate path and not a cache prefetch: it
+copies rows from memory, bypassing L1 and the L2 cache, into lines of the
+shire's L2 scratchpad, overwriting them (PRM Section 9.3.2). It fires
+`TensorEvent::LoadL2_0` (id=false) or `LoadL2_1` (id=true), not `CacheOp`.
 
 ## Full kernel example: sGEMM
 
@@ -223,6 +224,30 @@ for the end-to-end demonstration.
 from `x31` (`t6`) at execution time. The `et_kernel::tensor` wrappers set `t6`
 with a `mv t6, {stride}` immediately before the `CSRRW` in the same asm block,
 so no separate `mv` is needed at the call site.
+
+## Operand encodings and testing
+
+The `xs` operand of every tensor instruction is built by a `const fn` in
+`et_kernel::tensor_encoding` (`tensor_load_xs`, `tensor_load_interleave16_xs`,
+`tensor_load_b_xs`, `tensor_load_l2_xs`, `tensor_store_xs`,
+`tensor_store_from_scp_xs`, `tensor_send_xs`, `tensor_recv_xs`, `fma32_xs`,
+`fma16a32_xs`, `ima8a32_xs`), and the `x31` value by `load_stride_operand`.
+The module contains no inline assembly and is compiled for every target, so
+its unit tests check each field against the PRM tables on the host:
+
+```sh
+cd et-k-rs && cargo test --lib --target x86_64-unknown-linux-gnu
+```
+
+The tests also cross-check `TensorLoadL2Scp` and `TensorLoadInterleave16`
+against the emulator's decode. The CI kernels job runs the same command.
+
+On hardware, `et-rs/examples/tensor_ext_test.rs` (kernel
+`tensor-ext-test`) runs five subtests on every Minion: `tensor_ima8a32`,
+`tensor_fma16a32`, `tensor_store_from_scp`, a `tensor_load_l2` copy into the
+top of the shire's L2 scratchpad read back with ordinary loads, and a
+`tensor_load_interleave16` load of a plain row-major fp16 B matrix from a
+32-byte-aligned address followed by `tensor_fma16a32` with `tenb` clear.
 
 ## PS SIMD
 

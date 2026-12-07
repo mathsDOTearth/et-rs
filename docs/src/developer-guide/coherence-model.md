@@ -79,17 +79,29 @@ recommended level within a shire, and L3 between shires.
 
 Invalidation to L2 within a shire is correct. Runs whose consumer
 invalidated only to L2 at first appeared to stall after 1 to 20 messages.
-The cause was the timeout test, not the cache: whilst `evict_va` to L2 is in
-use, a read of `hpmcounter3` can return a value up to about 27 cycles below
-an earlier read, even with the RTLMIN-6496 workaround of four consecutive
-reads. An unsigned wrapping difference from the start of the wait then
-becomes about 2^64, and the wait ends at once with the previous flag value.
-The C reproducer in `repro/evict-va-l2` showed this on aifoundry3: 9600
-concurrent waits with invalidation to L2 completed without a stall once
-elapsed time ignored decreases, and decreases of the counter occurred only
-in the waits that used `evict_va` to L2. Elapsed-time tests on Minion
-counters must therefore saturate (`saturating_sub`) or otherwise tolerate a
-small decrease. Each flag and payload occupies cache lines that only one
+The cause was the timeout test, not the cache. A read of `hpmcounter3`
+taken within about 10 cycles after the counter passes a multiple of 128
+can return the new bits 6:0 with the previous bits 63:7, i.e. exactly 128
+cycles low, even with the RTLMIN-6496 workaround of four consecutive reads.
+When reads are less than 128 cycles apart, such a read is below the
+previous one. A poll with `evict_va` to L2 takes about 110 cycles, whereas
+a poll to L3 or memory takes 250 to 500. An unsigned wrapping difference
+from the start of the wait then becomes about 2^64, and the wait ends at
+once with the previous flag value.
+
+On aifoundry3, the C test in `repro/evict-va-l2` completed 7200 concurrent
+waits with invalidation to L2 without a stall, once elapsed time ignored
+decreases. `repro/hpmcounter-backwards` isolates the counter behaviour. It
+shows the fault in a loop that only loads and reads the counter, with no
+cache operation and no other active hart.
+
+`et_k_rs::timestamp` therefore repeats the read whilst bits 6:0 are below
+16, at a cost of at most 16 cycles; in 14 x 10^6 reads on aifoundry3 this
+gave no decreases. Elapsed-time tests should nevertheless saturate
+(`saturating_sub`). A raw read, such as `pmu_read(3)`, can be 128 cycles
+low.
+
+Each flag and payload occupies cache lines that only one
 Minion writes: an invalidation writes back any dirty line it removes, so a
 consumer holding dirty data in the producer's lines would overwrite the
 message.

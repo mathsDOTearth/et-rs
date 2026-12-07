@@ -55,6 +55,21 @@
 //! safest choice for cross-shire and host-DMA coherence. The lower-level
 //! `_to` variants accept an explicit [`CacheDest`](crate::cache::CacheDest) for intra-shire operations
 //! that need only reach L2.
+//!
+//! # L2 scratchpad addresses
+//!
+//! Per PRM Chapter 8 (`evict_va` and `flush_va`), an operation on an address
+//! in the L2 scratchpad with destination L3 or memory raises a bus-error
+//! interrupt. The high-level functions always use
+//! [`CacheDest::Mem`](crate::cache::CacheDest::Mem) and must therefore not be
+//! applied to scratchpad addresses, such as those returned by
+//! [`scp_shire_base`](crate::scp_shire_base). The same applies to the `_to`
+//! variants with destination L3 or memory; the PRM states no fault for
+//! destination L2, but neither does it define the effect on a scratchpad
+//! line, so no cache operation is applied to scratchpad addresses in this
+//! crate. Bus errors raised by cache operations are imprecise (PRM Section
+//! 8.1.2): the number of further transactions completed after the faulting
+//! one is undefined.
 
 use core::arch::asm;
 
@@ -257,7 +272,9 @@ fn do_flush(dst: CacheDest, addr: usize, len: usize) {
 ///
 /// # Safety
 /// `addr` must be a valid virtual address; `[addr, addr + len)` must lie
-/// within device memory accessible to this hart.
+/// within device memory accessible to this hart. The range must not lie in the L2 scratchpad: the operation targets
+/// memory, which raises a bus-error interrupt there (see the module
+/// documentation).
 #[inline]
 pub unsafe fn cache_writeback(addr: usize, len: usize) {
     crate::fence();
@@ -283,7 +300,9 @@ pub unsafe fn cache_writeback(addr: usize, len: usize) {
 /// within device memory accessible to this hart. Any dirty line in the range
 /// is written back, overwriting whatever another hart has since stored to
 /// DDR at that address; the calling hart must not have written to the range
-/// since it was last written back.
+/// since it was last written back. The range must not lie in the L2 scratchpad: the operation targets
+/// memory, which raises a bus-error interrupt there (see the module
+/// documentation).
 #[inline]
 pub unsafe fn cache_invalidate(addr: usize, len: usize) {
     crate::fence();
@@ -303,7 +322,9 @@ pub unsafe fn cache_invalidate(addr: usize, len: usize) {
 ///
 /// # Safety
 /// `addr` must be a valid virtual address; `[addr, addr + len)` must lie
-/// within device memory accessible to this hart.
+/// within device memory accessible to this hart. The range must not lie in the L2 scratchpad: the operation targets
+/// memory, which raises a bus-error interrupt there (see the module
+/// documentation).
 #[inline]
 pub unsafe fn cache_flush(addr: usize, len: usize) {
     crate::fence();
@@ -322,7 +343,8 @@ pub unsafe fn cache_flush(addr: usize, len: usize) {
 /// data visible to other Minions in the same shire without propagating to DDR.
 ///
 /// # Safety
-/// Same constraints as [`cache_writeback`].
+/// Same constraints as [`cache_writeback`], except that the scratchpad
+/// restriction applies only when `dst` is L3 or memory.
 #[inline]
 pub unsafe fn cache_writeback_to(dst: CacheDest, addr: usize, len: usize) {
     crate::fence();
@@ -338,7 +360,8 @@ pub unsafe fn cache_writeback_to(dst: CacheDest, addr: usize, len: usize) {
 /// therefore affects only L1, and [`CacheDest::L1`] is a no-op.
 ///
 /// # Safety
-/// Same constraints as [`cache_invalidate`].
+/// Same constraints as [`cache_invalidate`], except that the scratchpad
+/// restriction applies only when `dst` is L3 or memory.
 #[inline]
 pub unsafe fn cache_invalidate_to(dst: CacheDest, addr: usize, len: usize) {
     crate::fence();

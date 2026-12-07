@@ -15,6 +15,15 @@ const EM_RISCV: u16 = 243;
 const PT_LOAD: u32 = 1;
 /// Size of an ELF64 program-header entry.
 const PHENT_SIZE: usize = 56;
+/// `EF_RISCV_FLOAT_ABI`, the floating-point calling-convention field of
+/// `e_flags` (RISC-V ELF psABI).
+const EF_RISCV_FLOAT_ABI: u32 = 0x6;
+/// `EF_RISCV_FLOAT_ABI_DOUBLE`: values passed in 64-bit floating-point
+/// registers, which presupposes the D extension.
+const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x4;
+/// `EF_RISCV_FLOAT_ABI_QUAD`: values passed in 128-bit floating-point
+/// registers, which presupposes the Q extension.
+const EF_RISCV_FLOAT_ABI_QUAD: u32 = 0x6;
 
 /// One loadable (`PT_LOAD`) segment of a device kernel image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +50,11 @@ pub struct KernelImage {
 }
 
 /// Parse a 64-bit little-endian RISC-V ELF image.
+///
+/// Rejects an image whose float ABI presupposes the D or Q extension, which
+/// the Minion (RV64IMAC+F) does not implement, and an image with no `PT_LOAD`
+/// segment, which would leave the launch executing whatever occupies the
+/// entry address.
 pub fn parse(image: &[u8]) -> Result<KernelImage> {
     // ELF64 header is 64 bytes.
     if image.len() < 64 {
@@ -59,6 +73,23 @@ pub fn parse(image: &[u8]) -> Result<KernelImage> {
     if machine != EM_RISCV {
         return Err(Error::Elf(format!(
             "unexpected machine {machine} (expected RISC-V {EM_RISCV})"
+        )));
+    }
+
+    // A double- or quad-float ABI build (for example `riscv64gc`) spills with
+    // `fsd`/`fld`, which the Minion does not implement; the launch then fails
+    // with EXCEPTION.
+    let flags = rd_u32(image, 48)?;
+    let float_abi = flags & EF_RISCV_FLOAT_ABI;
+    if float_abi == EF_RISCV_FLOAT_ABI_DOUBLE || float_abi == EF_RISCV_FLOAT_ABI_QUAD {
+        let name = if float_abi == EF_RISCV_FLOAT_ABI_DOUBLE {
+            "double"
+        } else {
+            "quad"
+        };
+        return Err(Error::Elf(format!(
+            "e_flags {flags:#x} selects the {name}-float ABI, which the Minion \
+             (RV64IMAC+F, no D) cannot execute; build for riscv64imac-unknown-none-elf"
         )));
     }
 
@@ -130,13 +161,13 @@ pub fn parse(image: &[u8]) -> Result<KernelImage> {
     }
 
     // The entry point must lie inside a loaded segment; otherwise the launch
-    // would begin executing whatever happens to occupy that DRAM. An image
-    // with no PT_LOAD segments loads nothing and is accepted as-is (the host
-    // test doubles rely on this to exercise launch without DMA).
-    if !segments.is_empty()
-        && !segments
-            .iter()
-            .any(|s| entry >= s.vaddr && entry < s.vaddr + s.mem_size)
+    // would begin executing whatever happens to occupy that DRAM.
+    if segments.is_empty() {
+        return Err(Error::Elf("image has no PT_LOAD segment".into()));
+    }
+    if !segments
+        .iter()
+        .any(|s| entry >= s.vaddr && entry < s.vaddr + s.mem_size)
     {
         return Err(Error::Elf(format!(
             "entry point {entry:#x} lies outside every PT_LOAD segment"
@@ -244,5 +275,34 @@ mod tests {
     fn rejects_entry_outside_segments() {
         let elf = image(0x9000, &[(0x1000, 8, 8)]);
         assert!(elf_error(&elf).contains("entry point"));
+    }
+
+    #[test]
+    fn rejects_image_without_load_segments() {
+        let elf = image(0x1000, &[]);
+        assert!(elf_error(&elf).contains("no PT_LOAD"));
+    }
+
+    /// `image` with its `e_flags` field set to `flags`.
+    fn image_with_flags(flags: u32) -> Vec<u8> {
+        let mut elf = image(0x1000, &[(0x1000, 8, 8)]);
+        elf[48..52].copy_from_slice(&flags.to_le_bytes());
+        elf
+    }
+
+    #[test]
+    fn accepts_soft_and_single_float_abi() {
+        // 0x1 (RVC, soft-float) is what riscv64imac-unknown-none-elf emits;
+        // 0x3 adds the single-float ABI, which needs only the F extension.
+        for flags in [0x0, 0x1, 0x3] {
+            assert!(parse(&image_with_flags(flags)).is_ok(), "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn rejects_double_and_quad_float_abi() {
+        // 0x5 is RVC + double-float, as emitted for riscv64gc.
+        assert!(elf_error(&image_with_flags(0x5)).contains("double-float"));
+        assert!(elf_error(&image_with_flags(0x7)).contains("quad-float"));
     }
 }

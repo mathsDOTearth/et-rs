@@ -30,11 +30,13 @@
 //! back to L3 first.
 //!
 //! Runs with invalidation to L2 once appeared to stall. The cause was the
-//! kernel's timeout test: `hpmcounter3` can read a few tens of cycles below
-//! an earlier read whilst `evict_va` to L2 is in use, and a wrapping
-//! difference then ended the wait at once (see `repro/evict-va-l2`). With a
-//! saturating difference every L2 pair is correct, and L2 is the fastest
-//! level within a shire.
+//! kernel's timeout test. An unguarded read of `hpmcounter3` can be exactly
+//! 128 cycles low, so reads less than 128 cycles apart, as when polls evict
+//! to L2, can decrease. A wrapping difference then ended the wait at once
+//! (see `repro/hpmcounter-backwards`). With a saturating difference every L2
+//! pair is correct, and L2 is the fastest level within a shire. The kernel's
+//! `timestamp` now repeats any read in the affected window, so individual
+//! timings, such as the minimum, are no longer 128 cycles (0.2 us) in error.
 //!
 //! For each run the first [`WARMUP_ITERATIONS`] round trips are discarded and
 //! the minimum, median, 90th percentile and maximum of the rest are reported,

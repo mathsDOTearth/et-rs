@@ -147,10 +147,11 @@ impl Endpoint {
             if observed == expected {
                 return Ok(());
             }
-            // hpmcounter3 may read a few tens of cycles below an earlier
-            // read whilst evict_va to L2 is in use (observed on hardware,
-            // repro/evict-va-l2); a wrapping difference would then be about
-            // 2^64 and end the wait at once, so the difference saturates.
+            // An unguarded hpmcounter3 read can be exactly 128 cycles low, so
+            // reads less than 128 cycles apart, as with polls that evict to
+            // L2, could decrease (repro/hpmcounter-backwards). timestamp()
+            // guards against this; the difference saturates regardless, as a
+            // wrapping difference of about 2^64 would end the wait at once.
             if timestamp().saturating_sub(start) > self.timeout_cycles {
                 return Err(observed);
             }
@@ -231,10 +232,13 @@ unsafe fn run_ping(endpoint: &Endpoint, iterations: u64, samples: usize) -> Outc
         let sample = (samples
             + (iteration as usize - 1) * CHANNEL_SAMPLE_WORDS as usize * WORD_BYTES)
             as *mut u64;
+        // The differences saturate: `hpmcounter3` can read below an earlier
+        // read (see `timestamp`), and a wrapping difference would then record
+        // a sample of about 2^64 cycles instead of zero.
         // SAFETY: sample `iteration - 1` lies within the results area.
         unsafe {
-            write_volatile(sample, finish.wrapping_sub(start));
-            write_volatile(sample.add(1), sent.wrapping_sub(start));
+            write_volatile(sample, finish.saturating_sub(start));
+            write_volatile(sample.add(1), sent.saturating_sub(start));
         }
         outcome.completed = iteration;
     }

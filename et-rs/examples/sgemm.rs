@@ -17,10 +17,11 @@ use std::env;
 
 use et_soc1::{Device, Error, Result, blas};
 
-// Tile the problem so all dimensions satisfy the v0.1 constraints:
-//   M, K can be arbitrary >= 1; N must be a multiple of 16.
+// M, N and K may be any value >= 1; a final partial tile of N is handled by
+// the kernel (see the `sgemm_partial` example). Square 64 x 64 x 64 keeps the
+// check fast.
 const M: usize = 64;
-const N: usize = 64; // multiple of GEMM_TILE_N = 16
+const N: usize = 64;
 const K: usize = 64;
 
 /// Relative tolerance, scaled by `sum_k |A[i][k] * B[k][j]|`. The tensor unit

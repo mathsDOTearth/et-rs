@@ -187,7 +187,8 @@ pub struct GemmArgs {
     pub c: u64,
     /// Number of participating compute shires. Stored as `u64` to keep
     /// all 8-byte fields contiguous and the total struct size a multiple
-    /// of the struct's 8-byte alignment. Effective range: 1..=34.
+    /// of the struct's 8-byte alignment. `sgemm` accepts 1..=63 and
+    /// requires shires `0..n_shires` all to be present on the device.
     pub n_shires: u64,
     /// Number of rows of A and C (M dimension).
     pub m: u32,
@@ -269,10 +270,15 @@ pub struct ReduceArgs {
 unsafe impl DeviceArgs for ReduceArgs {}
 const _: () = assert!(core::mem::size_of::<ReduceArgs>() == 24);
 
+/// Rows copied into the L2 scratchpad, and read back, by each Minion in the
+/// TensorLoadL2Scp subtest of the tensor-extension test kernel.
+pub const TENSOR_EXT_TEST_L2_ROWS: usize = 3;
+
 /// Bytes of output per Minion written by the tensor-extension test kernel: one
-/// cache line for each of its three subtests. Shared by the kernel and the host
-/// so the two cannot disagree on the layout.
-pub const TENSOR_EXT_TEST_OUT_STRIDE: usize = 3 * CACHE_LINE;
+/// cache line for each of four single-line subtests, plus
+/// [`TENSOR_EXT_TEST_L2_ROWS`] lines for the TensorLoadL2Scp read-back. Shared
+/// by the kernel and the host so the two cannot disagree on the layout.
+pub const TENSOR_EXT_TEST_OUT_STRIDE: usize = (4 + TENSOR_EXT_TEST_L2_ROWS) * CACHE_LINE;
 
 /// Arguments for the tensor-extension instruction test kernel (`tensor-ext-test`).
 ///
@@ -287,6 +293,12 @@ pub const TENSOR_EXT_TEST_OUT_STRIDE: usize = 3 * CACHE_LINE;
 ///   expected `[4, 0, 0, 0]`.
 /// - `[128..192)`: TensorStoreFromScp passthrough: 64 bytes copied verbatim from
 ///   L1 scratchpad line 0, expected to equal the `a_fp16` buffer contents.
+/// - `[192..384)`: TensorLoadL2Scp read-back: the [`TENSOR_EXT_TEST_L2_ROWS`]
+///   rows of this Minion in `l2_source`, copied into the L2 scratchpad and read
+///   back with ordinary loads.
+/// - `[384..448)`: TensorLoadInterleave16 then TensorFMA16A32: 16 x f32,
+///   expected `C[j] = 2.0 * B[0][j] + 3.0 * B[1][j]` for the rows of
+///   `b_fp16_rows`.
 ///
 /// # Input data
 /// Inputs encode the simplest non-trivial tile (AROWS=0, ACOLS=0, BCOLS=0):
@@ -296,6 +308,11 @@ pub const TENSOR_EXT_TEST_OUT_STRIDE: usize = 3 * CACHE_LINE;
 /// - `a_int8`: `[1, 1, 1, 1, 0..0]` (64 bytes; first 4 bytes used).
 /// - `b_int8`: IMA8A32-interleaved int8 groups: col 0 = `[1,1,1,1]`, cols 1-3 = 0
 ///   (64 bytes; first 16 bytes used).
+/// - `l2_source`: [`TENSOR_EXT_TEST_L2_ROWS`] blocks of `n_shires * 32` lines;
+///   row `r` of Minion `i` is the line at byte offset `(r * n_shires * 32 + i)
+///   * 64`, so the row stride is `n_shires * 32 * 64` bytes.
+/// - `b_fp16_rows`: two plain row-major rows of 16 fp16, at byte offsets 0 and
+///   64 of the pointed-to address, which is 32-byte but not 64-byte aligned.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TensorExtTestArgs {
@@ -317,11 +334,17 @@ pub struct TensorExtTestArgs {
     /// shire, not the number of launched shires; Minions in shires at or
     /// beyond it do not write.
     pub n_shires: u64,
+    /// 64-byte-aligned device address of the TensorLoadL2Scp source rows
+    /// (`TENSOR_EXT_TEST_L2_ROWS * n_shires * 32 * 64` bytes).
+    pub l2_source: u64,
+    /// Device address of the first plain fp16 B row for TensorLoadInterleave16:
+    /// 32-byte aligned and deliberately not 64-byte aligned.
+    pub b_fp16_rows: u64,
 }
 
-// SAFETY: repr(C), six u64 fields, no padding.
+// SAFETY: repr(C), eight u64 fields, no padding.
 unsafe impl DeviceArgs for TensorExtTestArgs {}
-const _: () = assert!(core::mem::size_of::<TensorExtTestArgs>() == 48);
+const _: () = assert!(core::mem::size_of::<TensorExtTestArgs>() == 64);
 
 /// Arguments for the PS SIMD instruction verification kernel (`simd-test-rs`).
 ///

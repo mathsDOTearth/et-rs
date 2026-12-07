@@ -1,7 +1,11 @@
-//! Validates kernel loading against a real device-kernel ELF, when one has been
-//! built. Exercised via the public `Device::load_kernel` path (the ELF parser is
-//! crate-internal). Skips cleanly if the artifact is absent, so it does not
-//! require the SDK toolchain to have run.
+//! Validates kernel loading against a real device-kernel ELF, the `hello-rs`
+//! kernel built by `et-k-rs`. Exercised via the public `Device::load_kernel`
+//! path (the ELF parser is crate-internal), so it also checks that the
+//! parser's `e_flags` and segment checks accept a real build.
+//!
+//! The test skips if the kernel has not been built, so that a host-only
+//! `cargo test` passes. Setting `ET_RS_REQUIRE_KERNEL_ELF` makes an absent
+//! kernel a failure instead; the CI kernels job sets it after building.
 
 use std::cell::RefCell;
 
@@ -59,11 +63,17 @@ impl Transport for RecordingTransport {
 fn loads_real_hello_elf_when_present() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/et-testdrive/build/kernel/hello.elf"
+        "/../et-k-rs/target/riscv64imac-unknown-none-elf/release/hello-rs"
     );
-    let Ok(elf) = std::fs::read(path) else {
-        eprintln!("skipping: {path} not built");
-        return;
+    let elf = match std::fs::read(path) {
+        Ok(elf) => elf,
+        Err(e) if std::env::var_os("ET_RS_REQUIRE_KERNEL_ELF").is_some() => {
+            panic!("{path}: {e}; build it with `cargo build --release` in et-k-rs")
+        }
+        Err(_) => {
+            eprintln!("skipping: {path} not built");
+            return;
+        }
     };
 
     let d = Device::with_transport(RecordingTransport {
@@ -81,7 +91,7 @@ fn loads_real_hello_elf_when_present() {
     let kernel = d.load_kernel(&elf).unwrap();
     assert_eq!(kernel.code_start_address, KERNEL_UMODE_ENTRY);
 
-    // The single PT_LOAD segment is DMA-written to its link address.
+    // The first PT_LOAD segment (code) is DMA-written to its link address.
     let pushed = d.transport().pushed.borrow();
     assert!(!pushed.is_empty());
     let first = &pushed[0];

@@ -10,7 +10,7 @@
 //! - All matrices are row-major (C order).
 //! - Leading dimensions are supplied in bytes (not element counts) to match
 //!   the hardware's byte-addressed stride interface.
-//! - v0.1 supports only `alpha = 1.0, beta = 0.0`; other values return
+//! - Only `alpha = 1.0, beta = 0.0` is supported; other values return
 //!   [`GemmError::UnsupportedScaling`].
 //!
 //! # Example
@@ -105,7 +105,7 @@ impl GemmError {
             ),
             GemmError::ZeroDimension => "sGEMM: M, N, and K must all be >= 1".into(),
             GemmError::UnsupportedScaling { alpha, beta } => format!(
-                "sGEMM: alpha={alpha}, beta={beta} not supported in v0.1 \
+                "sGEMM: alpha={alpha}, beta={beta} not supported \
                  (only alpha=1.0, beta=0.0)"
             ),
         })
@@ -381,19 +381,5 @@ mod tests {
         let a = dummy_args();
         let b = unsafe { GemmArgs::from_ptr(a.as_bytes().as_ptr()) };
         assert_eq!(*b, a);
-    }
-
-    #[test]
-    fn validates_zero_shires() {
-        // n_shires = 0 produces shire_mask = 0; the launch would run on no
-        // shires and silently leave C uninitialised.
-        let args = dummy_args();
-        // Build a GemmError that exercises the Limit path directly.
-        let err = Error::Limit("sGEMM: n_shires (0) must be in 1..=63".into());
-        assert!(matches!(err, Error::Limit(ref s) if s.contains("n_shires")));
-        // Also test the 64-shire overflow case symbolically.
-        let overflow = Error::Limit("sGEMM: n_shires (64) must be in 1..=63".into());
-        assert!(matches!(overflow, Error::Limit(ref s) if s.contains("n_shires")));
-        let _ = args; // suppress unused warning
     }
 }

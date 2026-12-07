@@ -10,3 +10,6 @@
 # Cargo.lock: not committed. The host workspace (et-rs + et-abi) is a library, and
 # the cross-compiled et-k-rs is rebuilt from source, so pinned locks add no value.
 Cargo.lock
+
+# CMake build trees of the C reproducers.
+/repro/*/build/

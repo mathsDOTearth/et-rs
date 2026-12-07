@@ -14,7 +14,9 @@ use et_soc1::proto::{self, ResponseHeader};
 use et_soc1::transport::{
     DeviceConfig, DmaHostBuffer, DramInfo, PoppedResponse, Transport, VecDmaBuffer,
 };
-use et_soc1::{Device, DevicePod, DmaOptions, Error, LaunchOptions, Result, TraceConfig};
+use et_soc1::{
+    Device, DevicePod, DmaOptions, Error, LaunchOptions, LoadedKernel, Result, TraceConfig,
+};
 
 /// Compute-minion trace buffer type (`TRACE_BUFFER_CM`).
 const TRACE_BUFFER_CM: u8 = 2;
@@ -34,6 +36,9 @@ struct MockTransport {
     held: RefCell<VecDeque<PoppedResponse>>,
     /// Sizes of the DMA staging buffers allocated, in order.
     staging_allocations: RefCell<Vec<usize>>,
+    /// When set, the next DMA list command answers with this failing status;
+    /// the setting is then cleared.
+    dma_fail_next: Cell<Option<u32>>,
 }
 
 impl MockTransport {
@@ -48,6 +53,7 @@ impl MockTransport {
             hold_launches: Cell::new(false),
             held: RefCell::new(VecDeque::new()),
             staging_allocations: RefCell::new(Vec::new()),
+            dma_fail_next: Cell::new(None),
         }
     }
 
@@ -81,6 +87,14 @@ impl MockTransport {
                 bytes: rsp,
                 cq_index: 0,
             };
+        }
+        let is_dma = hdr.msg_id == proto::msg_id::DMA_WRITELIST_CMD
+            || hdr.msg_id == proto::msg_id::DMA_READLIST_CMD;
+        if is_dma && let Some(status) = self.dma_fail_next.take() {
+            let mut rsp = Self::canned_response(cmd);
+            rsp.bytes[proto::RSP_STATUS_OFFSET..proto::RSP_STATUS_OFFSET + 4]
+                .copy_from_slice(&status.to_le_bytes());
+            return rsp;
         }
         Self::canned_response(cmd)
     }
@@ -202,17 +216,13 @@ fn dram(base: u64, size: u64, elem: u32, count: u16, align_bytes: u16) -> DramIn
     }
 }
 
-/// A minimal but valid little-endian RV64 ELF header with no program headers.
-fn minimal_elf(entry: u64) -> Vec<u8> {
-    let mut elf = vec![0u8; 64];
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; // ELFCLASS64
-    elf[5] = 1; // ELFDATA2LSB
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
-    elf[24..32].copy_from_slice(&entry.to_le_bytes()); // e_entry
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    elf
+/// A kernel handle whose entry point is `entry`, constructed directly rather
+/// than by `load_kernel`, so that no DMA precedes the commands a test inspects
+/// and no DRAM is reserved for code.
+fn kernel_at(entry: u64) -> LoadedKernel {
+    LoadedKernel {
+        code_start_address: entry,
+    }
 }
 
 /// A valid RV64 ELF with a single `PT_LOAD` segment carrying `data` at `vaddr`.
@@ -309,7 +319,7 @@ fn launch_sets_flags_and_payload() {
         4096,
     )))
     .unwrap();
-    let kernel = d.load_kernel(&minimal_elf(0x8005801000)).unwrap();
+    let kernel = kernel_at(0x8005801000);
     let trace_buf = d.alloc(4096).unwrap();
     let args = vec![0x5Au8; 64];
     let opts = LaunchOptions::new(0x1)
@@ -321,7 +331,8 @@ fn launch_sets_flags_and_payload() {
 
     let pushed = d.transport().pushed.borrow();
     // Two commands: a DMA write staging the args into device memory, then the
-    // kernel launch (load_kernel used a segment-free ELF, so it pushed nothing).
+    // kernel launch (the kernel handle was constructed directly, so no load
+    // DMA precedes them).
     assert_eq!(pushed.len(), 2);
     let (_, args_cmd, args_flags) = &pushed[0];
     assert_eq!(
@@ -489,7 +500,7 @@ fn launch_spmd_sets_shire_and_stages_args() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 24, 0x10000, 4, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let args = ReduceArgs {
         input: 0x1000,
         out: 0x2000,
@@ -500,8 +511,8 @@ fn launch_spmd_sets_shire_and_stages_args() {
     d.launch_spmd(&kernel, 0b101, &args).unwrap();
 
     let pushed = d.transport().pushed.borrow();
-    // Args staged by a DMA write, then the launch command (segment-free ELF, so
-    // load_kernel pushed nothing).
+    // Args staged by a DMA write, then the launch command (the kernel handle
+    // was constructed directly, so no load DMA precedes them).
     assert_eq!(pushed.len(), 2);
     assert_eq!(
         ResponseHeader::parse(&pushed[0].1).unwrap().msg_id,
@@ -595,14 +606,14 @@ impl Transport for NullCqTransport {
 
 #[test]
 fn timeout_error_carries_operation_and_limit() {
-    // `minimal_elf` has no load segments, so `load_kernel` does no DMA and the
-    // NullCqTransport only needs to handle the kernel-launch push.
+    // The kernel handle is constructed directly, so no load DMA is issued and
+    // the NullCqTransport only needs to handle the kernel-launch push.
     let base = 0x80_0000_0000u64;
     let d = Device::with_transport(NullCqTransport::new(dram(base, 1 << 20, 0x10000, 4, 4096)))
         .unwrap();
     // Set a very short timeout so the test does not block for the default 10 s.
     d.set_default_launch_timeout(Duration::from_millis(10));
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
 
     let err = d.launch(&kernel, &LaunchOptions::new(0x1)).unwrap_err();
     match err {
@@ -621,7 +632,7 @@ fn per_launch_timeout_takes_precedence_over_device_default() {
         .unwrap();
     // Device default is long; per-launch override is short.
     d.set_default_launch_timeout(Duration::from_secs(3600));
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let opts = LaunchOptions::new(0x1).with_timeout(Duration::from_millis(10));
 
     let err = d.launch(&kernel, &opts).unwrap_err();
@@ -634,11 +645,36 @@ fn per_launch_timeout_takes_precedence_over_device_default() {
 }
 
 #[test]
+fn unbarriered_args_dma_wait_falls_back_to_default_timeout() {
+    // Without BARRIER the argument DMA is awaited inside `launch_async`. With
+    // no per-launch timeout that wait must take the device default, as the
+    // launch itself does, rather than wait without limit.
+    let base = 0x80_0000_0000u64;
+    let d = Device::with_transport(NullCqTransport::new(dram(base, 1 << 20, 0x10000, 4, 4096)))
+        .unwrap();
+    d.set_default_launch_timeout(Duration::from_millis(10));
+    let opts = LaunchOptions::new(0x1)
+        .with_args(vec![1u8; 24])
+        .without_barrier();
+
+    let err = d.launch(&kernel_at(base), &opts).unwrap_err();
+    match err {
+        Error::Timeout { operation, limit } => {
+            assert_eq!(operation, "DMA completion");
+            assert_eq!(limit, Duration::from_millis(10));
+        }
+        other => panic!("expected Error::Timeout, got {other:?}"),
+    }
+    // The launch command itself was never pushed.
+    assert_eq!(d.transport().pushed.borrow().len(), 1);
+}
+
+#[test]
 fn launch_spmd_opts_dispatches_with_opts_shire_mask() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 24, 0x10000, 4, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let args = ReduceArgs {
         input: 0x1000,
         out: 0x2000,
@@ -806,7 +842,7 @@ fn abandoned_tag_is_not_reissued_until_its_late_response_arrives() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 4, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
 
     // The first launch times out; its (failing) completion is withheld.
     d.transport().hold_launches.set(true);
@@ -846,7 +882,7 @@ fn args_slot_is_not_reused_while_its_launch_is_outstanding() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 8, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let opts = LaunchOptions::new(0x1).with_args(vec![7u8; 24]);
 
     let first = d.launch_async(&kernel, &opts).unwrap();
@@ -881,7 +917,7 @@ fn args_dma_is_collected_by_wait_launch_on_the_launch_queue() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 8, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let opts = LaunchOptions::new(0x1).on_sq(1).with_args(vec![3u8; 24]);
 
     // With BARRIER the argument DMA is pushed but not awaited: both responses
@@ -914,7 +950,7 @@ fn args_host_buffer_is_mapped_once_per_slot() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 8, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let opts = LaunchOptions::new(0x1).with_args(vec![9u8; 24]);
 
     for _ in 0..3 {
@@ -969,7 +1005,7 @@ fn sgemm_rejects_short_stride_and_absent_shires() {
     let base = 0x80_0000_0000u64;
     let d =
         Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 4, 4096))).unwrap();
-    let kernel = d.load_kernel(&minimal_elf(base)).unwrap();
+    let kernel = kernel_at(base);
     let (a, b, c) = (base + 0x1000, base + 0x2000, base + 0x3000);
 
     // K = 32 f32 values need 128 bytes per row of A; a 64-byte stride is short.
@@ -984,6 +1020,67 @@ fn sgemm_rejects_short_stride_and_absent_shires() {
 
     // Neither rejected call reached the device.
     assert!(pushed_of(&d, proto::msg_id::KERNEL_LAUNCH_CMD).is_empty());
+}
+
+#[test]
+fn sgemm_rejects_invalid_arguments_before_launch() {
+    let base = 0x80_0000_0000u64;
+    let d =
+        Device::with_transport(MockTransport::new(dram(base, 1 << 20, 0x10000, 4, 4096))).unwrap();
+    let kernel = kernel_at(base);
+    let (a, b, c) = (base + 0x1000, base + 0x2000, base + 0x3000);
+    let limit_message = |result: Result<()>| match result {
+        Err(Error::Limit(msg)) => msg,
+        other => panic!("expected Error::Limit, got {other:?}"),
+    };
+
+    // A zero dimension.
+    let msg = limit_message(et_soc1::sgemm(
+        &d, &kernel, 0, 16, 16, 1.0, a, 64, b, 64, 0.0, c, 64, 1,
+    ));
+    assert!(msg.contains("must all be >= 1"), "{msg}");
+
+    // n_shires = 0 would launch on no shires; 64 would overflow the mask shift.
+    for n_shires in [0, 64] {
+        let msg = limit_message(et_soc1::sgemm(
+            &d, &kernel, 16, 16, 16, 1.0, a, 64, b, 64, 0.0, c, 64, n_shires,
+        ));
+        assert!(msg.contains("must be in 1..=63"), "{msg}");
+    }
+
+    // Scaling other than alpha = 1, beta = 0.
+    let msg = limit_message(et_soc1::sgemm(
+        &d, &kernel, 16, 16, 16, 2.0, a, 64, b, 64, 0.0, c, 64, 1,
+    ));
+    assert!(msg.contains("alpha=2"), "{msg}");
+
+    // A matrix pointer that is not 64-byte aligned.
+    let msg = limit_message(et_soc1::sgemm(
+        &d,
+        &kernel,
+        16,
+        16,
+        16,
+        1.0,
+        a,
+        64,
+        b + 32,
+        64,
+        0.0,
+        c,
+        64,
+        1,
+    ));
+    assert!(msg.contains("matrix B"), "{msg}");
+
+    // A leading dimension that is not a multiple of 64 bytes.
+    let msg = limit_message(et_soc1::sgemm(
+        &d, &kernel, 16, 16, 16, 1.0, a, 64, b, 64, 0.0, c, 96, 1,
+    ));
+    assert!(msg.contains("leading dimension of C"), "{msg}");
+
+    // None of the rejected calls reached the device.
+    assert!(d.transport().pushed.borrow().is_empty());
 }
 
 #[test]
@@ -1006,6 +1103,28 @@ fn staging_buffer_is_reused_and_grown_by_powers_of_two() {
     // A larger transfer replaces it with the next power of two.
     d.memcpy_h2d(&[0u8; 300], 0x80_0000_0000).unwrap();
     assert_eq!(*d.transport().staging_allocations.borrow(), vec![128, 512]);
+}
+
+#[test]
+fn failure_within_a_multi_command_chunk_leaks_the_staging_buffer() {
+    // One node per command and 64-byte nodes: a 128-byte chunk needs two
+    // commands, both awaited by a single `await_dma` call.
+    let base = 0x80_0000_0000u64;
+    let d = Device::with_transport(MockTransport::new(dram(base, 1 << 20, 64, 1, 64))).unwrap();
+    d.transport().dma_fail_next.set(Some(1));
+
+    let err = d.memcpy_h2d(&[0u8; 128], base).unwrap_err();
+    assert!(matches!(err, Error::Device { code: 1, .. }));
+    assert_eq!(pushed_of(&d, proto::msg_id::DMA_WRITELIST_CMD).len(), 2);
+
+    // The second command was never awaited, so its DMA may still be in flight:
+    // the staging buffer must not be reused by the next transfer.
+    d.memcpy_h2d(&[0u8; 128], base).unwrap();
+    assert_eq!(*d.transport().staging_allocations.borrow(), vec![128, 128]);
+
+    // The abandoned command's late response was discarded on arrival rather
+    // than stashed, and its tag released.
+    assert!(d.transport().responses.borrow().is_empty());
 }
 
 #[test]

@@ -45,14 +45,10 @@ fn run() -> et_soc1::Result<()> {
     // --- Step 1: open and query topology ---------------------------------
     let device = Device::open(0)?;
     let topo = device.topology()?;
-    // Use all shires so that n_harts equals the number of output slots the
-    // kernel writes. Launching on first_shire() with n_harts = num_harts()
-    // (total across all shires) would leave most slots uninitialized, giving
-    // a corrupted reduction sum.
-    let shire_mask = topo.shire_mask;
-    let n_harts = topo.num_harts();
+    let (shire_mask, n_harts) = reduce_launch_shape(&topo)?;
     println!(
-        "device: {} shire(s) present (mask {:#x}), {} harts/shire",
+        "device: {} shire(s) present (mask {:#x}), {} harts/shire; \
+         reduction launched on mask {shire_mask:#x} ({n_harts} harts)",
         topo.num_shires(),
         topo.shire_mask,
         topo.harts_per_shire
@@ -77,14 +73,33 @@ fn run() -> et_soc1::Result<()> {
     // --- Step 5: launch on the fresh device to confirm health ------------
     println!("\nStep 4: kernel launch on re-opened device ...");
     let topo2 = device.topology()?;
-    let shire_mask2 = topo2.shire_mask;
-    let n_harts2 = topo2.num_harts();
+    let (shire_mask2, n_harts2) = reduce_launch_shape(&topo2)?;
     let kernel2 = device.load_kernel(&elf)?;
     launch_reduce(&device, &kernel2, shire_mask2, n_harts2)?;
     println!("  post-ETSOC-reset launch -- PASS");
 
     println!("\nreset_test PASSED");
     Ok(())
+}
+
+/// Returns the shire mask and hart count of a reduction launch: the run of
+/// present shires that begins at shire 0, and all of its harts.
+///
+/// `reduce-rs` numbers harts by global id (`shire * harts_per_shire + hart`),
+/// and harts with an id at or beyond `n_harts` contribute nothing. Only a
+/// contiguous run from shire 0 therefore makes every id below `n_harts` belong
+/// to a launched hart; with a gap in the present mask, the slices assigned to
+/// the absent shires would never be summed.
+fn reduce_launch_shape(topo: &et_soc1::topology::Topology) -> et_soc1::Result<(u64, u32)> {
+    let contiguous_shires = topo.shire_mask.trailing_ones();
+    if contiguous_shires == 0 {
+        return Err(et_soc1::Error::Limit(format!(
+            "reset_test requires shire 0 (present mask {:#x})",
+            topo.shire_mask
+        )));
+    }
+    let shire_mask = u64::MAX >> (64 - contiguous_shires);
+    Ok((shire_mask, contiguous_shires * topo.harts_per_shire))
 }
 
 /// Launch one reduction pass on `shire_mask` / `n_harts` and verify the result.

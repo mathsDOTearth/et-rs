@@ -12,8 +12,8 @@
 //! [`shire_id`], [`timestamp`], [`fence`], [`trace_str`], [`Grid`], and
 //! the [`tensor`], [`pmu`], and [`cache`] modules. The library compiles as a
 //! stub on any host target (useful for `rust-analyzer` and IDE tooling);
-//! [`MsgBuf`], [`device_slice`], [`scp_shire_base`], and
-//! [`et_abi::CACHE_LINE`] remain available on all targets.
+//! [`MsgBuf`], [`device_slice`], [`scp_shire_base`], [`et_abi::CACHE_LINE`],
+//! and the [`tensor_encoding`] module remain available on all targets.
 
 #![no_std]
 
@@ -110,32 +110,44 @@ pub fn shire_id() -> u32 {
 
 /// A cycle timestamp (`hpmcounter3`, CSR `0xC03`) for trace entry headers.
 ///
-/// Applies the RTLMIN-6496 workaround: four back-to-back reads of CSR `0xC03`
-/// in a 16-byte-aligned block; the fourth read is the reliable value.
+/// A read taken within about 10 cycles after the counter passes a multiple of
+/// 128 can return the new bits 6:0 with the previous bits 63:7, i.e. exactly
+/// 128 cycles low; the RTLMIN-6496 workaround (four reads in a 16-byte-aligned
+/// block) does not prevent this. The read is therefore repeated whilst bits
+/// 6:0 are below 16, which costs at most 16 cycles. On aifoundry3 this gave no
+/// decreases in 14 x 10^6 reads, against about 6 x 10^5 for a single read
+/// (`repro/hpmcounter-backwards`). Differences between timestamps should
+/// nevertheless saturate.
+///
+/// The number of reads is bounded by [`TIMESTAMP_MAX_READS`], after which the
+/// last value is returned unguarded. A counter that advances once per cycle
+/// leaves the guarded range within 16 cycles, well inside the bound; the bound
+/// matters only when `hpmcounter3` does not count cycles (firmware may assign
+/// another event to `mhpmevent3`, and an emulator may hold the counter
+/// constant), in which case an unbounded loop would never return.
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub fn timestamp() -> u64 {
-    let v: u64;
-    // SAFETY: reads a U-mode-accessible performance-counter CSR with no
-    // side effects. Four reads are required by the RTLMIN-6496 erratum;
-    // a single asm block prevents the compiler inserting intervening code.
-    // `nomem` is omitted so the block is treated as a memory barrier.
-    unsafe {
-        asm!(
-            ".align 4",
-            "csrrs {v0}, 0xC03, x0",
-            "csrrs {v1}, 0xC03, x0",
-            "csrrs {v2}, 0xC03, x0",
-            "csrrs {v},  0xC03, x0",
-            v0 = out(reg) _,
-            v1 = out(reg) _,
-            v2 = out(reg) _,
-            v  = out(reg) v,
-            options(nostack, preserves_flags),
-        )
-    };
-    v
+    let mut value: u64 = 0;
+    for _ in 0..TIMESTAMP_MAX_READS {
+        // SAFETY: reads a U-mode-accessible performance-counter CSR with no
+        // side effects. `nomem` is omitted so that each read is treated as a
+        // memory barrier.
+        unsafe {
+            asm!("csrrs {value}, 0xC03, x0", value = out(reg) value, options(nostack, preserves_flags))
+        };
+        if value & 127 >= 16 {
+            break;
+        }
+    }
+    value
 }
+
+/// Upper bound on the reads made by [`timestamp`] whilst bits 6:0 of the
+/// counter remain below 16. Each read takes at least one cycle, so 32 reads
+/// span at least twice the 16-cycle guarded range of a cycle counter.
+#[cfg(target_arch = "riscv64")]
+pub const TIMESTAMP_MAX_READS: u32 = 32;
 
 /// Full hardware memory fence (`fence rw, rw`) that also bars compiler
 /// reordering. This is an ordering barrier, not an atomic operation.
@@ -438,6 +450,16 @@ pub mod pmu;
 /// `cacheops.h`.
 #[cfg(target_arch = "riscv64")]
 pub mod cache;
+
+/// Pure `xs` operand encodings of the tensor instructions.
+///
+/// Holds the field-packing builders ([`tensor_encoding::tensor_load_xs`],
+/// [`tensor_encoding::fma32_xs`], ...) and the [`tensor_encoding::TensorEvent`]
+/// and [`tensor_encoding::ReduceFunct`] enums. The module contains no inline
+/// assembly and is available on every target, so that its unit tests check
+/// each encoding against the PRM field tables under a host `cargo test`. The
+/// RISC-V-only [`tensor`] module re-exports every item.
+pub mod tensor_encoding;
 
 /// Packed-single (PS) SIMD intrinsics for 256-bit FP registers.
 ///
