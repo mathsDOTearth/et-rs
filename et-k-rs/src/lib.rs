@@ -85,6 +85,16 @@ const CB_SIZE_PER_HART: usize = 32;
 #[cfg(target_arch = "riscv64")]
 const CB_OFFSET_PER_HART: usize = 36;
 #[cfg(target_arch = "riscv64")]
+const CB_EVENT_MASK: usize = 44;
+#[cfg(target_arch = "riscv64")]
+const CB_ENABLE: usize = 57;
+/// `TRACE_ENABLE` in the SDK's `enum trace_enable`; `TRACE_DISABLE` is 1.
+#[cfg(target_arch = "riscv64")]
+const TRACE_ENABLE: u8 = 0;
+/// `TRACE_EVENT_STRING`: the `event_mask` bit that enables string entries.
+#[cfg(target_arch = "riscv64")]
+const TRACE_EVENT_STRING: u32 = 1;
+#[cfg(target_arch = "riscv64")]
 const TRACE_TYPE_STRING: u16 = 0;
 #[cfg(target_arch = "riscv64")]
 const ENTRY_HEADER_SIZE: usize = 16;
@@ -191,13 +201,27 @@ fn align8(n: usize) -> usize {
 /// this hart's trace buffer (`size_per_hart`), it is dropped. The SDK instead
 /// wraps to the start of the buffer, which overwrites earlier entries and
 /// depends on the buffer header type; dropping is the conservative choice.
+///
+/// Nothing is written unless the control block has tracing enabled and
+/// string events selected, the conditions the SDK's `Trace_String` checks.
+/// A launch without a trace configuration does not set up the control block,
+/// so its buffer address is whatever an earlier launch, or the firmware after
+/// a reset, left there. On hardware, writing through such an address ended the
+/// launch in an exception on shire 0, whose hart 0 called this function.
 #[cfg(target_arch = "riscv64")]
 pub fn trace_str(text: &[u8]) {
     let hid = hart_id();
     let str_len = align8(text.len() + 1).min(TRACE_STRING_MAX);
     let entry_len = ENTRY_HEADER_SIZE + str_len;
     let cb = CB_BASE + cb_index(hid) * CB_STRIDE;
-    // SAFETY: firmware populated the CB at this fixed address before launch.
+    // SAFETY: the control-block array is at this fixed address whether or not
+    // the launch configured tracing; only its contents may be stale.
+    let enable = unsafe { read_volatile((cb + CB_ENABLE) as *const u8) };
+    let events = unsafe { read_volatile((cb + CB_EVENT_MASK) as *const u32) };
+    if enable != TRACE_ENABLE || events & TRACE_EVENT_STRING == 0 {
+        return;
+    }
+    // SAFETY: as above.
     let base = unsafe { read_volatile((cb + CB_BASE_PER_HART) as *const u64) } as usize;
     let size = unsafe { read_volatile((cb + CB_SIZE_PER_HART) as *const u32) } as usize;
     let offset = unsafe { read_volatile((cb + CB_OFFSET_PER_HART) as *const u32) };
