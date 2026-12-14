@@ -92,14 +92,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- **`et-k-rs`**: `trace_str` wrote through the trace control block even
-  when the launch had not configured tracing, so the buffer address was
-  whatever an earlier launch, or the firmware after a reset, had left there.
-  On aifoundry3, `reset_test` launched `reduce-rs` without tracing and the
-  launch ended in an exception on shire 0, whose hart 0 writes the trace line,
-  once after a CM reset and once after a full reset. It now writes nothing
-  unless the control block has tracing enabled and string events selected,
-  as the SDK's `Trace_String` requires.
+- **`et-k-rs`**: `trace_str` wrote through the trace control block
+  whenever its buffer address was non-zero, even when the launch had not
+  configured tracing. On such a launch the firmware sets the control block's
+  `enable` to `TRACE_DISABLE` but leaves the buffer address unchanged
+  (`pre_kernel_setup` and `Trace_Init_UMode` in the et-platform
+  WorkerMinion runtime), so the address was whatever an earlier launch had
+  left there. On aifoundry3, `reset_test` launched `reduce-rs` without
+  tracing and the launch ended in an exception on shire 0, whose hart 0
+  writes the trace line, once after a CM reset and once after a full reset.
+  `trace_str` now writes nothing unless `enable` is `TRACE_ENABLE` and string
+  events are selected in `event_mask`, as the SDK's `Trace_String` requires.
+  `reset_test` now passes all four steps, and the traced `reduce` and `hello`
+  examples still produce their trace lines.
 
 - **`et-k-rs`**: `timestamp` could return a value exactly 128 cycles low. A
   read of `hpmcounter3` within about 10 cycles after the counter passes a
