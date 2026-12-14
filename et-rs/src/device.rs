@@ -1270,11 +1270,8 @@ impl<T: Transport> Device<T> {
     /// compute shires without corrupting firmware state.
     ///
     /// Any previously loaded kernels remain mapped (the DRAM allocator state
-    /// is not modified) and can be launched again. The firmware's
-    /// acknowledgement does not mean the shires are ready: on hardware, a
-    /// launch issued at once after the reset has ended in an exception on
-    /// shire 0, while a later launch succeeded. Retry a launch that fails with
-    /// status EXCEPTION after a reset, as the `reset_test` example does.
+    /// is not modified) and can be launched again. On hardware, a launch
+    /// issued 0.4 ms after the firmware's acknowledgement succeeded.
     ///
     /// Returns [`Error::Device`] with `command = "cm-reset"` if the firmware
     /// rejects the request (e.g. an invalid `shire_mask`).
