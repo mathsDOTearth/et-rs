@@ -1269,9 +1269,12 @@ impl<T: Transport> Device<T> {
     /// is the appropriate response to a kernel that has hung inside the RISC-V
     /// compute shires without corrupting firmware state.
     ///
-    /// On success the reset shires are ready for a new kernel launch. Any
-    /// previously loaded kernels remain mapped (the DRAM allocator state is
-    /// not modified); loaded kernels can be launched again immediately.
+    /// Any previously loaded kernels remain mapped (the DRAM allocator state
+    /// is not modified) and can be launched again. The firmware's
+    /// acknowledgement does not mean the shires are ready: on hardware, a
+    /// launch issued at once after the reset has ended in an exception on
+    /// shire 0, while a later launch succeeded. Retry a launch that fails with
+    /// status EXCEPTION after a reset, as the `reset_test` example does.
     ///
     /// Returns [`Error::Device`] with `command = "cm-reset"` if the firmware
     /// rejects the request (e.g. an invalid `shire_mask`).
