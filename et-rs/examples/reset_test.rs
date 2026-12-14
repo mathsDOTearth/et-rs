@@ -21,8 +21,6 @@
 //! RESULT PASS line will do.
 
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use et_abi::{DeviceArgs, ReduceArgs};
 use et_soc1::{Device, LaunchOptions};
@@ -63,9 +61,8 @@ fn run() -> et_soc1::Result<()> {
 
     // --- Step 3: launch to confirm the device is still usable ------------
     println!("\nStep 2: kernel launch after CM reset ...");
-    let reset_at = Instant::now();
     let kernel = device.load_kernel(&elf)?;
-    launch_reduce_after_cm_reset(&device, &kernel, shire_mask, n_harts, reset_at)?;
+    launch_reduce(&device, &kernel, shire_mask, n_harts)?;
     println!("  post-CM-reset launch -- PASS");
 
     // --- Step 4: full ETSOC reset (consumes device, closes fd) -----------
@@ -103,51 +100,6 @@ fn reduce_launch_shape(topo: &et_soc1::topology::Topology) -> et_soc1::Result<(u
     }
     let shire_mask = u64::MAX >> (64 - contiguous_shires);
     Ok((shire_mask, contiguous_shires * topo.harts_per_shire))
-}
-
-/// Delays before each retry of the first launch after a CM reset; the first
-/// attempt is immediate. About 6.4 s in all.
-const CM_RESET_RETRY_DELAYS_MS: [u64; 7] = [50, 100, 200, 400, 800, 1600, 3200];
-
-/// Launch the reduction after a CM reset, retrying while the launch ends in
-/// an exception.
-///
-/// On aifoundry3 the firmware acknowledges `CM_RESET_CMD` before shire 0 can
-/// run a kernel: the first launch faulted on shire 0 with status EXCEPTION,
-/// and a launch from a new process moments later passed. Each failed attempt
-/// is printed, with the time since the reset, so that a run shows how long the
-/// shires take to become ready. Any other error ends the test at once.
-fn launch_reduce_after_cm_reset(
-    device: &Device<et_soc1::transport::IoctlTransport>,
-    kernel: &et_soc1::LoadedKernel,
-    shire_mask: u64,
-    n_harts: u32,
-    reset_at: Instant,
-) -> et_soc1::Result<()> {
-    let mut delays = CM_RESET_RETRY_DELAYS_MS.iter();
-    for attempt in 1.. {
-        match launch_reduce(device, kernel, shire_mask, n_harts) {
-            Ok(()) => {
-                println!(
-                    "  launch attempt {attempt} succeeded {:.0?} after the CM reset",
-                    reset_at.elapsed()
-                );
-                return Ok(());
-            }
-            Err(e @ et_soc1::Error::KernelLaunch { status: 2, .. }) => {
-                println!(
-                    "  launch attempt {attempt} failed {:.0?} after the CM reset: {e}",
-                    reset_at.elapsed()
-                );
-                match delays.next() {
-                    Some(&ms) => thread::sleep(Duration::from_millis(ms)),
-                    None => return Err(e),
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!("the retry loop returns once the delays are exhausted")
 }
 
 /// Launch one reduction pass on `shire_mask` / `n_harts` and verify the result.
