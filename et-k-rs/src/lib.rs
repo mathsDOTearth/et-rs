@@ -204,10 +204,10 @@ fn align8(n: usize) -> usize {
 ///
 /// Nothing is written unless the control block has tracing enabled and
 /// string events selected, the conditions the SDK's `Trace_String` checks.
-/// A launch without a trace configuration does not set up the control block,
-/// so its buffer address is whatever an earlier launch, or the firmware after
-/// a reset, left there. On hardware, writing through such an address ended the
-/// launch in an exception on shire 0, whose hart 0 called this function.
+/// On a launch without a trace configuration the firmware sets `enable` to
+/// `TRACE_DISABLE` but leaves the buffer address as an earlier launch left it.
+/// On hardware, writing through such an address ended the launch in an
+/// exception on shire 0, whose hart 0 called this function.
 #[cfg(target_arch = "riscv64")]
 pub fn trace_str(text: &[u8]) {
     let hid = hart_id();
