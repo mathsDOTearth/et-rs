@@ -8,6 +8,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 Version 0.2.0, requiring the SDK crates at 0.7.0. The launch arguments and the
 workspace layout change, so `et-llm-rs` and `et-llm-k-rs` 0.2.0 must be used
 together.
@@ -37,7 +39,10 @@ together.
     wait, so no wait is circular. On 32 shires the critical path of the
     causal 32-head 512 x 512 case falls from 32 key blocks to 17, and on
     aifoundry3 its time from 1,342,908 cycles (items, same run) to
-    1,039,464, 1.29 times faster; pairs took 1,219,601. A flag
+    1,039,464, 1.29 times faster; pairs took 1,219,601. Split pairs took
+    0.92 times as long as items at 16 query blocks per head but 1.08 times
+    at 8, so the launcher chooses a pair schedule only from 16 query blocks
+    (`PAIR_SCHEDULE_MIN_QUERY_BLOCKS`). A flag
     that does not arrive within 2^31 cycles makes the query block's output
     NaN, and the kernel returns status 2.
 - **`et-llm-rs`**: `AttentionArgs` gains `schedule` and `epoch` (80 bytes);
@@ -54,8 +59,9 @@ together.
   tests of its coverage, lockstep and wait properties, and of every schedule
   in an f64 model against the exact softmax.
 - **`et-llm-rs`**: `attention::Schedule`, `AttentionShape::schedule` (`None`
-  selects items without causal masking, split pairs when every task has a
-  Minion, and pairs otherwise), `AttentionShape::resolved_schedule`,
+  selects items without causal masking or below 16 query blocks, then split
+  pairs when every task has a Minion, and pairs otherwise),
+  `attention::PAIR_SCHEDULE_MIN_QUERY_BLOCKS`, `AttentionShape::resolved_schedule`,
   `AttentionShape::attention_schedule`, `AttentionShape::block_pairs` and
   `attention::next_launch_epoch`.
 - **Examples**: `attention` adds causal cases under each schedule, with even
@@ -96,5 +102,6 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...HEAD
+[0.2.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...et-llm-v0.2.0
 [0.1.0]: https://github.com/mathsDOTearth/et-rs/releases/tag/et-llm-v0.1.0

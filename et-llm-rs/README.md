@@ -44,7 +44,7 @@ its mapping onto the Minion.
 | `causal` | requires `seq_q == seq_kv`; query `i` attends to keys `0..=i` |
 | `v_layout` | `RowMajor` (`[batch_heads][seq_kv][head_dim]`) or `Transposed` (`[batch_heads][head_dim][seq_kv]`) |
 | `n_shires` | 1 to 63, every launched shire present |
-| `schedule` | `None` (chosen by `resolved_schedule`), `Items`, or with `causal` `Pairs` or `SplitPairs`; `SplitPairs` requires `batch_heads * seq_q / 16 <= 32 n_shires` |
+| `schedule` | `None` (chosen by `resolved_schedule`: a pair schedule only when causal with at least 16 query blocks), `Items`, or with `causal` `Pairs` or `SplitPairs`; `SplitPairs` requires `batch_heads * seq_q / 16 <= 32 n_shires` |
 
 Q and O are `[batch_heads][seq_q][head_dim]` and K is
 `[batch_heads][seq_kv][head_dim]`, all row-major `f32` at 64-byte-aligned

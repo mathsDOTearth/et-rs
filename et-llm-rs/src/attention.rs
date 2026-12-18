@@ -75,6 +75,13 @@ impl VLayout {
     }
 }
 
+/// Least number of query blocks (`seq_q / 16`) for which
+/// [`AttentionShape::resolved_schedule`] chooses a pair schedule under causal
+/// masking. On aifoundry3 (32 shires, `head_dim` 64) split pairs took 1.08
+/// times as long as items at 8 query blocks per head, 0.92 times at 16 and
+/// 0.81 times at 32.
+pub const PAIR_SCHEDULE_MIN_QUERY_BLOCKS: u32 = 16;
+
 /// Division of the work of a launch into tasks (see [`AttentionSchedule`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Schedule {
@@ -182,25 +189,29 @@ impl AttentionShape {
     }
 
     /// The schedule of a launch on `n_shires` shires: [`schedule`](Self::schedule)
-    /// if set, otherwise [`Schedule::Items`] without causal masking,
-    /// [`Schedule::SplitPairs`] with causal masking when it has a Minion for
-    /// every task (`batch_heads * seq_q / 16 <= 32 n_shires`), and
-    /// [`Schedule::Pairs`] otherwise.
+    /// if set, otherwise [`Schedule::Items`] without causal masking or with
+    /// fewer than [`PAIR_SCHEDULE_MIN_QUERY_BLOCKS`] query blocks per head;
+    /// otherwise [`Schedule::SplitPairs`] when it has a Minion for every task
+    /// (`batch_heads * seq_q / 16 <= 32 n_shires`), and [`Schedule::Pairs`]
+    /// when it has not.
     ///
     /// On 32 shires the causal choice shortens the critical path of a
     /// 512-query head from 32 key blocks (items) to 17 (split pairs) when
     /// there are at most 32 heads, and leaves it at about `seq_q / 16 + 1`
     /// (pairs) for larger batches, where the shorter tasks of
-    /// [`Schedule::Items`] would leave Minions idle in proportion.
+    /// [`Schedule::Items`] would leave Minions idle in proportion. For short
+    /// sequences the extra query preparation and the combination of split
+    /// pairs outweigh the key blocks saved.
     pub fn resolved_schedule(&self, n_shires: u32) -> Schedule {
         if let Some(schedule) = self.schedule {
             return schedule;
         }
-        if !self.causal {
+        let query_blocks = self.seq_q / ATTENTION_BLOCK;
+        if !self.causal || query_blocks < PAIR_SCHEDULE_MIN_QUERY_BLOCKS {
             return Schedule::Items;
         }
         let minions = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
-        let tasks = u64::from(self.batch_heads) * u64::from(self.seq_q / ATTENTION_BLOCK);
+        let tasks = u64::from(self.batch_heads) * u64::from(query_blocks);
         if tasks <= minions {
             Schedule::SplitPairs
         } else {
@@ -472,8 +483,8 @@ mod tests {
         assert_eq!(args.causal, 1);
         assert_eq!(args.v_layout, ATTENTION_V_TRANSPOSED);
         assert_eq!(args.n_shires, 2);
-        // 4 heads x 4 query blocks fit on 64 Minions.
-        assert_eq!(args.schedule, ATTENTION_SCHEDULE_SPLIT_PAIRS);
+        // 4 query blocks per head are too few for a pair schedule.
+        assert_eq!(args.schedule, ATTENTION_SCHEDULE_ITEMS);
         assert_eq!(args.epoch, 1);
         let expected = 0.125_f32 * core::f32::consts::LOG2_E;
         assert_eq!(f32::from_bits(args.scale_log2_bits), expected);
@@ -566,6 +577,13 @@ mod tests {
             shape.attention_schedule(32).unwrap().critical_key_blocks(),
             17
         );
+        // 16 query blocks is the least for a pair schedule.
+        let mut short = AttentionShape::new(16, 256, 256, 64);
+        short.causal = true;
+        assert_eq!(short.resolved_schedule(32), Schedule::SplitPairs);
+        short.seq_q = 240;
+        short.seq_kv = 240;
+        assert_eq!(short.resolved_schedule(32), Schedule::Items);
         // On 16 shires the split tasks no longer fit.
         assert_eq!(shape.resolved_schedule(16), Schedule::Pairs);
         assert_eq!(

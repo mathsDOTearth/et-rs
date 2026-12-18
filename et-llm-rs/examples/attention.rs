@@ -113,11 +113,13 @@ fn cases(n_shires: u32) -> Vec<Case> {
         ),
         case("causal", (8, 128, 128, 64), true, RowMajor),
         case("causal, V transposed", (8, 128, 128, 64), true, Transposed),
+        // Eight query blocks are too few for the launcher to choose a pair
+        // schedule; these cases force each, for coverage and comparison.
         scheduled_case(
-            "causal, items",
+            "causal, split pairs",
             (8, 128, 128, 64),
             RowMajor,
-            Schedule::Items,
+            Schedule::SplitPairs,
         ),
         scheduled_case(
             "causal, pairs",
@@ -127,7 +129,12 @@ fn cases(n_shires: u32) -> Vec<Case> {
         ),
         // Nine query blocks: a singleton middle task under pairs, and an
         // unpaired middle block under split pairs. 27 tasks fit on one shire.
-        case("causal, odd blocks", (3, 144, 144, 64), true, RowMajor),
+        scheduled_case(
+            "causal, odd blocks, split",
+            (3, 144, 144, 64),
+            RowMajor,
+            Schedule::SplitPairs,
+        ),
         scheduled_case(
             "causal, odd blocks, pairs",
             (3, 144, 144, 64),
@@ -137,8 +144,8 @@ fn cases(n_shires: u32) -> Vec<Case> {
         sharp,
         case("head_dim 128", (4, 128, 256, 128), false, RowMajor),
         case("throughput, causal", (32, 512, 512, 64), true, RowMajor),
-        // Sixteen query blocks, between the two causal sizes above, to
-        // locate the length at which split pairs overtakes items.
+        // Sixteen query blocks, the least for which the launcher chooses a
+        // pair schedule (`PAIR_SCHEDULE_MIN_QUERY_BLOCKS`).
         case("causal 256", (16, 256, 256, 64), true, RowMajor),
         scheduled_case(
             "causal 256, items",
@@ -201,6 +208,15 @@ fn main() -> Result<()> {
     // rewound between cases, so that no tensor load can be served a line
     // that an earlier launch left in L2 or L3 at the same address.
     for case in cases(n_shires) {
+        // Split pairs needs a Minion for every task.
+        if case.shape.attention_schedule(n_shires).is_none() {
+            println!(
+                "  {:<28} skipped: the {} schedule does not fit on {n_shires} shires",
+                case.name,
+                case.shape.resolved_schedule(n_shires).name()
+            );
+            continue;
+        }
         if !run_case(&dev, &kernel, &case, n_shires, clock_mhz)? {
             failed_cases += 1;
         }

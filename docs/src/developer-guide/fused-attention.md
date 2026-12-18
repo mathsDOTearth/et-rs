@@ -205,16 +205,25 @@ each step; pairs reads two blocks with 16 Minions, and the non-causal case
 one block with 32, and neither slows. The resource that saturates is not yet
 identified.
 
-For small causal launches split pairs loses: 8 heads of 128 queries took
-419,318 cycles under split pairs (critical path 5) and 383,486 under items
-(path 8), the extra query preparation and the combination outweighing the
-three key blocks saved. Pairs took 518,660 there, its 32 tasks giving each
-shire a single Minion and so no sharing at all.
+For short sequences split pairs loses. A second run compared the two
+schedules at three lengths (causal, `head_dim` 64):
+
+| Heads x sequence | Query blocks | Split pairs | Items | Ratio |
+|---|---|---|---|---|
+| 8 x 128 | 8 | 417,704 | 385,032 | 1.08 |
+| 16 x 256 | 16 | 560,370 | 609,553 | 0.92 |
+| 32 x 512 | 32 | 1,049,350 | 1,301,575 | 0.81 |
+
+At 8 query blocks the extra query preparation and the combination outweigh
+the three key blocks saved, hence the threshold of 16. Pairs took 518,393
+cycles at 8 x 128, its 32 tasks giving each shire a single Minion and so no
+sharing at all.
 
 Unless `AttentionShape::schedule` fixes one,
-`AttentionShape::resolved_schedule` chooses: items without causal masking;
-split pairs with causal masking when `batch_heads * seq_q / 16 <= 32 n_shires`;
-pairs otherwise.
+`AttentionShape::resolved_schedule` chooses: items without causal masking,
+or with fewer than 16 query blocks per head
+(`PAIR_SCHEDULE_MIN_QUERY_BLOCKS`); otherwise split pairs when
+`batch_heads * seq_q / 16 <= 32 n_shires`, and pairs when not.
 
 ### Combination under split pairs
 
@@ -356,7 +365,8 @@ itself and returns a non-zero status if they fail.
 The figures below are those of 0.1.0, on aifoundry3 (600 MHz, 32 shires,
 2026-12-18); every case of the example passed. Under 0.2.0 the non-causal
 cases run as before (the 0.2.0 run gave 1,242,570 cycles for the non-causal
-throughput case), and the causal cases move to the split-pairs schedule (see
+throughput case), as do the causal cases of fewer than 16 query blocks; the
+causal throughput case moves to the split-pairs schedule (see
 [Lockstep schedules](#lockstep-schedules)).
 FLOP counts are those executed: `4 * seq_q * seq_kv * head_dim` per head, and
 for the causal cases only the key blocks visited. Device rates are derived from
