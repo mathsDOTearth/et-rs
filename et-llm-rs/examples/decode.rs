@@ -961,7 +961,7 @@ fn unknown_operator_case(bench: &Bench, kernel: &LoadedKernel, n_shires: u32) ->
         if passed { "pass" } else { "FAIL" },
         match outcome {
             Err(error) => format!("rejected ({error})"),
-            Ok(_) => "accepted".to_string(),
+            Ok(_) => "accepted; the firmware did not report the kernel's status -2".to_string(),
         }
     );
     passed

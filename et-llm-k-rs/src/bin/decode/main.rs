@@ -57,9 +57,15 @@ use et_llm::abi::{
 kernel_entry!();
 
 /// Return code for arguments that the host launcher would have rejected.
-pub const STATUS_BAD_ARGUMENTS: i64 = 1;
+///
+/// The status codes are negative because the firmware completes a launch
+/// normally whatever positive value its kernel returns (observed on
+/// aifoundry3); whether a negative value is reported as
+/// `DEV_OPS_API_KERNEL_LAUNCH_RESPONSE_USER_ERROR` is tested by the
+/// unknown-operator case of the `decode` example.
+pub const STATUS_BAD_ARGUMENTS: i64 = -1;
 /// Return code for an operator code that this image does not implement.
-pub const STATUS_UNKNOWN_OPERATOR: i64 = 2;
+pub const STATUS_UNKNOWN_OPERATOR: i64 = -2;
 
 /// Bytes of one cache line: sixteen f32.
 pub const LINE: usize = CACHE_LINE;

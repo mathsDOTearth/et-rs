@@ -27,7 +27,8 @@ single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI and
   `EVICT` (writes back and invalidates a weight region after upload). Every
   operator invalidates its vector inputs before reading and writes back every
   line it writes; workers are the even harts. Unknown operators return status
-  2 and invalid arguments status 1.
+  -2 and invalid arguments status -1 (negative, since the firmware completes
+  a launch normally whatever positive value the kernel returns).
 - **`et-llm-k-rs`**: wrappers for `FCVT.PS.F16`, `FSLLI.PI`, `FSRLI.PI`,
   `FOR.PI` and the memory form of `FBC.PS`, local to `decode-rs` until they
   move to `et-k-rs`.
