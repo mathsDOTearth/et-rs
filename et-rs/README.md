@@ -476,9 +476,10 @@ one chunk overlaps the DMA of the other.
 To remove the host copy altogether, allocate a `PinnedBuffer` with
 `Device::alloc_pinned`, produce or consume the data in place, and transfer it
 with `Device::memcpy_h2d_pinned`/`memcpy_d2h_pinned`; on aifoundry3 a 64 MiB
-host-to-device transfer then takes 5.5 ms (12.2 GB/s) against 11.9 ms staged. If a transfer fails whilst the
-device may still be accessing a staging or pinned buffer, its mapping is leaked
-rather than reused.
+transfer in either direction then takes about 8.5 ms (7.9 GB/s) against about
+11.9 ms (5.6 GB/s) staged, roughly 70% of the staged time. If a transfer fails
+whilst the device may still be accessing a staging or pinned buffer, its
+mapping is leaked rather than reused.
 
 The buffers themselves come from the transport:
 

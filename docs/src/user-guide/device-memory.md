@@ -82,8 +82,9 @@ one chunk overlaps the DMA of the other.
 For large or repeated transfers, [`Device::alloc_pinned`] returns a
 [`PinnedBuffer`] that the device reads and writes directly;
 [`Device::memcpy_h2d_pinned`] and [`Device::memcpy_d2h_pinned`] then issue the
-DMA with no host copy. On aifoundry3 a 64 MiB host-to-device transfer takes
-5.5 ms (12.2 GB/s) from a pinned buffer, against 11.9 ms staged.
+DMA with no host copy. On aifoundry3 a 64 MiB transfer in either direction
+takes about 8.5 ms (7.9 GB/s) from a pinned buffer, against about 11.9 ms
+(5.6 GB/s) staged, roughly 70% of the staged time.
 
 ```rust,ignore
 let mut pinned = device.alloc_pinned(64 << 20)?;

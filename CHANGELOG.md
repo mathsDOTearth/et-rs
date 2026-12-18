@@ -69,10 +69,10 @@ CSRs, previously planned for 0.7.0, move to 0.8.0.
   accesses directly by DMA, allocated with `Device::alloc_pinned` and
   transferred with `Device::memcpy_h2d_pinned`/`memcpy_d2h_pinned` (and their
   `_opts` variants). Data is produced and consumed in place, removing the host
-  staging copy, which on hardware costs more than the DMA itself for large
-  transfers. A buffer is tied to the device that created it; if a transfer
-  fails with DMA possibly in flight, its mapping is leaked and it becomes
-  empty.
+  staging copy; on aifoundry3 a 64 MiB pinned transfer takes about 8.5 ms
+  against about 11.9 ms staged. A buffer is tied to the device that created
+  it; if a transfer fails with DMA possibly in flight, its mapping is leaked
+  and it becomes empty.
 - **Examples**: `bench` reports host-side baselines: the device's DMA limits,
   DMA staging-buffer allocation and host copy cost, launch latency (one shire,
   all shires, with and without staged arguments) and
