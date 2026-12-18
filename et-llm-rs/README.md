@@ -12,13 +12,13 @@ run without it.
 
 | Module | Feature | Contents |
 |--------|---------|----------|
-| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing. |
-| `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `alloc_workspace`, `attention_args`, `attention`. |
+| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionPartition`, the work partition shared by host and kernel. |
+| `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.1", default-features = false }
+et-llm-rs = { version = "0.2", default-features = false }
 ```
 
 ## Fused attention
@@ -44,14 +44,22 @@ its mapping onto the Minion.
 | `causal` | requires `seq_q == seq_kv`; query `i` attends to keys `0..=i` |
 | `v_layout` | `RowMajor` (`[batch_heads][seq_kv][head_dim]`) or `Transposed` (`[batch_heads][head_dim][seq_kv]`) |
 | `n_shires` | 1 to 63, every launched shire present |
+| `min_block_pairs_per_worker` | at least 1 (default 4); bounds the number of workers for small problems |
 
 Q and O are `[batch_heads][seq_q][head_dim]` and K is
 `[batch_heads][seq_kv][head_dim]`, all row-major `f32` at 64-byte-aligned
 device addresses. The kernel also needs a workspace of
 `attention_workspace_bytes(head_dim, n_shires)` bytes (`alloc_workspace`
 allocates it), which may be reused between launches of the same `head_dim`
-and shire count. `attention_args` checks every constraint, including buffer
-extents and alignment, before anything is launched.
+and shire count that do not run concurrently. `attention_args` checks every
+constraint, including buffer extents and alignment, before anything is
+launched.
+
+The work is divided by (query block, key block) pair rather than by query
+block, so a causal launch is balanced across the Minions: an item whose key
+range straddles two workers is computed in parts and combined on the device
+(see the [guide chapter](../docs/src/developer-guide/fused-attention.md#distribution)).
+`AttentionShape::workers` reports the number of workers a launch will use.
 
 ```rust,no_run
 use et_llm::attention::{AttentionBuffers, AttentionShape, alloc_workspace, attention};
@@ -86,9 +94,10 @@ fn main() -> Result<()> {
 ## Example
 
 `examples/attention.rs` runs single-tile, multi-block, causal, sharp-softmax
-and `head_dim` 128 cases in both V layouts, checks every output element
-against an f64 reference (absolute tolerance 1e-4), and reports cycles and
-GFLOP/s for two 32-head, 512 x 512 throughput cases. On aifoundry3 the
+and `head_dim` 128 cases in both V layouts, and cases whose items are split
+between workers, checks every output element against an f64 reference
+(absolute tolerance 1e-4), and reports the worker count, cycles and GFLOP/s,
+including for two 32-head, 512 x 512 throughput cases. On aifoundry3 the
 non-causal case runs at about 1,040 GFLOP/s on 32 shires (see the
 [guide chapter](../docs/src/developer-guide/fused-attention.md) for all
 figures). From the repository root, on hardware:

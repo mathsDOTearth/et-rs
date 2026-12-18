@@ -14,9 +14,14 @@
 //! - a sharp softmax, with scores spanning tens of units, where the running
 //!   maximum changes between blocks and the rescaling factor is far from 1;
 //! - `head_dim` 16, 64 and 128 (one, four and eight tiles per product);
-//! - a single work item on a multi-shire launch (idle Minions and shires).
+//! - a single work item on a multi-shire launch (idle Minions and shires);
+//! - items split between workers and combined through L3: causal launches,
+//!   one with a single (query block, key block) pair per worker, so that an
+//!   item of `k` key blocks is computed by `k` workers, and a non-causal
+//!   launch with more items than Minions.
 //!
-//! O is prefilled with NaN, so an unwritten element fails the check.
+//! O is prefilled with NaN, so an unwritten element fails the check, as does
+//! an item whose combination timed out (the kernel writes NaN).
 //!
 //! Run on hardware:
 //!   cargo run --release -p et-llm-rs --example attention -- <attention-rs> [n_shires]
@@ -39,14 +44,14 @@ const ABSOLUTE_TOLERANCE: f64 = 1e-4;
 
 /// One test configuration.
 struct Case {
-    name: &'static str,
+    name: String,
     shape: AttentionShape,
     /// Q and K elements are drawn uniformly from `[-qk_range, qk_range)`.
     qk_range: f32,
 }
 
 fn case(
-    name: &'static str,
+    name: &str,
     (batch_heads, seq_q, seq_kv, head_dim): (u32, u32, u32, u32),
     causal: bool,
     v_layout: VLayout,
@@ -55,16 +60,25 @@ fn case(
     shape.causal = causal;
     shape.v_layout = v_layout;
     Case {
-        name,
+        name: name.to_string(),
         shape,
         qk_range: 2.0,
     }
 }
 
-fn cases() -> Vec<Case> {
+fn cases(n_shires: u32) -> Vec<Case> {
     use VLayout::{RowMajor, Transposed};
     let mut sharp = case("sharp softmax", (4, 64, 256, 64), false, RowMajor);
     sharp.shape.scale = 1.0;
+    let mut finest = case(
+        "causal, one pair per worker",
+        (8, 128, 128, 64),
+        true,
+        RowMajor,
+    );
+    finest.shape.min_block_pairs_per_worker = 1;
+    // 16 items per head: 32 more items than Minions.
+    let split_heads = 2 * n_shires + 2;
     vec![
         case("single tile", (1, 16, 16, 16), false, RowMajor),
         case(
@@ -82,6 +96,7 @@ fn cases() -> Vec<Case> {
         ),
         case("causal", (8, 128, 128, 64), true, RowMajor),
         case("causal, V transposed", (8, 128, 128, 64), true, Transposed),
+        finest,
         sharp,
         case("head_dim 128", (4, 128, 256, 128), false, RowMajor),
         case("throughput, causal", (32, 512, 512, 64), true, RowMajor),
@@ -90,6 +105,12 @@ fn cases() -> Vec<Case> {
             (32, 512, 512, 64),
             false,
             Transposed,
+        ),
+        case(
+            "non-causal, split items",
+            (split_heads, 256, 256, 64),
+            false,
+            RowMajor,
         ),
     ]
 }
@@ -115,7 +136,7 @@ fn main() -> Result<()> {
     // Every configuration has its own allocations: the allocator is not
     // rewound between cases, so that no tensor load can be served a line
     // that an earlier launch left in L2 or L3 at the same address.
-    for case in cases() {
+    for case in cases(n_shires) {
         if !run_case(&dev, &kernel, &case, n_shires, clock_mhz)? {
             failed_cases += 1;
         }
@@ -264,13 +285,14 @@ fn run_case(
         },
     );
     println!(
-        "  {:<28} heads {:>3}, seq {:>3} x {:>3}, d {:>3}: {} ({cycles} cycles, {rate_text}), \
-         max error {max_error:.2e}",
+        "  {:<28} heads {:>3}, seq {:>3} x {:>3}, d {:>3}, workers {:>4}: {} ({cycles} cycles, \
+         {rate_text}), max error {max_error:.2e}",
         case.name,
         shape.batch_heads,
         shape.seq_q,
         shape.seq_kv,
         shape.head_dim,
+        shape.workers(n_shires),
         if failures == 0 {
             "pass".to_string()
         } else {

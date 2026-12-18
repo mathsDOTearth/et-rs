@@ -19,7 +19,7 @@
 //! which leaves only [`abi`] and removes the dependency on `et-rs`:
 //!
 //! ```toml
-//! et-llm-rs = { version = "0.1", default-features = false }
+//! et-llm-rs = { version = "0.2", default-features = false }
 //! ```
 
 #![cfg_attr(not(feature = "host"), no_std)]
