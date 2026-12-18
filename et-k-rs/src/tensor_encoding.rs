@@ -116,11 +116,12 @@ pub enum ReduceFunct {
 // ---------------------------------------------------------------------------
 
 /// Returns the x31 value of a tensor load: the row stride (bits 47:6) with the
-/// wait-event selector ID in bit 0.
+/// wait-event selector ID in bit 0. Stride bits 5:0 are discarded, so that an
+/// unaligned stride cannot set the ID bit.
 #[must_use]
 #[inline]
 pub const fn load_stride_operand(stride: u64, id: bool) -> u64 {
-    stride | id as u64
+    (stride & ADDR_FIELD_47_6) | id as u64
 }
 
 /// Returns the xs value of a TensorLoad (CSR 0x83F) into the L1 scratchpad.
@@ -300,7 +301,7 @@ pub fn fma32_xs(
 /// depths. The xs bit layout is identical to [`fma32_xs`] except bits 3:1 =
 /// `001` (FMA16A32 TensorType selector).
 ///
-/// # Tile geometry -- ACOLS differs from FMA32
+/// # Tile geometry: ACOLS differs from FMA32
 ///
 /// The ACOLS field contracts a different number of K elements than in
 /// [`fma32_xs`]:
@@ -474,6 +475,8 @@ mod tests {
     fn load_stride_operand_places_id_in_bit_0() {
         assert_eq!(load_stride_operand(0x1000, false), 0x1000);
         assert_eq!(load_stride_operand(0x1000, true), 0x1001);
+        // An unaligned stride leaves the ID bit as requested.
+        assert_eq!(load_stride_operand(0x1041, false), 0x1040);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! and device addresses into typed slices.
 //!
 //! Launch arguments: the firmware delivers the launch command's
-//! `pointer_to_args` in register `a0` (verified on device -- despite the runtime
+//! `pointer_to_args` in register `a0` (verified on device, despite the runtime
 //! docs saying `ra`, `ra` is 0 at entry). `a0` flows straight through `_start`
 //! into `entry_point`'s first parameter, so no register shuffling is needed.
 

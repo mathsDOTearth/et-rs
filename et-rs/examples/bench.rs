@@ -6,12 +6,13 @@
 //!
 //! - **Staging buffer**: allocation and release of a transport DMA host buffer
 //!   (`mmap`/`munmap` of the driver's CMA region on the ioctl transport), which
-//!   every `memcpy_h2d`/`memcpy_d2h` currently pays once per call, and the host
-//!   copies into and out of a held buffer, which each transfer also performs.
+//!   `memcpy_h2d`/`memcpy_d2h` paid once per call before staging buffers were
+//!   made persistent, and the host copies into and out of a held buffer, which
+//!   each staged transfer still performs.
 //! - **Launch**: wall time of `launch` with the empty `null-rs` kernel on one
 //!   shire and on all shires, without arguments and with a 32-byte argument
-//!   blob. The difference between the last two is the cost of staging the
-//!   arguments by DMA before the launch command.
+//!   blob. The difference between the last two is the cost of the argument
+//!   DMA pushed with the launch command.
 //! - **DMA**: `memcpy_h2d` and `memcpy_d2h` from 64 B to 64 MiB. Each size is
 //!   checked once by a host-to-device-to-host round trip, so an optimisation
 //!   that corrupts data cannot report a speed-up.

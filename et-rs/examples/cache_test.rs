@@ -14,7 +14,7 @@
 //! Prior to 0.6.1 this example intermittently produced EXCEPTION (status 2) at
 //! 16 or more shires at a rate of 50-90 percent with a non-deterministic faulting-
 //! shire mask. Root cause: `alloc_padded` was called before `load_kernel`, placing
-//! the output buffer at DRAM base (`0x8005801000`) -- the same address to which
+//! the output buffer at DRAM base (`0x8005801000`), the same address to which
 //! `load_kernel` DMA-writes kernel code. Each Minion wrote its index into live
 //! kernel code pages; `flush_va` then flushed those dirty lines to DRAM,
 //! corrupting the kernel image. Calling `load_kernel` first (as documented on

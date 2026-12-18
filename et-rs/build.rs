@@ -5,9 +5,9 @@
 //! plain `cargo build` needs neither the Esperanto SDK nor bindgen. The SDK is
 //! consulted only for:
 //!
-//! * `--features regenerate-bindings` -- run bindgen against the SDK headers and
+//! * `--features regenerate-bindings`: run bindgen against the SDK headers and
 //!   rewrite the committed `src/bindings_*.rs` (maintainers only); and
-//! * `--features emu` -- compile and link the C++ software-emulator shim.
+//! * `--features emu`: compile and link the C++ software-emulator shim.
 //!
 //! The SDK location defaults to `/opt/et`, overridable via `ET_SDK_PREFIX`.
 

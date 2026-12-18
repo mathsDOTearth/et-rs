@@ -68,7 +68,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-et-rs = "0.6"
+et-rs = "0.7"
 ```
 
 To include the software-emulator backend (requires CMake and the SDK C++ libraries;
@@ -76,7 +76,7 @@ see [Requirements](#requirements)):
 
 ```toml
 [dependencies]
-et-rs = { version = "0.6", features = ["emu"] }
+et-rs = { version = "0.7", features = ["emu"] }
 ```
 
 The package name is `et-rs`; the compiled library is named `et_soc1` (matching the
@@ -137,7 +137,7 @@ No hardware or kernel driver is required; the emulator boots the SDK firmware
 internally and presents the same API surface:
 
 ```rust
-// Requires: et-rs = { version = "0.6", features = ["emu"] }
+// Requires: et-rs = { version = "0.7", features = ["emu"] }
 let device = et_soc1::Device::open_emulator("/opt/et", "/tmp/et-run")?;
 // The remainder of the programme is identical to the hardware path above.
 ```
@@ -218,17 +218,17 @@ on its own 64-byte cache line via `#[repr(align(64))]`. On the software-coherent
 ET-SoC-1, two values sharing a cache line written by distinct harts corrupt each
 other silently; `CachePadded` prevents this structurally.
 
-`Device::alloc` now aligns every region to at least 64 bytes (a full cache
+`Device::alloc` aligns every region to at least 64 bytes (a full cache
 line), so two adjacent `alloc` calls cannot share a line regardless of the
 requested sizes.
 
 ## BLAS: single-precision GEMM
 
 `et_soc1::blas::sgemm` launches the `sgemm-rs` device kernel to compute
-C = alpha * A * B + beta * C using the ET-SoC-1 tensor extension. v0.1
-supports alpha=1.0 and beta=0.0; N may be any positive integer (partial
-last-column tiles are handled via the 64-byte-aligned row padding allocated
-by `alloc_tensor_matrix`).
+C = alpha * A * B + beta * C using the ET-SoC-1 tensor extension. Only
+alpha = 1.0 and beta = 0.0 are supported; M, N and K may be any positive
+integers (partial last-column tiles are handled via the 64-byte-aligned row
+padding allocated by `alloc_tensor_matrix`).
 
 ```rust,ignore
 use et_soc1::{Device, Result, blas};
@@ -274,9 +274,9 @@ cargo run --manifest-path et-rs/Cargo.toml --release --example sgemm_partial -- 
 
 ## Concurrency demos
 
-Two `et-k-rs` kernels explore Rust concurrency on the ET-SoC-1.
+Three `et-k-rs` kernels explore concurrency on the ET-SoC-1.
 
-### Data-parallel reduction (`reduce-rs`) — fearless data parallelism
+### Data-parallel reduction (`reduce-rs`): fearless data parallelism
 
 Sums a large array across a shire's **64 harts**, each reducing its **disjoint**
 slice and writing its **own cache-line-padded** partial; the host combines them.
@@ -290,22 +290,54 @@ cargo run            --example reduce -- "$R"       # real hardware -> RESULT PA
 
 The kernel body is **safe Rust** over the `Grid` abstraction: a hart can reach
 only its own input slice and its own output cell, so an out-of-partition access
-or a cross-hart data race is *unrepresentable* — data-race freedom guaranteed at
+or a cross-hart data race is *unrepresentable*: data-race freedom guaranteed at
 compile time, at zero runtime cost, with only a thin audited `unsafe` boundary.
 It has no cross-hart sharing during the kernel, so it is **coherence-clean**:
 verified on real hardware and under the emulator's memory-consistency checkers.
-(Note: per-hart outputs are padded to a cache line — false sharing silently
-corrupts data on this software-coherent chip.)
+(Note: per-hart outputs are padded to a cache line, since false sharing
+silently corrupts data on this software-coherent chip.)
 
-### Lock-free SPSC (`spsc-rs`) — a coherence probe
+### Lock-free SPSC (`spsc-rs`): a coherence probe
 
 A single-producer/single-consumer, lock-free, **non-atomic** queue across two
 harts (plain volatile loads/stores + `fence rw,rw`). It established that the
 **ET-SoC-1 is software-coherent**: a fence-only queue does *not* propagate writes
-between harts — even the two threads of one minion — so cross-hart shared memory
+between harts, even the two threads of one minion, so cross-hart shared memory
 needs explicit cache management or a genuinely shared (uncached) region. The
 algorithm itself is correct (it passes once memory is coherent). This is why the
 reduction, which avoids cross-hart sharing entirely, is the solid headline demo.
+
+### Message passing between Minions (`channel-bench-rs`)
+
+The explicit-cache-management counterpart of the SPSC probe: a ping-pong
+between two Minions in which each message and its flag are written back
+(`cache_writeback_to`) to a chosen level and the receiver invalidates
+(`cache_invalidate_to`) before every poll. The `channel_bench` example sweeps
+placement, cache level and message size, verifies every word and reports the
+round-trip time and bandwidth. On aifoundry3 L2 is the fastest level within a
+shire and L3 between shires; see the coherence model in the book
+(`docs/src/developer-guide/coherence-model.md`).
+
+## Examples
+
+Every example takes the path of its kernel ELF (built by `et-k-rs`) as its
+first argument; run one without arguments for its usage line.
+
+| Example | Kernel | Purpose |
+|---|---|---|
+| `hello`, `hello_sysemu` | `hello-rs` | One trace string per hart, on hardware or the emulator. |
+| `reduce` | `reduce-rs` | Data-parallel reduction over one shire. |
+| `spsc` | `spsc-rs` | Coherence probe (reports the outcome; not a pass/fail test). |
+| `sgemm`, `sgemm_partial` | `sgemm-rs` | Tensor-extension sGEMM, verified against a scalar reference. |
+| `double_buffer` | `cache-test-rs` | `launch_async` overlapped with DMA on a second submission queue. |
+| `cache_test` | `cache-test-rs` | `cache_writeback`, `cache_invalidate` and `cache_flush` make Minion writes visible to host DMA. |
+| `simd_test` | `simd-test-rs` | PS SIMD broadcast and multiply on every Minion. |
+| `ps_math_test` | `ps-math-test-rs` | `FEXP.PS`, `FLOG.PS` and `FRCP.PS` error in ULP against an f64 reference. |
+| `tensor_ext_test` | `tensor-ext-test` | FMA16A32, IMA8A32, TensorStoreFromScp, TensorLoadL2Scp and TensorLoadInterleave16 on every Minion. |
+| `channel_bench` | `channel-bench-rs` | Inter-Minion message latency and bandwidth by cache level. |
+| `bench` | `null-rs` | Host-side baselines: launch latency, DMA throughput, staged against pinned buffers. |
+| `reset_test` | `reduce-rs` | `reset_shires` and `reset_device`, each followed by a verified launch. |
+| `device_info` | none | Prints every field of `Device::properties()`. |
 
 ## Architecture
 
@@ -335,6 +367,8 @@ hardware, `Device::open_emulator` for the emulator.
 | `properties` | `GET_DEVICE_CONFIGURATION` ioctl -> all 13 fields of `dev_config`, including `minion_boot_freq` (MHz) |
 | `launch` | `device_ops_kernel_launch_cmd_t` -> `PUSH_SQ`, response via `POP_CQ` |
 | `memcpy_h2d` / `memcpy_d2h` | `device_ops_dma_writelist_cmd_t` / `readlist_cmd_t` (DMA descriptor flag) -> `PUSH_SQ`/`POP_CQ` |
+| `alloc_pinned`, `memcpy_h2d_pinned` / `memcpy_d2h_pinned` | driver DMA buffer (`mmap` of the ops node); the same write/read-list commands with no host copy |
+| `reset_shires` / `reset_device` | CM reset command on the ops node / full ETSOC reset, then re-open |
 | `extract_cm_trace` | `GET_TRACE_BUFFER_SIZE` + `EXTRACT_TRACE_BUFFER` ioctl (`TRACE_BUFFER_CM`) |
 
 `update_firmware` remains the `FW_UPDATE` path, kept separate because that ioctl
@@ -431,7 +465,22 @@ pure-Rust (only `libc`) and needs none of this.
 
 DMA transfers do not use arbitrary host memory; each backend requires memory it
 can actually reach, so `Device::memcpy_h2d`/`memcpy_d2h` (and thus
-`load_kernel`) stage through a `Transport::dma_host_buffer`:
+`load_kernel`) stage through a `Transport::dma_host_buffer`. The `Device` keeps
+its staging buffers between transfers rather than mapping a fresh one per call,
+which costs about 0.1 ms per MiB on hardware. A transfer of up to half the
+staging capacity (`DEFAULT_STAGING_CAPACITY`, 16 MiB, adjustable with
+`Device::set_staging_capacity`) uses one buffer; a larger one is split into
+half-capacity chunks pipelined through two buffers, so that the host copy of
+one chunk overlaps the DMA of the other.
+
+To remove the host copy altogether, allocate a `PinnedBuffer` with
+`Device::alloc_pinned`, produce or consume the data in place, and transfer it
+with `Device::memcpy_h2d_pinned`/`memcpy_d2h_pinned`; on aifoundry3 a 64 MiB
+host-to-device transfer then takes 5.5 ms (12.2 GB/s) against 11.9 ms staged. If a transfer fails whilst the
+device may still be accessing a staging or pinned buffer, its mapping is leaked
+rather than reused.
+
+The buffers themselves come from the transport:
 
 * `IoctlTransport` `mmap`s a buffer from the driver's CMA pool
   (`mmap(NULL, size, RW, MAP_SHARED, ops_fd, 0)`, one CMA allocation per
@@ -453,7 +502,8 @@ Covered by `cargo test` without hardware or the emulator:
   byte-level checks;
 * the whole `device` layer (allocation, launch command construction, DMA
   splitting, trace extraction) through an in-memory `Transport` double;
-* real-ELF kernel loading through the public API (when `hello.elf` is built);
+* real-ELF kernel loading through the public API, using the `hello-rs` kernel
+  when `et-k-rs` has been built (required in CI via `ET_RS_REQUIRE_KERNEL_ELF`);
 * the `ioctl` request codes, pinned to values from the C header.
 
 End-to-end validation runs on the emulator (`--features emu`, locally) and on

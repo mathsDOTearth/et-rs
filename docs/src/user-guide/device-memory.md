@@ -70,6 +70,32 @@ let mut host = vec![0u8; trace_buf.size as usize];
 device.memcpy_d2h(trace_buf.addr, &mut host)?;
 ```
 
+## Staging and pinned host buffers
+
+`memcpy_h2d` and `memcpy_d2h` copy through host staging buffers that the
+device keeps between calls, so a transfer pays no mapping cost. A transfer of
+up to half the staging capacity (16 MiB by default, set with
+[`Device::set_staging_capacity`]) uses one buffer; a larger transfer is split
+into half-capacity chunks pipelined through two buffers, so the host copy of
+one chunk overlaps the DMA of the other.
+
+For large or repeated transfers, [`Device::alloc_pinned`] returns a
+[`PinnedBuffer`] that the device reads and writes directly;
+[`Device::memcpy_h2d_pinned`] and [`Device::memcpy_d2h_pinned`] then issue the
+DMA with no host copy. On aifoundry3 a 64 MiB host-to-device transfer takes
+5.5 ms (12.2 GB/s) from a pinned buffer, against 11.9 ms staged.
+
+```rust,ignore
+let mut pinned = device.alloc_pinned(64 << 20)?;
+pinned.as_mut_slice().fill(0);                // produce the data in place
+device.memcpy_h2d_pinned(&mut pinned, input.addr())?;
+```
+
+If a transfer fails whilst the device may still be accessing a staging or
+pinned buffer (a timeout or a transport error), the mapping is deliberately
+leaked and the pinned buffer becomes empty, so the device can never write to
+memory the host has since reused.
+
 ## Notes on the allocator
 
 - Allocation is a forward-only bump within the device's user DRAM region.
@@ -77,10 +103,11 @@ device.memcpy_d2h(trace_buf.addr, &mut host)?;
   the arena pattern: [`Device::alloc_mark`] records a position and
   [`Device::reset_to`] rewinds to it. Regions allocated after the mark must not be
   used once reset.
-- `Device::launch` reuses an internal, grown-on-demand scratch region for kernel
-  arguments, so repeated launches do not each leak a region.
-- Regions are aligned to `max(dma_alignment, 64)` bytes -- at least one full
-  cache line -- so two adjacent allocations can never share a line. This
+- Kernel arguments are written into internal argument slots, one for each
+  launch in flight; a slot is reused once its launch has been collected, so
+  repeated launches do not each consume a region.
+- Regions are aligned to `max(dma_alignment, 64)` bytes (at least one full
+  cache line), so two adjacent allocations can never share a line. This
   prevents false-sharing corruption even when the allocated sizes are small.
 - Load kernels before allocating other regions, so the kernel lands at the DRAM
   base that matches its link address (see [Writing kernels](../developer-guide/writing-kernels.md)).
@@ -88,6 +115,11 @@ device.memcpy_d2h(trace_buf.addr, &mut host)?;
 [`Device`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html
 [`Device::alloc`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.alloc
 [`Device::alloc_mark`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.alloc_mark
+[`Device::set_staging_capacity`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.set_staging_capacity
+[`Device::alloc_pinned`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.alloc_pinned
+[`Device::memcpy_h2d_pinned`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.memcpy_h2d_pinned
+[`Device::memcpy_d2h_pinned`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.memcpy_d2h_pinned
+[`PinnedBuffer`]: https://docs.rs/et-rs/latest/et_soc1/struct.PinnedBuffer.html
 [`Device::reset_to`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.reset_to
 [`Device::memcpy_h2d`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.memcpy_h2d
 [`Device::memcpy_d2h`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.memcpy_d2h

@@ -206,7 +206,7 @@ impl LaunchOptions {
     /// Clear the `BARRIER` flag so the firmware may start this kernel before
     /// all prior commands on the same SQ have completed.
     ///
-    /// Use this when you have ensured ordering by other means -- for example,
+    /// Use this when you have ensured ordering by other means, for example when
     /// data was uploaded on a separate SQ (via [`DmaOptions::on_sq`]) and the
     /// kernel issues a `BARRIER` on its own queue to drain only the compute
     /// stream, not the DMA stream.
@@ -234,7 +234,7 @@ impl LaunchOptions {
     /// insufficient for production workloads (large matrix multiplications,
     /// multi-frame radiosity solves, etc.). Pass a duration at least as large
     /// as the worst-case kernel execution time; erring on the side of a longer
-    /// timeout is safe -- the call returns as soon as the response arrives.
+    /// timeout is safe: the call returns as soon as the response arrives.
     ///
     /// ```
     /// use et_soc1::LaunchOptions;
@@ -270,10 +270,12 @@ pub struct LaunchResult {
 /// Handle to an in-flight kernel launch, returned by [`Device::launch_async`].
 ///
 /// Pass to [`Device::wait_launch`] to block until the kernel completes and
-/// retrieve its [`LaunchResult`]. The handle carries the CQ tag allocated for
-/// the launch; dropping it without calling `wait_launch` leaves the response
-/// in the device's completion stash, and its command tag reserved, for the
-/// lifetime of the [`Device`].
+/// retrieve its [`LaunchResult`]. The handle carries the CQ tags allocated for
+/// the launch and for its argument DMA; dropping it without calling
+/// `wait_launch` leaves their responses in the device's completion stash,
+/// their command tags reserved and the launch's argument slot in use, for the
+/// lifetime of the [`Device`] (or, for the slot, until [`Device::reset_to`]
+/// discards it).
 #[derive(Debug)]
 pub struct PendingLaunch {
     tag: u16,
@@ -281,7 +283,8 @@ pub struct PendingLaunch {
     /// the launch and collected by [`Device::wait_launch`]. Empty when the
     /// launch has no arguments or when they were awaited before the launch.
     args_dma: Vec<u16>,
-    /// Timeout for [`Device::wait_launch`], copied from [`LaunchOptions::timeout`].
+    /// Limit applied by [`Device::wait_launch`] to the argument DMA and to the
+    /// launch: [`LaunchOptions::timeout`], or the device default when unset.
     timeout: Duration,
 }
 
@@ -393,8 +396,9 @@ pub struct Device<T: Transport = IoctlTransport> {
     /// other's completions (e.g. a kernel launch response arriving while a DMA
     /// command is being collected).
     stash: RefCell<HashMap<u16, PoppedResponse>>,
-    /// Default timeout for kernel completion waits (not DMA, which is unlimited
-    /// unless overridden via [`DmaOptions::with_timeout`]).
+    /// Default limit for kernel completion, for the argument DMA of a launch,
+    /// for a CM reset and for waiting on a full submission queue. Explicit DMA
+    /// transfers are unlimited unless bounded by [`DmaOptions::with_timeout`].
     /// Initialised from [`Transport::default_launch_timeout`]; may be overridden
     /// at runtime via [`Device::set_default_launch_timeout`].
     default_timeout: Cell<Duration>,
@@ -580,8 +584,10 @@ impl<T: Transport> Device<T> {
     /// Per-launch timeouts set via [`LaunchOptions::with_timeout`] take
     /// precedence over this device-level default.
     ///
-    /// DMA timeouts are not affected by this setting; use
-    /// [`DmaOptions::with_timeout`] to bound an individual DMA transfer.
+    /// The same default bounds the argument DMA of a launch without its own
+    /// timeout, a CM reset ([`Device::reset_shires`]) and each wait for space
+    /// on a full submission queue. Explicit DMA transfers are not affected;
+    /// use [`DmaOptions::with_timeout`] to bound one.
     ///
     /// Use this when all (or most) kernels run longer than the transport default
     /// and adding `.with_timeout` to every `LaunchOptions` would be repetitive.
@@ -838,6 +844,15 @@ impl<T: Transport> Device<T> {
     /// prior commands before starting this kernel. Set `barrier` to `false`
     /// only when the caller has ensured the prior operations (typically the
     /// DMA filling the kernel's input buffer) have completed.
+    ///
+    /// Arguments (`opts.args`) are written by DMA on the launch's submission
+    /// queue, immediately ahead of the launch. With `barrier` set the call
+    /// does not wait for that DMA: the launch is ordered after it, and its
+    /// completion is checked by `wait_launch`. Should the argument DMA fail,
+    /// the kernel has nevertheless been queued and may run with whatever the
+    /// argument slot last held; `wait_launch` then returns the DMA error and
+    /// abandons the launch. Without `barrier` the argument DMA is awaited here,
+    /// bounded by the launch timeout, before the launch is pushed.
     pub fn launch_async(
         &self,
         kernel: &LoadedKernel,
@@ -941,8 +956,15 @@ impl<T: Transport> Device<T> {
     /// waiting are stashed automatically and returned by their own `wait_launch`
     /// or subsequent `launch` call.
     ///
-    /// The timeout applied is the one set via [`LaunchOptions::with_timeout`]
-    /// when the launch was submitted (default 10 s).
+    /// The limit is the one set via [`LaunchOptions::with_timeout`] when the
+    /// launch was submitted, or the device default
+    /// ([`Device::set_default_launch_timeout`]) when none was set. It applies
+    /// separately to the argument DMA and to the kernel, so the call may
+    /// block for up to twice the limit.
+    ///
+    /// If the argument DMA failed, its error is returned and the launch is
+    /// abandoned; the kernel may still run (see [`Device::launch_async`]), and
+    /// its tag and argument slot remain reserved until its response arrives.
     pub fn wait_launch(&self, mut pending: PendingLaunch) -> Result<LaunchResult> {
         // The argument DMA precedes the launch, so its completion is collected
         // first. On failure the launch is abandoned: its tag stays reserved, and
@@ -1285,7 +1307,14 @@ impl<T: Transport> Device<T> {
         // command to the HPSQ. The `collect_response` caller uses
         // `GET_CQ_AVAIL_BITMAP` to find whichever CQ the response lands on.
         let timeout = Some(self.default_timeout.get());
-        let rsp = self.submit(0, &cmd, desc_flags::HIGH_PRIORITY, tag, timeout)?;
+        let rsp = self.submit(
+            0,
+            &cmd,
+            desc_flags::HIGH_PRIORITY,
+            tag,
+            timeout,
+            "CM reset response",
+        )?;
         let status = proto::cm_reset_response_status(&rsp.bytes)
             .ok_or_else(|| Error::Protocol("CM reset response truncated".into()))?;
         if status != ops::DEV_OPS_API_CM_RESET_RESPONSE::DEV_OPS_API_CM_RESET_RESPONSE_SUCCESS {
@@ -1762,10 +1791,9 @@ impl<T: Transport> Device<T> {
 
     /// Push a command and block for the response bearing `expected_tag`.
     ///
-    /// A thin wrapper around [`push_cmd`] + [`collect_response`]; used for
-    /// operations that are inherently synchronous (DMA commands). Kernel launches
-    /// use [`Device::launch_async`] + [`Device::wait_launch`] so they can carry
-    /// a per-launch timeout.
+    /// A thin wrapper around [`push_cmd`] + [`collect_response`] for commands
+    /// that are inherently synchronous (at present the CM reset). `operation`
+    /// names the awaited response in a timeout error.
     fn submit(
         &self,
         sq_index: u16,
@@ -1773,9 +1801,10 @@ impl<T: Transport> Device<T> {
         desc_flags: u8,
         expected_tag: u16,
         timeout: Option<Duration>,
+        operation: &'static str,
     ) -> Result<PoppedResponse> {
         self.push_cmd(sq_index, cmd, desc_flags, expected_tag)?;
-        self.collect_response(expected_tag, timeout, "DMA completion")
+        self.collect_response(expected_tag, timeout, operation)
     }
 
     /// Reserve a command tag not currently outstanding. The tag stays reserved

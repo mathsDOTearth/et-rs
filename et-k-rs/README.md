@@ -1,38 +1,55 @@
 # et-k-rs
 
 **Device-side library for writing ET-SoC-1 compute kernels in pure `no_std`
-Rust** — the device counterpart to the `et_soc1` host crate, with no C
+Rust**: the device counterpart to the `et_soc1` host crate, with no C
 dependency. The library (`et_kernel`, `src/lib.rs`) provides hart identity, the
-U-mode trace write, a hardware `fence`, scratchpad addressing, and the safe
-`Grid` partitioning abstraction. Launch-argument structs are shared with the host
-launcher through the [`et-abi`](../et-abi) crate, so the two sides cannot drift
-on layout. Three demo kernels build on the library and double as worked examples.
+U-mode trace write, a hardware `fence`, scratchpad addressing, the safe `Grid`
+partitioning abstraction, and wrappers for the tensor extension, the PS SIMD
+extension, cache management and the performance counters. Launch-argument
+structs are shared with the host launcher through the [`et-abi`](../et-abi)
+crate, so the two sides cannot drift on layout. The kernels in `src/bin/` build
+on the library and double as worked examples and hardware tests.
 
 ## Kernels
 
-- **`hello-rs`** (`src/bin/hello.rs`) -- every hart writes `"Hello World from
+- **`hello-rs`** (`src/bin/hello.rs`): every hart writes `"Hello World from
   hart N"` to its trace buffer. A drop-in Rust replacement for the SDK's C
   `hello.c`; reimplements `get_hart_id` (the `hartid` CSR `0xCD0`) and the
   `Trace_String` write directly.
-- **`spsc-rs`** (`src/bin/spsc.rs`) -- a single-producer/single-consumer,
+- **`spsc-rs`** (`src/bin/spsc.rs`): a single-producer/single-consumer,
   lock-free, **non-atomic** queue across two harts (plain volatile loads/stores +
   `fence rw,rw`, no atomics, no locks). A coherence *probe*: it showed the
-  ET-SoC-1 is **software-coherent** -- fence-only cross-hart sharing does not
+  ET-SoC-1 is **software-coherent**: fence-only cross-hart sharing does not
   propagate (even within one minion), so this needs explicit cache management or
   genuinely shared memory. See the crate root README.
-- **`reduce-rs`** (`src/bin/reduce.rs`) -- a **data-parallel reduction** (sum)
+- **`reduce-rs`** (`src/bin/reduce.rs`): a **data-parallel reduction** (sum)
   over a DRAM array across a shire's 64 harts. Each hart reduces its **disjoint**
   slice (`Grid::my_slice`) and writes its **own cache-line-padded** partial cell
   (no false sharing); the host combines. No cross-hart sharing during the kernel,
   so it is coherence-clean and validated on hardware.
-- **`sgemm-rs`** (`src/bin/sgemm.rs`) -- single-precision GEMM (C = A*B) using
+- **`sgemm-rs`** (`src/bin/sgemm.rs`): single-precision GEMM (C = A*B) using
   the ET-SoC-1 tensor extension. Tile assignment is **shire-blocked**: each shire
   handles a contiguous slice of the tile grid, improving A-row reuse in the
-  shire-shared L2 (+26% at N=4096 over global-cyclic). v0.1 supports alpha=1.0
-  and beta=0.0; N may be any positive integer (partial last-column tile handled
-  via stride-aligned padding). Verified on hardware: 64x64x64 and 32x20x32
-  (partial-N) both produce correct results with zero floating-point error. See
-  the host-side `sgemm` and `sgemm_partial` examples in `et-rs/`.
+  shire-shared L2 (+26% at N=4096 over global-cyclic). Only alpha = 1.0 and
+  beta = 0.0 are supported; N may be any positive integer (partial last-column
+  tile handled via stride-aligned padding). Verified on hardware: 64x64x64 and
+  32x20x32 (partial-N) both produce correct results with zero floating-point
+  error. See the host-side `sgemm` and `sgemm_partial` examples in `et-rs/`.
+
+The remaining kernels are hardware tests and benchmarks, each driven by the
+host example of the same name (see the `et-rs` README):
+
+- **`cache-test-rs`**: every primary hart writes its own cell and applies
+  `cache_writeback`, `cache_invalidate` or `cache_flush`; also the payload of
+  the `double_buffer` example.
+- **`simd-test-rs`**: PS SIMD broadcast and multiply on every Minion.
+- **`ps-math-test-rs`**: applies `FEXP.PS`, `FLOG.PS`, `FRCP.PS` or a plain
+  `FLQ2`/`FSQ2` copy to an input array, for error measurement on the host.
+- **`tensor-ext-test`**: FMA16A32, IMA8A32, TensorStoreFromScp,
+  TensorLoadL2Scp and TensorLoadInterleave16 on every Minion.
+- **`channel-bench-rs`**: a ping-pong between two Minions through device
+  memory, with explicit cache operations at a chosen level.
+- **`null-rs`**: returns at once; measures fixed launch overhead.
 
 ## Tensor extension (`et_kernel::tensor`)
 
@@ -45,10 +62,15 @@ typed, inline-asm wrappers for each instruction:
 |---|---|---|
 | `tensor_load` | `0x83F` | Async load from DRAM into L1 scratchpad (ID=0 or ID=1). |
 | `tensor_load_b` | `0x83F` | Async load from DRAM into the TenB register file (bit 52 set). |
+| `tensor_load_interleave16` | `0x83F` | Async load of fp16 B data into the L1 scratchpad in the layout `tensor_fma16a32` expects (32-byte-aligned address). |
 | `tensor_load_l2` | `0x85F` | Async copy from DRAM into the shire's L2 scratchpad lines (bypasses L1 and the L2 cache). |
 | `tensor_fma32` | `0x801` | Async FMA32: C += A * B (or C = A * B when `mul_only`). |
+| `tensor_fma16a32` | `0x801` | Async fp16 multiply with fp32 accumulation. |
+| `tensor_ima8a32` | `0x801` | Async int8 multiply with int32 accumulation. |
 | `tensor_store` | `0x87F` | Async store from FP register file to DRAM. |
-| `tensor_wait` | `0x830` | Stall hart until `Load0`, `Load1`, `Fma`, or `Store` event fires. |
+| `tensor_store_from_scp` | `0x87F` | Async store from L1 scratchpad lines to DRAM (bit 48 set). |
+| `tensor_send` / `tensor_recv` | `0x800` | Hart-to-hart FP register exchange, with an optional combining function (`ReduceFunct`) on receipt. |
+| `tensor_wait` | `0x830` | Stall hart until the given `TensorEvent` fires. |
 | `tensor_error` | `0x808` | Read latched co-processor error flags (`#[must_use]`). |
 | `check_tensor_error` | `0x808` | Returns `Ok(())` or `Err(TensorError)` (typed wrapper). |
 | `set_tensor_mask` | `0x805` | Write per-row FMA enable bits. |
@@ -106,9 +128,11 @@ escalation.
 
 **RTLMIN-6496 workaround.** All read functions emit four consecutive `csrrs`
 instructions for the same CSR in a 16-byte-aligned block (`.align 4`) and
-return the fourth value. This satisfies the hardware erratum requirement; a
-single read returns an unreliable value on affected silicon. The `timestamp()`
-function in the library root applies the same workaround.
+return the fourth value. Even so, a read taken just after the counter passes a
+multiple of 128 can be exactly 128 cycles low, so differences between reads
+should saturate (`saturating_sub`). `timestamp()` in the library root instead
+repeats a single read whilst bits 6:0 are below 16, which avoids such reads in
+practice (none in 14 x 10^6 on aifoundry3).
 
 ```rust,ignore
 use et_kernel::pmu::{PmuEvent, pmu_read};
@@ -124,7 +148,7 @@ let stalls = after.wrapping_sub(before);
 
 **Counter availability.** Only `hpmcounter3`-`hpmcounter8` accumulate events;
 counters 9-31 are tied to zero by the hardware. `mcycle` (CSR `0xC00`) and
-`minstret` (CSR `0xC02`) are also permanently zero -- use `PmuEvent::Cycles`
+`minstret` (CSR `0xC02`) are also permanently zero; use `PmuEvent::Cycles`
 in `hpmcounter3`-`hpmcounter6` and `PmuEvent::RetiredInst0/1` instead
 (PRM section 1.3.2).
 
@@ -139,16 +163,19 @@ in `hpmcounter3`-`hpmcounter6` and `PmuEvent::RetiredInst0/1` instead
 ## PS SIMD (`et_kernel::simd`)
 
 The `simd` module provides wrappers for the ET-SoC-1 packed-single (PS) SIMD
-extension, gated on `cfg(target_feature = "f")`. Encodings are sourced from
+extension, gated on `cfg(et_fp_registers)`, which `build.rs` sets when the F
+extension is enabled (stable rustc never exposes `target_feature = "f"` to
+`cfg`). Encodings are sourced from
 `esperanto-opc.h` in the ET-SoC-1 binutils fork (present on `aifoundry3` at
 `/home/rich/riscv-gnu-toolchain/gdb/include/opcode/esperanto-opc.h`).
 
 | Item | PS instruction | Notes |
 |---|---|---|
+| `broadcast_ps_bits(bits, dest)` | `FBCX.PS f{dest}, tmp` | Broadcasts a raw 32-bit pattern to all 8 PS lanes of register `dest`. |
 | `broadcast_ps(scalar, dest)` | `FBCX.PS f{dest}, tmp` | Broadcasts `scalar` to all 8 PS lanes of register `dest` (0..=31). `fmv.x.w` moves the bit pattern to a GPR first. |
 | `fmul_ps_row(row, scratch)` | `FMUL.PS` x 2 | Element-wise multiplies `f[2*row]` and `f[2*row+1]` by pre-broadcast register `f[scratch]`. Call `broadcast_ps` first. |
 | `scale_c_row(row, alpha, scratch)` | `FBCX.PS` + `FMUL.PS` x 2 | Convenience wrapper: broadcast then scale. Equivalent to `broadcast_ps(alpha, scratch)` + `fmul_ps_row(row, scratch)`. |
-| `PS_SCRATCH_DEFAULT` | -- | `28` (f28/ft8). Safe for C tiles with at most 14 rows. |
+| `PS_SCRATCH_DEFAULT` | n/a | `28` (f28/ft8). Safe for C tiles with at most 14 rows. |
 | `load_ps(register, addr)` / `store_ps(register, addr)` | `FLQ2` / `FSQ2` | Full-width (256-bit, unmasked) load and store of one PS register at a 32-byte-aligned address. |
 | `fexp_ps(register)` / `flog_ps(register)` / `frcp_ps(register)` | `FEXP.PS` / `FLOG.PS` / `FRCP.PS` | In-place `2^x`, `log2 x` and `1/x` per lane; native. Measured maximum error 1.31, 2.38 and 0.998 ULP respectively (the PRM states 1 ULP). |
 
@@ -162,6 +189,28 @@ the conflicting row, then restore it with `load_ps`.
 Hardware-verified on aifoundry3 (2026-09-18): all 1024 Minions produced
 correct results for `FBCX.PS` and `FMUL.PS`. Requires `target-feature=+f`
 (set in `.cargo/config.toml`).
+
+## Cache management (`et_kernel::cache`)
+
+The ET-SoC-1 is software-coherent: data written by one Minion reaches another
+Minion, or the host, only once it has been written back from L1, and a reader
+must invalidate its own stale copy first. The `cache` module wraps the
+`evict_va` (CSR `0x89F`) and `flush_va` (CSR `0x8BF`) operations over an
+address range:
+
+| Function | Operation |
+|---|---|
+| `cache_writeback(addr, len)` | Writes dirty lines back to memory (`flush_va`); the lines stay valid. |
+| `cache_invalidate(addr, len)` | Writes dirty lines back, then invalidates them (`evict_va`). |
+| `cache_flush(addr, len)` | Equivalent to `cache_invalidate`; kept for clarity at call sites. |
+| `cache_writeback_to(dst, ...)` / `cache_invalidate_to(dst, ...)` | As above, to a chosen `CacheDest`: `L2`, `L3` or `Mem`. |
+
+Use `Mem` for host visibility, L2 between Minions of one shire and L3 between
+shires. Eviction never discards dirty data, so a consumer must not hold dirty
+lines in a region another Minion produces. None of these may be applied to an
+L2 scratchpad address with destination L3 or memory: the PRM specifies a
+bus-error interrupt. See the module documentation and the coherence model in
+the book.
 
 ## The safety story (`reduce-rs`)
 
@@ -180,7 +229,7 @@ extension, so `riscv64gc` must not be used); target, code model
 ```bash
 rustup target add riscv64imac-unknown-none-elf   # once
 cargo build --release
-# -> target/riscv64imac-unknown-none-elf/release/{hello-rs,spsc-rs,reduce-rs}
+# -> target/riscv64imac-unknown-none-elf/release/{hello-rs,reduce-rs,sgemm-rs,...}
 ```
 
 The library (`--lib`) also compiles on the host target for IDE type-checking and
@@ -188,7 +237,9 @@ The library (`--lib`) also compiles on the host target for IDE type-checking and
 (`hart_id`, `fence`, `timestamp`, `trace_str`, `kernel_entry!`, `Grid`, and the
 `tensor`/`pmu`/`cache` modules) are gated on `#[cfg(target_arch = "riscv64")]`
 and are absent on non-RISC-V targets. `MsgBuf`, `device_slice`, `scp_shire_base`,
-and `CACHE_LINE` remain available everywhere. The binary kernels (`hello-rs` etc.)
+`CACHE_LINE` and the pure encoding modules `tensor_encoding` and
+`cache_encoding` remain available everywhere; the unit tests of the latter two
+run under `cargo test --lib --target x86_64-unknown-linux-gnu`. The binary kernels (`hello-rs` etc.)
 contain device asm and still require the RISC-V target.
 
 When consuming et-k-rs as a **registry dependency** from a workspace whose
@@ -216,13 +267,15 @@ cargo run --manifest-path et-rs/Cargo.toml --release --example sgemm          --
 cargo run --manifest-path et-rs/Cargo.toml --release --example sgemm_partial  -- $K/sgemm-rs   # hardware; 32x20x32 partial-N
 ```
 
+The `et-rs` README lists every example and the kernel it takes.
+
 ## Kernel facts (reference)
 
 - **Entry/exit:** `_start` sets `gp`, calls `entry_point`, then `ecall` with
   `SYSCALL_RETURN_FROM_KERNEL` (8) / `KERNEL_RETURN_SUCCESS` (0). Firmware sets
   the stack pointer.
 - **Launch args:** the launch command's `pointer_to_args` is delivered in `a0`
-  (not `ra`, despite the SDK docs — verified on device); `a0` flows through
+  (not `ra`, despite the SDK docs; verified on device); `a0` flows through
   `_start` into `entry_point`'s first parameter.
 - No `.bss` (the linker script asserts it), no heap, no unwinding
   (`panic = "abort"`).

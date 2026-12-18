@@ -107,8 +107,8 @@ impl TensorError {
 
 /// Stall the hart until the specified tensor co-processor event fires.
 ///
-/// This must be called between dependent tensor operations to enforce ordering
-/// -- the co-processor and the hart pipeline are otherwise decoupled.
+/// This must be called between dependent tensor operations to enforce ordering:
+/// the co-processor and the hart pipeline are otherwise decoupled.
 #[inline(always)]
 pub fn tensor_wait(event: TensorEvent) {
     let xs: u64 = event as u64;
@@ -196,8 +196,7 @@ pub fn check_tensor_error() -> Result<(), TensorError> {
 /// before reading the scratchpad lines. Do not use `CacheOp` (event 6):
 /// TensorLoadL2Scp signals events 2/3 (PRM Table 9-2).
 ///
-/// The encoding follows the PRM; the function has not been exercised on
-/// hardware.
+/// Verified on hardware by subtest 4 of the `tensor-ext-test` kernel.
 ///
 /// # Safety
 /// `addr` must be aligned and within device memory, and lines
@@ -307,8 +306,7 @@ pub unsafe fn tensor_load(addr: usize, start: u8, rows: u8, id: bool, stride: u6
 /// - `stride`: distance in bytes between consecutive 32-byte memory rows
 ///   (64-byte aligned, since x31 holds stride bits 47:6).
 ///
-/// The encoding follows the PRM; the function has not been exercised on
-/// hardware.
+/// Verified on hardware by subtest 5 of the `tensor-ext-test` kernel.
 ///
 /// # Safety
 /// Same constraints as [`tensor_load`], except that `addr` need only be

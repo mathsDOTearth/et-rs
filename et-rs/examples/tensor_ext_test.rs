@@ -265,8 +265,10 @@ fn run() -> et_soc1::Result<()> {
         let c_fp16: [f32; 4] = std::array::from_fn(|i| {
             f32::from_le_bytes(host_out[base + i * 4..base + i * 4 + 4].try_into().unwrap())
         });
-        // FMA16A32 3-way fused add is not IEEE754-equivalent; allow 1 ULP of
-        // f32 tolerance (2^-23 * 8 ~ 0.001).
+        // The three-way fused addition of FMA16A32 is not IEEE 754
+        // equivalent, so an absolute tolerance of 0.01 is allowed; 2.0 * 1.0
+        // + 3.0 * 1.0 is exact in fp32, and omitting either product changes
+        // the result by at least 2.0.
         if (c_fp16[0] - 5.0_f32).abs() > 0.01
             || c_fp16[1] != 0.0
             || c_fp16[2] != 0.0

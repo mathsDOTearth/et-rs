@@ -8,7 +8,7 @@
 //!
 //! * only the producer writes `tail` and the slots; only the consumer writes
 //!   `head`. Each index therefore has a single writer, so naturally aligned
-//!   32-bit loads/stores suffice -- **no atomic read-modify-write, no locks**.
+//!   32-bit loads/stores suffice: **no atomic read-modify-write, no locks**.
 //! * ordering (publish the slot before advancing `tail`; observe `tail` before
 //!   reading the slot) is enforced with a hardware `fence rw, rw`, not atomics.
 //!
@@ -52,12 +52,12 @@ const RING_OFF: usize = 192; // CAP u32 slots
 
 /// Where the shared ring lives.
 ///
-/// * `false` (default): a `static` in the kernel image -- a fixed DRAM address
+/// * `false` (default): a `static` in the kernel image: a fixed DRAM address
 ///   both harts resolve identically, coherent through the shared L1 of one
 ///   minion. Proves the lock-free logic on coherent memory.
 /// * `true`: the shire L2 scratchpad. NOTE: the format-0 base
 ///   (`scp_shire_base`) is a per-hart *local* window, so two harts do NOT share
-///   it -- this needs the correct shared-scratchpad base before it will work.
+///   it; this needs the correct shared-scratchpad base before it will work.
 const USE_SCRATCHPAD: bool = false;
 
 /// Backing store for the shared region when not using scratchpad. Non-zero

@@ -95,7 +95,7 @@ decreases. `repro/hpmcounter-backwards` isolates the counter behaviour. It
 shows the fault in a loop that only loads and reads the counter, with no
 cache operation and no other active hart.
 
-`et_k_rs::timestamp` therefore repeats the read whilst bits 6:0 are below
+`et_kernel::timestamp` therefore repeats the read whilst bits 6:0 are below
 16, at a cost of at most 16 cycles; in 14 x 10^6 reads on aifoundry3 this
 gave no decreases. Elapsed-time tests should nevertheless saturate
 (`saturating_sub`). A raw read, such as `pmu_read(3)`, can be 128 cycles

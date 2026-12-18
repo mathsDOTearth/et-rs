@@ -448,7 +448,7 @@ mod inner {
     /// ```
     ///
     /// The caller must ensure `f[scratch]` holds `[alpha; 8]` before calling
-    /// this function -- typically via a preceding [`broadcast_ps`]`(alpha, scratch)`.
+    /// this function, typically via a preceding [`broadcast_ps`]`(alpha, scratch)`.
     /// When scaling multiple rows with the same `alpha`, call [`broadcast_ps`]
     /// once, then call [`fmul_ps_row`] for each row.
     ///

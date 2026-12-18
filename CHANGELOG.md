@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+This release is 0.7.0 rather than 0.6.4 because it changes public items in a
+way that Cargo treats as incompatible:
+
+- **`et-k-rs`**: `tensor::tensor_load_l2` takes `start: u32` instead of `u8`.
+- **`et-abi`**: `CacheTestArgs` gains `op`, and `TensorExtTestArgs` gains
+  `l2_source` and `b_fp16_rows`; struct literals must set the new fields.
+- **`et-abi`**: `TENSOR_EXT_TEST_OUT_STRIDE` grows from 192 to 448.
+- **`et-k-rs`**: `cache::CacheDest` is now defined in `cache_encoding` and
+  re-exported from `cache`; paths through `cache` are unchanged.
+
+The fused attention kernel, cooperative tensor loads and the convolution
+CSRs, previously planned for 0.7.0, move to 0.8.0.
+
 ### Added
 
 - **`et-k-rs`**: `null-rs`, an empty kernel for measuring fixed launch overhead.
@@ -102,7 +115,9 @@ All notable changes to this project are documented here. The format follows
   tracing and the launch ended in an exception on shire 0, whose hart 0
   writes the trace line, once after a CM reset and once after a full reset.
   `trace_str` now writes nothing unless `enable` is `TRACE_ENABLE` and string
-  events are selected in `event_mask`, as the SDK's `Trace_String` requires.
+  events are selected in `event_mask`, as the SDK's `Trace_String` also
+  requires (its log-level filter has no counterpart, since `trace_str` takes
+  no level).
   `reset_test` now passes all four steps, and the traced `reduce` and `hello`
   examples still produce their trace lines.
 
@@ -170,6 +185,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **`et-k-rs`**: the pure `evict_va`/`flush_va` encodings (`CacheDest`,
+  `cache_op_value`, `line_count`) move into a new `cache_encoding` module that
+  compiles on every target, so their unit tests run under a host
+  `cargo test`. They previously lived in the RISC-V-only `cache` module, whose
+  tests therefore never ran, and rebuilt the encoding inside the test rather
+  than calling the code under test. `cache_op_value` masks each field to its
+  width; the values issued for valid arguments are unchanged.
+- **`et-k-rs`**: `tensor_encoding::load_stride_operand` discards stride bits
+  5:0, so that an unaligned stride can no longer set the wait-event ID bit.
+- **`et-rs`**: a timeout waiting for a CM reset response is reported as
+  "CM reset response" rather than "DMA completion".
 - **`et-rs`**: DMA transfers reuse host staging buffers held by the `Device`
   instead of mapping and unmapping a fresh driver buffer on every call, which
   measured about 0.1 ms per MiB on hardware. A transfer of up to half the
@@ -206,6 +232,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Documentation
 
+- **All crates**: documentation brought up to date for 0.7.0. The installation
+  instructions give 0.7. The `et-rs` README gains an Examples table listing
+  every example and its kernel, a `channel_bench` section and the pinned
+  buffer commands; the `et-k-rs` README lists every kernel, the full tensor
+  instruction set and the `cache` module; the `et-abi` README tables every
+  argument struct. The user guide describes staging and pinned buffers,
+  argument slots and the `channel_bench` demonstration.
+- **`et-rs`**: `launch_async` and `wait_launch` now state that a failed
+  argument DMA leaves the launch queued, so that the kernel may run with the
+  previous contents of its argument slot, and that `wait_launch` applies its
+  limit separately to the argument DMA and to the kernel. The device default
+  timeout is documented as also bounding the argument DMA of an unbarriered
+  launch, a CM reset and waits for submission-queue space; it was described
+  as applying to kernel completion only.
+- **`et-k-rs`**: the README and the writing-kernels chapter no longer state
+  that `timestamp` uses the four-read RTLMIN-6496 sequence, and the README
+  gives the `simd` gate as `cfg(et_fp_registers)`. `wait_cacheops` no longer
+  lists prefetches and TensorLoadL2Scp among the operations event 6 awaits.
+  `tensor_load_l2` and `tensor_load_interleave16` record their verification
+  by `tensor-ext-test`.
 - **`et-k-rs`**: the `cache` module now records the PRM rule that `evict_va`
   or `flush_va` on an L2 scratchpad address with destination L3 or memory
   raises a bus-error interrupt, so the high-level functions, which always

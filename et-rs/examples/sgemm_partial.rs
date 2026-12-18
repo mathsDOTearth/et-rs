@@ -10,7 +10,7 @@
 //!   cargo run --example sgemm_partial -- <sgemm-rs.elf> [n_shires]
 //!
 //! This example uses `A[i][k] = (i+1) as f32` and `B[k][j] = (j+1) as f32`,
-//! giving `C[i][j] = K * (i+1) * (j+1)` -- exact in f32 so zero-tolerance
+//! giving `C[i][j] = K * (i+1) * (j+1)`, exact in f32 so zero-tolerance
 //! checks are valid.
 
 use std::env;
@@ -96,7 +96,7 @@ fn main() -> Result<()> {
     }
 
     if n_errors == 0 {
-        println!("All {n_checked} elements correct -- partial-N verified on hardware.");
+        println!("All {n_checked} elements correct; partial-N verified on hardware.");
         Ok(())
     } else {
         Err(Error::Limit(format!(

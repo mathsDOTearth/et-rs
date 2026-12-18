@@ -70,6 +70,30 @@ The crate also exports the tensor-extension architectural constants:
 | `GEMM_TILE_K` | 16 | sGEMM inner-dimension tile size. |
 | `GEMM_TILE_N` | 16 | sGEMM output tile columns; partial last-column tiles are handled transparently. |
 | `MINIONS_PER_SHIRE` | 32 | Minion cores per compute shire; used to compute the cyclic tile step. |
+| `SCP_LINES` | 48 | Addressable L1 scratchpad lines per Minion (the 6-bit START field). |
+| `SCP_LINE_BYTES` | 64 | Bytes per L1 scratchpad line. |
+
+## Argument structs
+
+Every argument struct implements `DeviceArgs` and carries a compile-time size
+assertion. Each is shared by one kernel in `et-k-rs` and the host example of
+the same name in `et-rs`.
+
+| Struct | Size (bytes) | Kernel | Associated constants |
+|---|---|---|---|
+| `ReduceArgs` | 24 | `reduce-rs` | |
+| `GemmArgs` | 64 | `sgemm-rs` | `GEMM_TILE_M`, `GEMM_TILE_K`, `GEMM_TILE_N` |
+| `CacheTestArgs` | 32 | `cache-test-rs` | `CACHE_TEST_OP_WRITEBACK`, `CACHE_TEST_OP_INVALIDATE`, `CACHE_TEST_OP_FLUSH` |
+| `TensorExtTestArgs` | 64 | `tensor-ext-test` | `TENSOR_EXT_TEST_L2_ROWS`, `TENSOR_EXT_TEST_OUT_STRIDE` |
+| `SimdTestArgs` | 16 | `simd-test-rs` | |
+| `PsMathTestArgs` | 32 | `ps-math-test-rs` | `PS_MATH_OP_COPY`, `PS_MATH_OP_EXP2`, `PS_MATH_OP_LOG2`, `PS_MATH_OP_RECIPROCAL` |
+| `ChannelBenchArgs` | 64 | `channel-bench-rs` | `CHANNEL_*` buffer offsets, header indices and status codes; `channel_buffer_bytes`, `channel_reply_data_offset`, `channel_results_bytes` |
+
+The `CHANNEL_*` items fix the layout of the message buffer (forward and
+reply flags on separate cache lines, followed by the two payloads) and of the
+results buffer (one header line per side, then two words per iteration), so
+that the host can size, initialise and decode both without duplicating the
+kernel's arithmetic.
 
 ## Thanks
 

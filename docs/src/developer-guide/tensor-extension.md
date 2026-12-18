@@ -28,8 +28,8 @@ All constants are defined in `et_kernel::tensor` and marked `pub`.
 
 The tensor co-processor runs asynchronously alongside the RISC-V integer
 pipeline. The hart must call `tensor_wait` with the appropriate [`TensorEvent`]
-before reading results or reusing resources. `TensorEvent` is `#[non_exhaustive]`
--- always match with a catch-all arm.
+before reading results or reusing resources. `TensorEvent` is `#[non_exhaustive]`,
+so always match with a catch-all arm.
 
 | Event | Code | Fires when |
 |---|---|---|

@@ -1,8 +1,9 @@
 # Concurrency demos
 
-Three examples explore concurrency on the ET-SoC-1: two device-side patterns
-(data-parallel reduction and lock-free SPSC) and one host-side pattern
-(double-buffered DMA and compute overlap).
+Four examples explore concurrency on the ET-SoC-1: two device-side patterns
+(data-parallel reduction and lock-free SPSC), one host-side pattern
+(double-buffered DMA and compute overlap), and a message-passing benchmark
+between Minions.
 
 ## Data-parallel reduction (`reduce-rs`)
 
@@ -74,6 +75,18 @@ let result = device.wait_launch(pending)?;
 `wait_launch` stashes any CQ responses that arrive for the DMA while it is
 waiting for the kernel tag; the DMA response is returned by its own collection
 call and is not lost. Hardware-verified on aifoundry3 (1024 Minions, 2 SQs).
+
+## Message passing between Minions (`channel_bench`)
+
+The `channel_bench` example runs the `channel-bench-rs` kernel: a ping-pong
+between two Minions through a flag and payload in device memory, with explicit
+cache operations at a chosen level of the hierarchy. It measures the
+round-trip latency of the software-coherent hand-over, and so the cost of the
+protocol the [coherence model](../developer-guide/coherence-model.md)
+prescribes. On aifoundry3, L2 is the fastest level for two Minions of one
+shire and L3 for Minions of different shires. The argument struct and buffer
+layout are shared through `et_abi::ChannelBenchArgs` and the `CHANNEL_*`
+constants.
 
 [`Device::topology`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.topology
 [`Device::upload`]: https://docs.rs/et-rs/latest/et_soc1/struct.Device.html#method.upload

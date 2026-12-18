@@ -4,7 +4,7 @@ The host crate is `et-rs` (library name `et_soc1`). Add it to a project with:
 
 ```toml
 [dependencies]
-et-rs = "0.6"
+et-rs = "0.7"
 ```
 
 The FFI bindings to the SDK are vendored in the crate, so a plain `cargo build`
@@ -61,7 +61,7 @@ Kernels live in the `et-k-rs` crate and cross-compile to the compute harts:
 ```bash
 rustup target add riscv64imac-unknown-none-elf   # once
 ( cd et-k-rs && cargo build --release )
-# -> et-k-rs/target/riscv64imac-unknown-none-elf/release/{hello-rs,spsc-rs,reduce-rs}
+# -> et-k-rs/target/riscv64imac-unknown-none-elf/release/{hello-rs,reduce-rs,sgemm-rs,...}
 ```
 
 The target, code model, and linker script are set in `et-k-rs/.cargo/config.toml`,

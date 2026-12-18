@@ -203,7 +203,9 @@ fn align8(n: usize) -> usize {
 /// depends on the buffer header type; dropping is the conservative choice.
 ///
 /// Nothing is written unless the control block has tracing enabled and
-/// string events selected, the conditions the SDK's `Trace_String` checks.
+/// string events selected, two of the three conditions the SDK's
+/// `Trace_String` checks; the third, a log-level filter, has no counterpart
+/// because `trace_str` takes no level.
 /// On a launch without a trace configuration the firmware sets `enable` to
 /// `TRACE_DISABLE` but leaves the buffer address as an earlier launch left it.
 /// On hardware, writing through such an address ended the launch in an
@@ -322,7 +324,7 @@ pub use et_abi::CACHE_LINE;
 ///
 /// The safety story of the reduction demo lives here. A kernel body, given a
 /// `Grid`, can obtain only *its own* disjoint slice of the input and *its own*
-/// output cell -- it has no way to name another hart's data, so cross-hart data
+/// output cell; it has no way to name another hart's data, so cross-hart data
 /// races are unrepresentable in the (safe) kernel body. The small `unsafe`
 /// boundary that turns device addresses into slices is confined to this module.
 #[cfg(target_arch = "riscv64")]
@@ -437,7 +439,7 @@ macro_rules! fp_asm {
 /// Tensor-extension intrinsics, all encoded as RISC-V `csrrw` writes (PRM Ch. 9).
 ///
 /// **Load**: [`tensor::tensor_load`], [`tensor::tensor_load_b`],
-/// [`tensor::tensor_load_l2`].
+/// [`tensor::tensor_load_interleave16`], [`tensor::tensor_load_l2`].
 /// **FMA (fp32)**: [`tensor::fma32_xs`] + [`tensor::tensor_fma32`].
 /// **FMA (fp16 -> fp32)**: [`tensor::fma16a32_xs`] + [`tensor::tensor_fma16a32`]
 /// (CSR 0x801, bits 3:1 = 001).
@@ -475,6 +477,14 @@ pub mod pmu;
 #[cfg(target_arch = "riscv64")]
 pub mod cache;
 
+/// Pure operand encodings of the cache management operations.
+///
+/// Holds [`cache_encoding::CacheDest`], [`cache_encoding::cache_op_value`]
+/// and [`cache_encoding::line_count`]. The module contains no inline assembly
+/// and is available on every target, so that its unit tests run under a host
+/// `cargo test`. The RISC-V-only [`cache`] module re-exports `CacheDest`.
+pub mod cache_encoding;
+
 /// Pure `xs` operand encodings of the tensor instructions.
 ///
 /// Holds the field-packing builders ([`tensor_encoding::tensor_load_xs`],
@@ -488,7 +498,10 @@ pub mod tensor_encoding;
 /// Packed-single (PS) SIMD intrinsics for 256-bit FP registers.
 ///
 /// Provides [`simd::broadcast_ps_bits`], [`simd::broadcast_ps`],
-/// [`simd::fmul_ps_row`], and [`simd::scale_c_row`], encoded from
+/// [`simd::fmul_ps_row`], [`simd::scale_c_row`], the packed load and store
+/// [`simd::load_ps`] and [`simd::store_ps`], and the transcendental
+/// approximations [`simd::fexp_ps`], [`simd::flog_ps`] and [`simd::frcp_ps`],
+/// encoded from
 /// `esperanto-opc.h` in the ET-SoC-1 binutils fork. Requires a target with the
 /// F extension (`riscv64imac-unknown-none-elf` with `-C target-feature=+f`; see
 /// `build.rs`);

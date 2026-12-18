@@ -1,14 +1,16 @@
 //! Hardware test for [`Device::reset_shires`] and [`Device::reset_device`].
 //!
-//! Runs three steps in order:
+//! After opening the device and querying its topology, runs four steps in
+//! order:
 //!
 //! 1. **CM reset**: calls `reset_shires` for all present shires and verifies the
 //!    firmware returns a success response. The device node stays open.
 //! 2. **Post-CM-reset launch**: launches the supplied kernel to confirm the device
 //!    is still usable after a compute-minion reset.
 //! 3. **Full ETSOC reset**: calls `reset_device`, which closes the device node and
-//!    polls until the firmware brings it back up.  Then launches the kernel once
-//!    more to confirm the freshly re-opened device is healthy.
+//!    polls until the firmware brings it back up.
+//! 4. **Post-ETSOC-reset launch**: launches the kernel once more to confirm the
+//!    freshly re-opened device is healthy.
 //!
 //! Usage:
 //! ```text
@@ -42,7 +44,7 @@ fn run() -> et_soc1::Result<()> {
     });
     let elf = std::fs::read(&kernel_path).map_err(|e| et_soc1::Error::io("read kernel ELF", e))?;
 
-    // --- Step 1: open and query topology ---------------------------------
+    // --- Setup: open and query topology ------------------------------------
     let device = Device::open(0)?;
     let topo = device.topology()?;
     let (shire_mask, n_harts) = reduce_launch_shape(&topo)?;
@@ -54,29 +56,29 @@ fn run() -> et_soc1::Result<()> {
         topo.harts_per_shire
     );
 
-    // --- Step 2: CM reset (does not close the device node) ---------------
+    // --- Step 1: CM reset (does not close the device node) ---------------
     println!("\nStep 1: reset_shires({:#x}) ...", topo.shire_mask);
     device.reset_shires(topo.shire_mask)?;
-    println!("  CM reset acknowledged by firmware -- OK");
+    println!("  CM reset acknowledged by firmware: OK");
 
-    // --- Step 3: launch to confirm the device is still usable ------------
+    // --- Step 2: launch to confirm the device is still usable ------------
     println!("\nStep 2: kernel launch after CM reset ...");
     let kernel = device.load_kernel(&elf)?;
     launch_reduce(&device, &kernel, shire_mask, n_harts)?;
-    println!("  post-CM-reset launch -- PASS");
+    println!("  post-CM-reset launch: PASS");
 
-    // --- Step 4: full ETSOC reset (consumes device, closes fd) -----------
+    // --- Step 3: full ETSOC reset (consumes device, closes fd) -----------
     println!("\nStep 3: reset_device() (full ETSOC reset) ...");
     let device = device.reset_device()?;
-    println!("  device re-opened after ETSOC reset -- OK");
+    println!("  device re-opened after ETSOC reset: OK");
 
-    // --- Step 5: launch on the fresh device to confirm health ------------
+    // --- Step 4: launch on the fresh device to confirm health ------------
     println!("\nStep 4: kernel launch on re-opened device ...");
     let topo2 = device.topology()?;
     let (shire_mask2, n_harts2) = reduce_launch_shape(&topo2)?;
     let kernel2 = device.load_kernel(&elf)?;
     launch_reduce(&device, &kernel2, shire_mask2, n_harts2)?;
-    println!("  post-ETSOC-reset launch -- PASS");
+    println!("  post-ETSOC-reset launch: PASS");
 
     println!("\nreset_test PASSED");
     Ok(())

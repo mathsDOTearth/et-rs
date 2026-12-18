@@ -83,28 +83,13 @@ pub const CSR_EVICT_VA: u16 = 0x89F;
 pub const CSR_FLUSH_VA: u16 = 0x8BF;
 
 // ---------------------------------------------------------------------------
-// Cache destination enum
+// Encodings (host-testable; see `cache_encoding`)
 // ---------------------------------------------------------------------------
 
-/// Target cache hierarchy level for cache management operations.
-///
-/// Specifies how far up the cache hierarchy a writeback or eviction
-/// propagates. Use [`Mem`](CacheDest::Mem) for host-DMA visibility;
-/// [`L2`](CacheDest::L2) to make data visible to other Minions in the same
-/// shire without a full writeback to DDR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u64)]
-pub enum CacheDest {
-    /// L1 itself. The hardware treats `evict_va` and `flush_va` with this
-    /// destination as no-ops (PRM Section 8.4); provided for completeness.
-    L1 = 0,
-    /// Propagate to the shire-local L2 shared cache.
-    L2 = 1,
-    /// Propagate to the globally shared L3 cache.
-    L3 = 2,
-    /// Propagate to main memory (DDR); required for host DMA visibility.
-    Mem = 3,
-}
+pub use crate::cache_encoding::CacheDest;
+use crate::cache_encoding::{
+    CACHE_OP_LINE_BYTES, CACHE_OP_MAX_LINES, CACHE_OP_X31, cache_op_value, line_count,
+};
 
 // ---------------------------------------------------------------------------
 // Hardware primitives
@@ -118,27 +103,21 @@ pub enum CacheDest {
 /// function loads t6 = 64 (stride=64, id=0) immediately before the
 /// instruction to satisfy that dependency.
 ///
-/// CSR field layout (cacheops.h `evict_va`):
-/// - \[63\]: `use_tmask` = 0
-/// - \[59:58\]: `dst` (`CacheDest` discriminant)
-/// - \[47:6\]: VA bits \[47:6\] (`line_addr` is 64B-aligned, so bits \[5:0\] = 0;
-///   the mask `0x0000_FFFF_FFFF_FFC0` preserves bits \[47:6\] only)
-/// - \[3:0\]: `hw_count` (0..=15, encodes 1..=16 lines)
-///
-/// x31 layout: `(stride & !63) | id`. For stride=64, id=0: x31 = 64.
+/// The value written is [`cache_op_value`]; x31 holds [`CACHE_OP_X31`]
+/// (stride 64, ID 0).
 ///
 /// # Safety
 /// `line_addr` must be 64-byte aligned. `hw_count` must be in `0..=15`.
 #[inline(always)]
 unsafe fn evict_va_hw(dst: CacheDest, line_addr: usize, hw_count: u64) {
-    let csr_enc: u64 = ((dst as u64) << 58) | (line_addr as u64 & 0x0000_FFFF_FFFF_FFC0) | hw_count;
+    let csr_enc = cache_op_value(dst, line_addr as u64, hw_count);
     // Omit `nomem`: the asm is treated as a memory barrier; the compiler will
     // not move loads/stores across it.
     unsafe {
         asm!(
             "mv t6, {x31val}",
             "csrw 0x89f, {csr_enc}",
-            x31val  = in(reg) 64_u64,
+            x31val  = in(reg) CACHE_OP_X31,
             csr_enc = in(reg) csr_enc,
             out("x31") _,
             options(nostack, preserves_flags),
@@ -156,12 +135,12 @@ unsafe fn evict_va_hw(dst: CacheDest, line_addr: usize, hw_count: u64) {
 /// `line_addr` must be 64-byte aligned. `hw_count` must be in `0..=15`.
 #[inline(always)]
 unsafe fn flush_va_hw(dst: CacheDest, line_addr: usize, hw_count: u64) {
-    let csr_enc: u64 = ((dst as u64) << 58) | (line_addr as u64 & 0x0000_FFFF_FFFF_FFC0) | hw_count;
+    let csr_enc = cache_op_value(dst, line_addr as u64, hw_count);
     unsafe {
         asm!(
             "mv t6, {x31val}",
             "csrw 0x8bf, {csr_enc}",
-            x31val  = in(reg) 64_u64,
+            x31val  = in(reg) CACHE_OP_X31,
             csr_enc = in(reg) csr_enc,
             out("x31") _,
             options(nostack, preserves_flags),
@@ -172,8 +151,9 @@ unsafe fn flush_va_hw(dst: CacheDest, line_addr: usize, hw_count: u64) {
 /// Waits for all outstanding cache operations to complete.
 ///
 /// Issues `TensorWait(ID=6)` (CSR `0x830`, xs bits \[3:0\] = 6), which stalls
-/// the hart until every previously issued `evict_va`, `flush_va`,
-/// `prefetch_va`, and `TensorLoadL2Scp` has completed. Required after any
+/// the hart until every previously issued `evict_va` and `flush_va` has
+/// completed. Prefetches and TensorLoadL2Scp signal other events (see
+/// [`TensorEvent`](crate::tensor_encoding::TensorEvent)). Required after any
 /// cache management instruction and before any subsequent memory access to the
 /// affected cache lines (PRM Table 9-2, event code 6; PRM Section 8.1.3).
 #[inline(always)]
@@ -196,20 +176,6 @@ fn wait_cacheops() {
 // Range helpers
 // ---------------------------------------------------------------------------
 
-/// Number of 64-byte cache lines covering the byte range `[addr, addr + len)`.
-///
-/// The result accounts for a partially covered first line: if `addr` is not
-/// 64-byte aligned, the first line begins at `addr & !63`.
-#[inline(always)]
-fn line_count(addr: usize, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let line_start = addr & !63;
-    let line_end = (addr + len + 63) & !63;
-    (line_end - line_start) >> 6
-}
-
 /// Evicts all cache lines in `[addr, addr + len)` to `dst`, in batches of 16.
 ///
 /// The hardware field `hw_count` is 0-indexed (0 = 1 line, 15 = 16 lines).
@@ -220,15 +186,15 @@ fn do_evict(dst: CacheDest, addr: usize, len: usize) {
     if n == 0 {
         return;
     }
-    let mut line = addr & !63;
+    let mut line = addr & !(CACHE_OP_LINE_BYTES - 1);
     let mut rem = n;
     while rem > 0 {
-        let batch = rem.min(16);
+        let batch = rem.min(CACHE_OP_MAX_LINES);
         // SAFETY: `line` is 64-byte aligned; `batch - 1` is in 0..=15.
         unsafe {
             evict_va_hw(dst, line, (batch - 1) as u64);
         }
-        line += batch * 64;
+        line += batch * CACHE_OP_LINE_BYTES;
         rem -= batch;
     }
 }
@@ -241,15 +207,15 @@ fn do_flush(dst: CacheDest, addr: usize, len: usize) {
     if n == 0 {
         return;
     }
-    let mut line = addr & !63;
+    let mut line = addr & !(CACHE_OP_LINE_BYTES - 1);
     let mut rem = n;
     while rem > 0 {
-        let batch = rem.min(16);
+        let batch = rem.min(CACHE_OP_MAX_LINES);
         // SAFETY: `line` is 64-byte aligned; `batch - 1` is in 0..=15.
         unsafe {
             flush_va_hw(dst, line, (batch - 1) as u64);
         }
-        line += batch * 64;
+        line += batch * CACHE_OP_LINE_BYTES;
         rem -= batch;
     }
 }
@@ -310,7 +276,8 @@ pub unsafe fn cache_invalidate(addr: usize, len: usize) {
     wait_cacheops();
 }
 
-/// Writes back then invalidates L1 cache lines in `[addr, addr + len)`.
+/// Writes back, then invalidates, the cache lines in `[addr, addr + len)`
+/// in L1, L2 and L3.
 ///
 /// Issues `evict_va` for every covered line, then stalls via `TensorWait(6)`.
 /// Eviction writes back dirty lines before invalidating them (PRM Section
@@ -367,80 +334,4 @@ pub unsafe fn cache_invalidate_to(dst: CacheDest, addr: usize, len: usize) {
     crate::fence();
     do_evict(dst, addr, len);
     wait_cacheops();
-}
-
-// ---------------------------------------------------------------------------
-// Tests (host-only; do not touch the hardware CSRs)
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn line_count_zero_len() {
-        assert_eq!(line_count(0x1000, 0), 0);
-    }
-
-    #[test]
-    fn line_count_aligned_exact() {
-        // Exactly 1, 2, 3 cache lines starting at a 64-byte boundary.
-        assert_eq!(line_count(0x100, 64), 1);
-        assert_eq!(line_count(0x100, 128), 2);
-        assert_eq!(line_count(0x100, 192), 3);
-    }
-
-    #[test]
-    fn line_count_unaligned_addr_single_line() {
-        // addr=0x110 (offset 16 within a line), len=48: range is 0x110..0x140,
-        // wholly within the single line 0x100..0x140.
-        assert_eq!(line_count(0x110, 48), 1);
-    }
-
-    #[test]
-    fn line_count_unaligned_addr_two_lines() {
-        // addr=0x110, len=64: range is 0x110..0x150, crosses the 0x140 boundary.
-        assert_eq!(line_count(0x110, 64), 2);
-    }
-
-    #[test]
-    fn line_count_one_byte_past_boundary() {
-        // A single byte at the start of a new cache line adds exactly one line.
-        assert_eq!(line_count(0x100, 65), 2);
-    }
-
-    #[test]
-    fn cache_dest_discriminants() {
-        assert_eq!(CacheDest::L1 as u64, 0);
-        assert_eq!(CacheDest::L2 as u64, 1);
-        assert_eq!(CacheDest::L3 as u64, 2);
-        assert_eq!(CacheDest::Mem as u64, 3);
-    }
-
-    #[test]
-    fn evict_csr_encoding() {
-        // Verify the CSR encoding for a 64-byte-aligned address with Mem dest.
-        let addr: usize = 0x0000_8000_0001_0000; // 64B-aligned
-        let hw_count: u64 = 15; // 16 lines
-        let dst = CacheDest::Mem;
-        let csr_enc: u64 = ((dst as u64) << 58) | (addr as u64 & 0x0000_FFFF_FFFF_FFC0) | hw_count;
-        // dst=3 at bits 59:58
-        assert_eq!((csr_enc >> 58) & 0x3, 3);
-        // hw_count at bits 3:0
-        assert_eq!(csr_enc & 0xF, 15);
-        // addr embedded at bits 47:6 (addr is 64B-aligned, bits 5:0 = 0)
-        assert_eq!(csr_enc & (addr as u64), addr as u64);
-    }
-
-    #[test]
-    fn flush_csr_encoding_matches_evict_layout() {
-        // flush_va (0x8BF) uses the same field layout as evict_va (0x89F);
-        // verify the encoding formula produces the same bit pattern.
-        let addr = 0x0000_8000_0002_0000_usize;
-        let hw_count = 7_u64;
-        let dst = CacheDest::L2;
-        let enc = ((dst as u64) << 58) | (addr as u64 & 0x0000_FFFF_FFFF_FFC0) | hw_count;
-        assert_eq!((enc >> 58) & 0x3, CacheDest::L2 as u64);
-        assert_eq!(enc & 0xF, 7);
-    }
 }

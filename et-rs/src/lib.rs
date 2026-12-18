@@ -10,18 +10,23 @@
 //! * [`Device`] is the high-level handle. It owns a [`transport::Transport`],
 //!   a DRAM bump allocator, and the command tag counter. Key methods:
 //!   - [`Device::load_kernel`], [`Device::alloc`], [`Device::launch`],
-//!     [`Device::memcpy_d2h`], [`Device::extract_cm_trace`] -- the core
+//!     [`Device::memcpy_d2h`], [`Device::extract_cm_trace`]: the core
 //!     synchronous API.
-//!   - [`Device::launch_async`] / [`Device::wait_launch`] -- fire-and-forget
+//!   - [`Device::launch_async`] / [`Device::wait_launch`]: fire-and-forget
 //!     kernel submission returning a [`PendingLaunch`] handle; enables
 //!     double-buffering (overlap kernel execution with host DMA on a second
 //!     submission queue). A response stash parks out-of-order completions so
 //!     concurrent in-flight commands do not lose each other's results.
-//!   - [`Device::memcpy_h2d_opts`] / [`Device::memcpy_d2h_opts`] -- DMA
+//!   - [`Device::memcpy_h2d_opts`] / [`Device::memcpy_d2h_opts`]: DMA
 //!     variants that accept a [`DmaOptions`] builder; `DmaOptions::on_sq(n)`
 //!     routes the transfer to submission queue `n`, allowing concurrent
 //!     host-to-device DMA while a kernel runs on queue 0.
-//!   - [`LaunchOptions::without_barrier`] / [`LaunchOptions::on_sq`] --
+//!   - [`Device::alloc_pinned`] with [`Device::memcpy_h2d_pinned`] /
+//!     [`Device::memcpy_d2h_pinned`]: DMA directly from and to a
+//!     caller-held [`PinnedBuffer`], with no host copy. Ordinary transfers
+//!     stage through persistent buffers sized by
+//!     [`Device::set_staging_capacity`].
+//!   - [`LaunchOptions::without_barrier`] / [`LaunchOptions::on_sq`]:
 //!     builder methods for advanced launch control.
 //! * [`transport`] abstracts the command channel. [`transport::IoctlTransport`]
 //!   targets real hardware; under the `emu` feature, `transport::FfiTransport`
@@ -32,7 +37,7 @@
 //!
 //! # Quick start
 //!
-//! Add `et-rs = "0.6"` to `Cargo.toml` (the library is named `et_soc1` in Rust
+//! Add `et-rs = "0.7"` to `Cargo.toml` (the library is named `et_soc1` in Rust
 //! source, matching the C/C++ SDK convention), then:
 //!
 //! ```no_run

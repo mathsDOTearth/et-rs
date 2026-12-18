@@ -6,9 +6,9 @@
 //! RISC-V spec permits:
 //!
 //! - `hpmcounter3`-`hpmcounter6` (`mhpmevent3`-`mhpmevent6`): Minion-level
-//!   events from [`PmuEvent`](crate::pmu::PmuEvent) -- one event per counter, configured by firmware.
+//!   events from [`PmuEvent`](crate::pmu::PmuEvent), one event per counter, configured by firmware.
 //! - `hpmcounter7`-`hpmcounter8` (`mhpmevent7`-`mhpmevent8`): neighbourhood-
-//!   level events from [`NeighborhoodEvent`](crate::pmu::NeighborhoodEvent) -- shared across the 8-Minion
+//!   level events from [`NeighborhoodEvent`](crate::pmu::NeighborhoodEvent), shared across the 8-Minion
 //!   neighbourhood; when different harts program different events the lower
 //!   `mhartid` wins.
 //! - `hpmcounter9`-`hpmcounter31`: tied to 0 on this implementation.

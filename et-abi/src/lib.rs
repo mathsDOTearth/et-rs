@@ -5,7 +5,7 @@
 //! device memory and the firmware delivers its address to the kernel (in `a0`).
 //! Because both the host (x86-64) and the device (RV64) are little-endian, the
 //! in-memory `#[repr(C)]` layout *is* the wire layout, so no explicit
-//! serialisation is needed -- the host takes the struct's bytes and the kernel
+//! serialisation is needed: the host takes the struct's bytes and the kernel
 //! reinterprets the pointer. Defining each struct here keeps the two sides from
 //! drifting (mismatched field order, sizes, or padding).
 
@@ -73,7 +73,7 @@ pub unsafe trait DeviceArgs: Sized + Copy {
     ///
     /// # Safety
     /// `ptr` must point to at least `size_of::<Self>()` bytes of a valid,
-    /// suitably aligned instance -- e.g. the launch-args region the firmware
+    /// suitably aligned instance, such as the launch-args region the firmware
     /// passed in `a0`.
     unsafe fn from_ptr<'a>(ptr: *const u8) -> &'a Self {
         // SAFETY: forwarded to the caller's contract on `ptr`.
@@ -152,7 +152,7 @@ pub const GEMM_TILE_K: usize = 16;
 /// Number of f32 output columns produced per TensorFMA32 call (BCOLS=3 gives
 /// 4*(3+1) = 16 columns). Each tile row occupies exactly 64 bytes in the FP
 /// register file. N need not be a multiple of this value; the last tile column
-/// may be partial, with the hardware writing 64 bytes per row regardless --
+/// may be partial, with the hardware writing 64 bytes per row regardless;
 /// the caller reads only the N valid columns from the 64-byte-aligned allocation.
 pub const GEMM_TILE_N: usize = 16;
 

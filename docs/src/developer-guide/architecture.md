@@ -52,6 +52,15 @@ method abstracts this, returning a [`DmaHostBuffer`] with virtual and physical
 addresses; `memcpy_h2d`/`memcpy_d2h` stage through it and copy out, so the same
 transfer code works on both backends.
 
+`Device` keeps its staging buffers between transfers rather than mapping one
+per call. A transfer of up to half the staging capacity uses one buffer; a
+larger one is split into half-capacity chunks alternating between two
+buffers, each refilled only once the DMA of the chunk it last held has been
+collected. A `PinnedBuffer` is a staging buffer held by the caller, which
+removes the host copy altogether. Whenever a transfer fails with its DMA
+possibly still in flight, the buffer concerned is leaked rather than unmapped
+or reused.
+
 ## Command model
 
 The device command model is single-threaded: commands are pushed onto a

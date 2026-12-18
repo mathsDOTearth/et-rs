@@ -19,7 +19,7 @@ println!("{} cycles", result.timing.execute_dur);
 
 [`LaunchOptions::new`] enables a barrier by default. All builder methods are
 documented on [`LaunchOptions`]; `#[non_exhaustive]` means struct literals cannot
-be used outside the crate -- always call `LaunchOptions::new` and the builders.
+be used outside the crate; always call `LaunchOptions::new` and the builders.
 
 ## Sizing to the device
 
@@ -62,7 +62,15 @@ let args = unsafe { ReduceArgs::from_ptr(args_ptr as *const u8) };
 ```
 
 Because both host and device are little-endian, the `#[repr(C)]` layout is the
-wire layout; no serialisation step is involved. See [`et_abi::DeviceArgs`] and
+wire layout; no serialisation step is involved.
+
+The argument bytes are written by DMA on the launch's submission queue,
+immediately ahead of the launch. With the default `BARRIER` the launch is
+ordered after that DMA and `launch_async` does not wait for it; the DMA's
+completion is checked by `wait_launch`. Should it fail, the kernel has already
+been queued and may run with whatever the argument slot last held, and
+`wait_launch` returns the DMA error. Without a barrier the DMA is awaited
+before the launch is pushed. See [`et_abi::DeviceArgs`] and
 [Writing kernels](../developer-guide/writing-kernels.md).
 
 ### One typed call: `launch_spmd`
@@ -145,7 +153,7 @@ completions from concurrent launches.
 
 [`DmaOptions`] routes DMA commands to a specific submission queue and
 optionally sets a completion timeout. Like `LaunchOptions`, it is
-`#[non_exhaustive]` -- use `DmaOptions::new()` and the builders:
+`#[non_exhaustive]`; use `DmaOptions::new()` and the builders:
 
 ```rust,ignore
 use et_soc1::DmaOptions;
@@ -160,7 +168,9 @@ Pass to [`Device::memcpy_h2d_opts`] or [`Device::memcpy_d2h_opts`]. By default
 DMA waits are unlimited: the call returns as soon as the firmware acknowledges
 the transfer. Use `with_timeout` only to impose a defensive upper bound; it does
 not affect kernel completion timeouts. [`Device::set_default_launch_timeout`]
-governs kernel completion only and does not apply to DMA.
+does not apply to explicit DMA transfers; it bounds kernel completion, the
+argument DMA of a launch without its own timeout, a CM reset, and each wait
+for space on a full submission queue.
 
 ## Reading a launch failure
 

@@ -3,7 +3,8 @@
 A compute kernel is a freestanding `no_std` RISC-V binary that links against the
 `et_kernel` library. The demo kernels in `et-k-rs/src/bin/` (`hello-rs`,
 `spsc-rs`, `reduce-rs`, `sgemm-rs`, `cache-test-rs`, `tensor-ext-test`,
-`simd-test-rs`) are worked examples; this page covers what every kernel needs.
+`simd-test-rs`, `ps-math-test-rs`, `channel-bench-rs`, `null-rs`) are worked
+examples; this page covers what every kernel needs.
 
 ## Build configuration
 
@@ -70,7 +71,7 @@ pub extern "C" fn _start() -> ! {
 The launch command's `pointer_to_args` arrives in **`a0`**, which flows straight
 through `call entry_point` into the Rust function's first argument. (The SDK docs
 say `ra`; on the device `ra` is 0 at entry.) Firmware sets the stack pointer.
-Naked functions require Rust 1.88 (the crate MSRV).
+Naked functions require Rust 1.88; the crate MSRV is 1.98.
 
 ## Arguments: the shared ABI
 
@@ -117,7 +118,7 @@ use et_kernel::fence;
 // Only the primary hart (mhartid & 1 == 0) issues tensor instructions.
 unsafe { tensor_load(a_addr, 0, arows, false, lda); }
 unsafe { tensor_wait(TensorEvent::Load0); }
-unsafe { tensor_load_b(b_addr, acols, false, ldb); }
+unsafe { tensor_load_b(b_addr, acols, false, ldb, false); }
 let xs = fma32_xs(bcols, arows, acols, 0, true, 0, 0, /*mul_only=*/true, false);
 unsafe { tensor_fma32(xs); tensor_wait(TensorEvent::Fma); }
 unsafe { tensor_store(c_addr, arows, ldc); tensor_wait(TensorEvent::Store); }
@@ -137,11 +138,13 @@ Use `pmu_read(counter)` to read `hpmcounterN` (CSR `0xC03 + (N-3)`, N in 3..=31)
 and `PmuEvent::TfmaWaitTenb = 18` to identify the TenB-wait stall event (PRM
 Chapter 8). Useful for measuring B-load serialisation cost in the k-loop.
 
-**RTLMIN-6496.** All PMU read functions -- `pmu_read`, `pmu_read_cycle`,
-`pmu_read_instret`, and `timestamp` -- apply the RTLMIN-6496 hardware erratum
-workaround automatically: four consecutive reads of the same CSR in a
-16-byte-aligned block, returning only the fourth value. No call-site changes
-are required; the workaround is invisible to the caller.
+**RTLMIN-6496.** The PMU read functions (`pmu_read`, `pmu_read_cycle` and
+`pmu_read_instret`) apply the RTLMIN-6496 hardware erratum workaround
+automatically: four consecutive reads of the same CSR in a 16-byte-aligned
+block, returning only the fourth value. A read just after the counter passes a
+multiple of 128 can nevertheless be exactly 128 cycles low, so differences
+between reads should saturate. `timestamp` instead repeats a single read
+whilst bits 6:0 are below 16; see the [coherence model](coherence-model.md).
 
 ```rust,ignore
 use et_kernel::pmu::{pmu_read, PmuEvent};
@@ -163,7 +166,7 @@ as a vector of eight f32 lanes.
 | `broadcast_ps(scalar, dest)` | `FBCX.PS` | Broadcasts an `f32` to all 8 lanes of `f[dest]` (via `to_bits`). |
 | `fmul_ps_row(row, scratch)` | `FMUL.PS` x 2 | Multiplies `f[2*row]` and `f[2*row+1]` element-wise by pre-broadcast `f[scratch]`. |
 | `scale_c_row(row, alpha, scratch)` | `FBCX.PS` + `FMUL.PS` x 2 | Convenience wrapper: broadcast `alpha` into `f[scratch]`, then scale the row. |
-| `PS_SCRATCH_DEFAULT` | -- | `28` (f28/ft8): safe scratch register for tiles of at most 14 rows. |
+| `PS_SCRATCH_DEFAULT` | n/a | `28` (f28/ft8): safe scratch register for tiles of at most 14 rows. |
 | `load_ps(register, addr)` | `FLQ2` | Loads 8 consecutive f32 (32 B, 32-byte aligned) into `f[register]`; unmasked. |
 | `store_ps(register, addr)` | `FSQ2` | Stores all 8 lanes of `f[register]`; unmasked. Write back with `cache_writeback` for the host. |
 | `fexp_ps(register)` | `FEXP.PS` | In place, `2^x` per lane. |
@@ -217,7 +220,8 @@ empty and call sites must be gated likewise.
 
 - `hart_id` reads the custom `hartid` CSR `0xCD0` (not `mhartid` `0xF14`).
 - A cycle timestamp reads `hpmcounter3`, CSR `0xC03`; `pmu_read(3)` is
-  equivalent. `pmu_read_cycle()` reads the `cycle` CSR (`0xC00`).
+  equivalent. `pmu_read_cycle()` reads the `cycle` CSR (`0xC00`), which is
+  tied to zero on the ET-SoC-1, so it always returns 0.
 - `trace_str` writes a string entry into the per-hart trace control block; the
   firmware finalises the sub-buffer size headers on kernel return, after which the
   host decodes them with `et_soc1::trace`.

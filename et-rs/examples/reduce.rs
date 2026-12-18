@@ -2,7 +2,7 @@
 //!
 //! Uploads a large array, launches the reduction across a shire of harts (each
 //! reduces its disjoint slice into its own cache-line-padded partial), DMAs the
-//! partials back, and combines them -- verifying the total against the known sum.
+//! partials back, and combines them, verifying the total against the known sum.
 //!
 //! Emulator (no hardware):
 //! ```text
@@ -103,7 +103,7 @@ fn run() -> et_soc1::Result<()> {
     );
 
     // Print any trace lines regardless of launch outcome (on an exception the
-    // firmware still fills the trace buffer -- useful for diagnostics).
+    // firmware still fills the trace buffer, which is useful for diagnostics).
     if let Ok(tb) = TraceBuffer::parse(&out_trace(&device, trace_buf)?) {
         for (hart, s) in tb.string_entries() {
             println!("[hart {hart}] {}", s.trim_end());
