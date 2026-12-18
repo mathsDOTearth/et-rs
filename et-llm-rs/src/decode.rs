@@ -20,6 +20,12 @@
 //! MATVEC_F16      g -> x    (+ x)              down projection, residual
 //! ```
 //!
+//! A matrix-vector product with fewer row groups of 16 than there are
+//! workers would leave most Minions idle; [`DecodeLauncher::matvec_f16`]
+//! therefore divides its columns into splits ([`matvec_split_columns`]),
+//! whose partial sums are combined in a workspace that the launcher
+//! allocates (see [`MatvecF16Args`]).
+//!
 //! # Example
 //!
 //! ```no_run
@@ -50,14 +56,19 @@ use et_abi::{CACHE_LINE, DeviceArgs};
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
+use std::cell::Cell;
+
+use et_abi::MINIONS_PER_SHIRE;
+
 use crate::abi::{
     ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16,
     DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM,
     DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MatvecF16Args, RmsNormArgs,
-    RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecF16Args,
+    RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
 };
+use crate::attention::next_launch_epoch;
 
 // ---------------------------------------------------------------------------
 // f16
@@ -450,7 +461,161 @@ pub fn matvec_f16_args(
         output,
         rows,
         cols,
+        split_columns: cols,
+        epoch: 0,
+        workspace: 0,
     })
+}
+
+/// The column split of a matrix-vector product: the columns of each split,
+/// the launch epoch and the workspace that holds the published partial sums
+/// (see [`MatvecF16Args`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatvecSplit {
+    /// Columns of each split: a nonzero multiple of [`DECODE_BLOCK`]. A value
+    /// of at least `cols` leaves the product unsplit.
+    pub columns: u32,
+    /// Launch epoch; nonzero (see [`next_launch_epoch`]).
+    pub epoch: u32,
+    /// Workspace of at least [`matvec_workspace_bytes`] bytes, used by no
+    /// other buffer of the launch and by no concurrent launch.
+    pub workspace: DeviceRegion,
+}
+
+/// `args` (from [`matvec_f16_args`]) with its columns divided as `split`
+/// describes. A split of one leaves `args` unsplit, without a workspace.
+///
+/// # Errors
+/// [`Error::Limit`] when `split.columns` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], and, for more than one split, when `split.epoch` is
+/// zero or the workspace is zero, unaligned, smaller than
+/// [`matvec_workspace_bytes`] or overlaps a buffer of `args`.
+pub fn split_matvec_f16_args(args: MatvecF16Args, split: MatvecSplit) -> Result<MatvecF16Args> {
+    check_whole_lines("split columns", split.columns)?;
+    let split_columns = split.columns.min(args.cols);
+    let splits = matvec_splits(args.cols, split_columns);
+    if splits == 1 {
+        return Ok(MatvecF16Args {
+            split_columns,
+            epoch: 0,
+            workspace: 0,
+            ..args
+        });
+    }
+    if split.epoch == 0 {
+        return Err(limit("epoch must be nonzero".into()));
+    }
+    let required = matvec_workspace_bytes(args.rows, splits);
+    if split.workspace.size < required {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {required} bytes of {splits} splits \
+             of {} rows",
+            split.workspace.size, args.rows
+        )));
+    }
+    let workspace = Extent::new("workspace", split.workspace.addr, required).check()?;
+    let rows_bytes = u64::from(args.rows) * 4;
+    let mut buffers = vec![
+        Extent::new(
+            "weights",
+            args.weights,
+            f16_matrix_bytes(args.rows, args.cols),
+        ),
+        Extent::new("input", args.input, u64::from(args.cols) * 4),
+        Extent::new("output", args.output, rows_bytes),
+    ];
+    if args.addend != 0 {
+        buffers.push(Extent::new("addend", args.addend, rows_bytes));
+    }
+    for buffer in buffers {
+        workspace.check_disjoint(buffer)?;
+    }
+    Ok(MatvecF16Args {
+        split_columns,
+        epoch: split.epoch,
+        workspace: split.workspace.addr,
+        ..args
+    })
+}
+
+/// Estimated cost, in units of the time to stream one 16-column block of a
+/// row group, of combining one published partial sum: a flag read and a
+/// line read from L3, each a few hundred cycles. A policy constant of
+/// [`matvec_split_columns`], to be refined by measurement.
+const MATVEC_COMBINE_COST_BLOCKS: u64 = 1;
+
+/// Upper bound on the items (row groups times splits) of a split product,
+/// per worker; it bounds the launcher's workspace
+/// ([`matvec_split_workspace_capacity`]).
+pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
+
+/// Columns of each split of a `rows x cols` matrix-vector product on
+/// `n_shires` shires, as chosen by [`DecodeLauncher::matvec_f16`]; `cols`
+/// for an unsplit product.
+///
+/// A product of `G = rows / 16` row groups and `B = cols / 16` column blocks,
+/// divided into `S` splits of `c = ceil(B / S)` blocks, runs on `W = 32
+/// n_shires` workers in `ceil(G S / W)` rounds of one item each, and the
+/// worker of split 0 of each group then combines `S - 1` partial sums. The
+/// policy chooses the `c` that minimises the estimated critical path
+///
+/// ```text
+/// ceil(G S / W) c + (S - 1) k      k = MATVEC_COMBINE_COST_BLOCKS
+/// ```
+///
+/// subject to `G S <= MATVEC_SPLIT_ITEMS_PER_WORKER W`, preferring fewer
+/// splits on a tie. Products with at least `W` row groups are not split.
+/// `rows` and `cols` must be multiples of 16 and `n_shires` nonzero, as the
+/// argument builders require; other values return `cols`.
+pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
+    let block = DECODE_BLOCK;
+    let groups = u64::from(rows / block);
+    let blocks = cols / block;
+    let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
+    if groups == 0 || blocks == 0 || workers == 0 || groups >= workers {
+        return cols;
+    }
+    let item_limit = u64::from(MATVEC_SPLIT_ITEMS_PER_WORKER) * workers;
+    let cost = |blocks_per_split: u32| {
+        let splits = u64::from(blocks.div_ceil(blocks_per_split));
+        let rounds = (groups * splits).div_ceil(workers);
+        rounds * u64::from(blocks_per_split) + (splits - 1) * MATVEC_COMBINE_COST_BLOCKS
+    };
+    let mut best = (cost(blocks), blocks);
+    for blocks_per_split in (1..blocks).rev() {
+        let splits = u64::from(blocks.div_ceil(blocks_per_split));
+        if groups * splits > item_limit {
+            break;
+        }
+        let candidate = cost(blocks_per_split);
+        if candidate < best.0 {
+            best = (candidate, blocks_per_split);
+        }
+    }
+    best.1 * block
+}
+
+/// Bytes of the workspace that a [`DecodeLauncher`] on `n_shires` shires
+/// allocates for split matrix-vector products: one slot for each of the
+/// at most [`MATVEC_SPLIT_ITEMS_PER_WORKER`] items of each worker.
+pub fn matvec_split_workspace_capacity(n_shires: u32) -> u64 {
+    u64::from(n_shires)
+        * u64::from(MINIONS_PER_SHIRE)
+        * u64::from(MATVEC_SPLIT_ITEMS_PER_WORKER)
+        * MATVEC_SLOT_BYTES
+}
+
+/// How [`DecodeLauncher::matvec_f16`] divides the columns of a product.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatvecSplitPolicy {
+    /// [`matvec_split_columns`].
+    #[default]
+    Auto,
+    /// No split: one worker per row group, as in et-llm 0.3.
+    Unsplit,
+    /// Splits of this many columns (a nonzero multiple of [`DECODE_BLOCK`]);
+    /// products of no more columns are unsplit.
+    Columns(u32),
 }
 
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`].
@@ -714,10 +879,17 @@ pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> 
 /// launches the operator on shires `0..n_shires` and waits for completion.
 /// A nonzero kernel status (arguments rejected by the kernel, or an unknown
 /// operator) is reported by the launch as an error.
+///
+/// The launcher allocates, once, a workspace of
+/// [`matvec_split_workspace_capacity`] bytes for the partial sums of split
+/// matrix-vector products. Launches through one launcher are sequential, so
+/// they share it.
 pub struct DecodeLauncher<'a, Tr: Transport> {
     dev: &'a Device<Tr>,
     kernel: &'a LoadedKernel,
     n_shires: u32,
+    matvec_workspace: DeviceRegion,
+    matvec_split_policy: Cell<MatvecSplitPolicy>,
 }
 
 impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
@@ -727,7 +899,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
     /// `0..n_shires` are not all present; transport errors reading the
-    /// topology.
+    /// topology; allocation errors for the matrix-vector workspace.
     pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
         check_shires(n_shires)?;
         // The kernel assigns work by physical shire index.
@@ -739,16 +911,39 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
                  but the device provides mask {available:#x}"
             )));
         }
+        let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
         Ok(Self {
             dev,
             kernel,
             n_shires,
+            matvec_workspace,
+            matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
         })
     }
 
     /// The number of shires of each launch.
     pub fn n_shires(&self) -> u32 {
         self.n_shires
+    }
+
+    /// The column split of subsequent matrix-vector products.
+    pub fn matvec_split_policy(&self) -> MatvecSplitPolicy {
+        self.matvec_split_policy.get()
+    }
+
+    /// Sets the column split of subsequent matrix-vector products.
+    pub fn set_matvec_split_policy(&self, policy: MatvecSplitPolicy) {
+        self.matvec_split_policy.set(policy);
+    }
+
+    /// Columns of each split of a `rows x cols` product under the current
+    /// policy; `cols` when the product is unsplit.
+    pub fn matvec_split_columns(&self, rows: u32, cols: u32) -> u32 {
+        match self.matvec_split_policy.get() {
+            MatvecSplitPolicy::Auto => matvec_split_columns(rows, cols, self.n_shires),
+            MatvecSplitPolicy::Unsplit => cols,
+            MatvecSplitPolicy::Columns(columns) => columns.min(cols),
+        }
     }
 
     fn launch<A: DeviceArgs>(&self, args: &A) -> Result<LaunchResult> {
@@ -778,10 +973,16 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )?)
     }
 
-    /// [`DECODE_OPERATOR_MATVEC_F16`]; see [`matvec_f16_args`].
+    /// [`DECODE_OPERATOR_MATVEC_F16`], split as
+    /// [`matvec_split_columns`](Self::matvec_split_columns) gives; see
+    /// [`matvec_f16_args`] and [`split_matvec_f16_args`].
     ///
     /// # Errors
-    /// As [`matvec_f16_args`]; launch and transport errors.
+    /// As [`matvec_f16_args`] and [`split_matvec_f16_args`];
+    /// [`Error::Limit`] when a split given by
+    /// [`MatvecSplitPolicy::Columns`] needs more than the launcher's
+    /// workspace; launch and transport errors, including a kernel timeout
+    /// waiting for a partial sum.
     pub fn matvec_f16(
         &self,
         weights: u64,
@@ -791,15 +992,13 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         rows: u32,
         cols: u32,
     ) -> Result<LaunchResult> {
-        self.launch(&matvec_f16_args(
-            self.n_shires,
-            weights,
-            input,
-            addend,
-            output,
-            rows,
-            cols,
-        )?)
+        let args = matvec_f16_args(self.n_shires, weights, input, addend, output, rows, cols)?;
+        let split = MatvecSplit {
+            columns: self.matvec_split_columns(rows, cols),
+            epoch: next_launch_epoch(),
+            workspace: self.matvec_workspace,
+        };
+        self.launch(&split_matvec_f16_args(args, split)?)
     }
 
     /// [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
@@ -980,6 +1179,117 @@ mod tests {
         let index = crate::abi::rope_table_index(2, 1, 4) as usize;
         assert_eq!(table[index], 1.0_f32.cos());
         assert_eq!(table[index + 1], 1.0_f32.sin());
+    }
+
+    #[test]
+    fn split_policy_fills_the_workers_of_small_products() {
+        // Qwen2.5 0.5B on 32 shires (1024 workers).
+        assert_eq!(matvec_split_columns(896, 4864, 32), 304);
+        assert_eq!(matvec_split_columns(896, 896, 32), 128);
+        assert_eq!(matvec_split_columns(1152, 896, 32), 128);
+        assert_eq!(matvec_split_columns(9728, 896, 32), 304);
+        // At least one row group per worker: unsplit.
+        assert_eq!(matvec_split_columns(151_936, 896, 32), 896);
+        assert_eq!(matvec_split_columns(512, 896, 1), 896);
+        // Invalid shapes are left to the argument builders.
+        assert_eq!(matvec_split_columns(0, 896, 32), 896);
+        assert_eq!(matvec_split_columns(896, 896, 0), 896);
+    }
+
+    #[test]
+    fn split_policy_respects_the_workspace_capacity() {
+        for n_shires in [1, 2, 7, 32] {
+            let workers = n_shires * MINIONS_PER_SHIRE;
+            for rows in (16..=4096).step_by(16 * 7) {
+                for cols in [16, 32, 48, 896, 1000, 4864, 18_944] {
+                    let cols = cols / 16 * 16;
+                    let columns = matvec_split_columns(rows, cols, n_shires);
+                    assert!(columns.is_multiple_of(16) && columns > 0 && columns <= cols);
+                    let splits = matvec_splits(cols, columns);
+                    if splits > 1 {
+                        assert!(rows / 16 < workers);
+                        assert!((rows / 16) * splits <= MATVEC_SPLIT_ITEMS_PER_WORKER * workers);
+                    }
+                    assert!(
+                        matvec_workspace_bytes(rows, splits)
+                            <= matvec_split_workspace_capacity(n_shires)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_arguments_require_an_epoch_and_a_disjoint_workspace() {
+        let (rows, cols) = (64, 96);
+        let (weights, input, output) = (BASE, BASE + 0x10000, BASE + 0x20000);
+        let args = matvec_f16_args(2, weights, input, Some(output), output, rows, cols).unwrap();
+        assert_eq!(
+            (args.split_columns, args.epoch, args.workspace),
+            (cols, 0, 0)
+        );
+        let workspace = DeviceRegion {
+            addr: BASE + 0x30000,
+            size: matvec_workspace_bytes(rows, 3),
+        };
+        let split = MatvecSplit {
+            columns: 32,
+            epoch: 7,
+            workspace,
+        };
+        let split_args = split_matvec_f16_args(args, split).unwrap();
+        assert_eq!(
+            (
+                split_args.split_columns,
+                split_args.epoch,
+                split_args.workspace
+            ),
+            (32, 7, workspace.addr)
+        );
+        // One split: unsplit, whatever the workspace.
+        let whole = split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                columns: 128,
+                epoch: 0,
+                workspace: DeviceRegion { addr: 0, size: 0 },
+            },
+        )
+        .unwrap();
+        assert_eq!((whole.split_columns, whole.workspace), (cols, 0));
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit { epoch: 0, ..split }
+        )));
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                columns: 24,
+                ..split
+            }
+        )));
+        let small = DeviceRegion {
+            size: workspace.size - 1,
+            ..workspace
+        };
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                workspace: small,
+                ..split
+            }
+        )));
+        let overlapping = DeviceRegion {
+            addr: output,
+            ..workspace
+        };
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                workspace: overlapping,
+                ..split
+            }
+        )));
     }
 
     #[test]

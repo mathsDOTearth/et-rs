@@ -8,7 +8,7 @@
 //! | Operator | Module | Workers |
 //! |---|---|---|
 //! | `DECODE_OPERATOR_CONVERT_F16` | [`linear`] | all, one output line each in turn |
-//! | `DECODE_OPERATOR_MATVEC_F16` | [`linear`] | all, one row group of 16 each in turn |
+//! | `DECODE_OPERATOR_MATVEC_F16` | [`linear`] | all, one (row group, column split) item each in turn |
 //! | `DECODE_OPERATOR_RMS_NORM` | [`elementwise`] | worker 0 |
 //! | `DECODE_OPERATOR_ROPE_APPEND` | [`rope`] | worker 0 |
 //! | `DECODE_OPERATOR_SWIGLU` | [`elementwise`] | all, one line each in turn |
@@ -66,6 +66,9 @@ kernel_entry!();
 pub const STATUS_BAD_ARGUMENTS: i64 = -1;
 /// Return code for an operator code that this image does not implement.
 pub const STATUS_UNKNOWN_OPERATOR: i64 = -2;
+/// Return code when a partial sum of a split matrix-vector product did not
+/// arrive in time; the affected output lines are NaN.
+pub const STATUS_COMBINE_TIMEOUT: i64 = -3;
 
 /// Bytes of one cache line: sixteen f32.
 pub const LINE: usize = CACHE_LINE;

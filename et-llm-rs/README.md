@@ -19,7 +19,7 @@ run without it.
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.3", default-features = false }
+et-llm-rs = { version = "0.4", default-features = false }
 ```
 
 ## Fused attention

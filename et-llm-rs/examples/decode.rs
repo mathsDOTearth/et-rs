@@ -11,7 +11,10 @@
 //! - the f16 matrix-vector product, with no addend, with a separate addend
 //!   (a bias), and in place (the residual connection), for shapes from one
 //!   row group to the 9728-row gate/up projection of a 0.5B-parameter
-//!   model, against an f64 product of the f16-rounded weights;
+//!   model, against an f64 product of the f16-rounded weights; the default
+//!   column split, an uneven split, a split with two items per worker on 32
+//!   shires, and sweeps of the split width over the shapes of that model
+//!   (each product checked; the cycle counts calibrate the split policy);
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
 //! - RMS normalisation, including in place and an all-zero input;
@@ -40,11 +43,13 @@
 use std::env;
 
 use et_llm::abi::{
-    DECODE_BLOCK, DecodeHeader, f16_matrix_bytes, key_cache_index, value_cache_index,
+    DECODE_BLOCK, DecodeHeader, f16_matrix_bytes, key_cache_index, matvec_splits,
+    matvec_workspace_bytes, value_cache_index,
 };
 use et_llm::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, RopeAppendBuffers, RopeStyle, f16_round,
-    f32_from_f16_bits, is_f16_subnormal, pack_f16_matrix, rope_table,
+    DecodeAttentionBuffers, DecodeLauncher, HeadShape, MatvecSplitPolicy, RopeAppendBuffers,
+    RopeStyle, f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
+    pack_f16_matrix, rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -197,25 +202,63 @@ fn main() -> Result<()> {
 
     let mut outcomes = vec![convert_probe(&bench)?];
 
-    for (name, rows, cols, addend) in [
-        ("matvec 48 x 32", 48, 32, Addend::None),
-        ("matvec 1152 x 896, bias", 1152, 896, Addend::Separate),
+    use MatvecSplitPolicy::{Auto, Columns, Unsplit};
+    for (name, rows, cols, addend, policy) in [
+        ("matvec 48 x 32", 48, 32, Addend::None, Auto),
+        ("matvec 1152 x 896, bias", 1152, 896, Addend::Separate, Auto),
         (
             "matvec 896 x 896, residual in place",
             896,
             896,
             Addend::InPlace,
+            Auto,
         ),
         (
             "matvec 896 x 4864, residual in place",
             896,
             4864,
             Addend::InPlace,
+            Auto,
         ),
-        ("matvec 9728 x 896", 9728, 896, Addend::None),
+        ("matvec 9728 x 896", 9728, 896, Addend::None, Auto),
+        (
+            "matvec 48 x 80, uneven splits",
+            48,
+            80,
+            Addend::Separate,
+            Columns(32),
+        ),
+        (
+            "matvec 512 x 1024, 2048 items, in place",
+            512,
+            1024,
+            Addend::InPlace,
+            Columns(16),
+        ),
     ] {
-        outcomes.push(matvec_case(&bench, name, rows, cols, addend)?);
+        outcomes.push(matvec_case(&bench, name, rows, cols, addend, policy)?);
     }
+    // Split-width sweeps over the products of a 0.5B-parameter model.
+    for (rows, cols, widths) in [
+        (896, 4864, &[0, 1216, 608, 400, 304, 256, 160][..]),
+        (896, 896, &[0, 224, 128, 64, 32][..]),
+        (1152, 896, &[0, 224, 128, 64][..]),
+        (9728, 896, &[0, 448, 304, 224][..]),
+    ] {
+        for &width in widths {
+            let policy = if width == 0 { Unsplit } else { Columns(width) };
+            let name = format!("matvec {rows} x {cols} sweep");
+            outcomes.push(matvec_case(
+                &bench,
+                &name,
+                rows,
+                cols,
+                Addend::InPlace,
+                policy,
+            )?);
+        }
+    }
+    bench.launcher.set_matvec_split_policy(Auto);
     outcomes.push(evict_case(&bench)?);
 
     for (name, length, range, in_place) in [
@@ -430,7 +473,27 @@ fn matvec_reference(
         .collect()
 }
 
-fn matvec_case(bench: &Bench, name: &str, rows: u32, cols: u32, addend: Addend) -> Result<bool> {
+fn matvec_case(
+    bench: &Bench,
+    name: &str,
+    rows: u32,
+    cols: u32,
+    addend: Addend,
+    policy: MatvecSplitPolicy,
+) -> Result<bool> {
+    bench.launcher.set_matvec_split_policy(policy);
+    let split_columns = bench.launcher.matvec_split_columns(rows, cols);
+    let splits = matvec_splits(cols, split_columns);
+    let split = if splits == 1 {
+        "unsplit".to_string()
+    } else {
+        format!("{splits} splits of {split_columns}")
+    };
+    let capacity = matvec_split_workspace_capacity(bench.launcher.n_shires());
+    if matvec_workspace_bytes(rows, splits) > capacity {
+        println!("SKIP {name}: {split} needs more than the {capacity}-byte workspace");
+        return Ok(true);
+    }
     let (row_count, col_count) = (rows as usize, cols as usize);
     let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
     let weights = generator.vector(row_count * col_count, 0.5);
@@ -473,7 +536,10 @@ fn matvec_case(bench: &Bench, name: &str, rows: u32, cols: u32, addend: Addend) 
     for (row, (&(expected, tolerance), &value)) in reference.iter().zip(&device).enumerate() {
         check.near(|| format!("row {row}"), expected, value, tolerance);
     }
-    Ok(check.report(&bench.timing(&result, Some(f16_matrix_bytes(rows, cols)))))
+    Ok(check.report(&format!(
+        "{split}, {}",
+        bench.timing(&result, Some(f16_matrix_bytes(rows, cols)))
+    )))
 }
 
 /// A weight buffer is read, overwritten by the host and read again before

@@ -27,17 +27,46 @@
 //! `f(2k)`, `f(2k+1)`; weights `f(8+5k)`; temporary `f(9+5k)`; low and high
 //! conversions `f(10+5k)`, `f(11+5k)`; broadcast input `f(12+5k)`.
 
-use et_kernel::cache::{cache_invalidate, cache_writeback};
+//! # Column splits
+//!
+//! When the arguments divide the columns into more than one split (see
+//! `et_llm::abi::MatvecF16Args`), item `i` is row group `i / splits` over
+//! split `i % splits`. The worker of a split `s > 0` publishes its partial
+//! sums, f0 and f1, to the group's workspace slot, writes the slot back to
+//! L3 and then raises the slot's flag (the launch epoch, also written back
+//! to L3). The worker of split 0 computes its own partial sums, then, for
+//! `s = 1, 2, ..`, polls the flag of slot `s` in L3, invalidates the slot
+//! and adds it, and finally adds the addend and writes the output line. A
+//! worker publishes all of its items before it combines any, so no wait is
+//! circular. A flag not seen within `COMBINE_TIMEOUT_CYCLES` leaves the
+//! output line NaN and the launch returns `STATUS_COMBINE_TIMEOUT`.
+//!
+use core::ptr::{read_volatile, write_volatile};
+
+use et_kernel::cache::{
+    CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback, cache_writeback_to,
+};
 use et_kernel::simd::{broadcast_ps_bits, fadd_ps, load_ps, store_ps};
-use et_llm::abi::{ConvertF16Args, MatvecF16Args};
+use et_kernel::timestamp;
+use et_llm::abi::{ConvertF16Args, MatvecF16Args, matvec_partial_offset, matvec_splits};
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
-use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, whole_lines};
+use crate::{
+    HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
+    whole_lines,
+};
 
 /// Columns of one inner block.
 const COLUMNS_PER_BLOCK: usize = 4;
 /// Bytes of the weights of one column of a row group.
 const COLUMN_BYTES: usize = 32;
+/// Cycles for which the worker of split 0 polls the flag of a published
+/// partial sum before abandoning the group: about 3.6 s at 600 MHz. Every
+/// publisher reaches its publication without waiting, so the bound is
+/// reached only if a worker does not run.
+const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
+/// Bit pattern of an f32 quiet NaN.
+const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
 
 /// `DECODE_OPERATOR_CONVERT_F16`: for each line of 16 input words, writes
 /// the direct, low-replicated and high-replicated conversions.
@@ -81,11 +110,13 @@ pub fn convert_f16(args: &ConvertF16Args, worker: Worker) -> i64 {
     0
 }
 
-/// `DECODE_OPERATOR_MATVEC_F16`: `output = W input (+ addend)`, one row
-/// group of 16 at a time.
+/// `DECODE_OPERATOR_MATVEC_F16`: `output = W input (+ addend)`, one item
+/// (a row group of 16 over one column split) at a time.
 pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
     let valid = whole_lines(args.rows)
         && whole_lines(args.cols)
+        && whole_lines(args.split_columns)
+        && args.split_columns <= args.cols
         && line_aligned(args.weights)
         && line_aligned(args.input)
         && line_aligned(args.output)
@@ -93,31 +124,111 @@ pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
-    let cols = args.cols as usize;
+    let splits = matvec_splits(args.cols, args.split_columns);
+    if splits > 1 && (!line_aligned(args.workspace) || args.epoch == 0) {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let product = Product {
+        args,
+        cols: args.cols as usize,
+        split_columns: args.split_columns as usize,
+        splits: splits as usize,
+    };
     let groups = args.rows as usize / 16;
-    let mut groups_of_worker = worker.items(groups).peekable();
-    if groups_of_worker.peek().is_none() {
+
+    if splits == 1 {
+        let mut groups_of_worker = worker.items(groups).peekable();
+        if groups_of_worker.peek().is_none() {
+            return 0;
+        }
+        // SAFETY: the input vector has `cols` f32.
+        unsafe { cache_invalidate(args.input as usize, product.cols * 4) };
+        for group in groups_of_worker {
+            // SAFETY: the launcher validated every buffer for the shape; the
+            // output line of the group belongs to this worker alone.
+            unsafe {
+                product.partial_sums(group, 0);
+                product.finish(group);
+            }
+        }
         return 0;
     }
-    // SAFETY: the input vector has `cols` f32.
-    unsafe { cache_invalidate(args.input as usize, cols * 4) };
 
-    for group in groups_of_worker {
-        let output = args.output as usize + group * LINE;
-        let addend = (args.addend != 0).then(|| args.addend as usize + group * LINE);
-        let mut weights = args.weights as usize + group * cols * COLUMN_BYTES;
-        let mut input = args.input as usize;
-        // SAFETY: the launcher validated every buffer for the shape; the
-        // output line of the group belongs to this worker alone, and the
-        // code between the PS instructions uses no floating point.
-        unsafe {
-            if let Some(addend) = addend {
-                cache_invalidate(addend, LINE);
+    let items = groups * product.splits;
+    for item in worker.items(items) {
+        let (group, split) = (item / product.splits, item % product.splits);
+        if split != 0 {
+            // SAFETY: as above; the slot of (group, split) is written by this
+            // worker alone.
+            unsafe {
+                product.invalidate_input(split);
+                product.partial_sums(group, split);
+                product.publish(group, split);
             }
+        }
+    }
+    let mut status = 0;
+    for item in worker.items(items) {
+        let (group, split) = (item / product.splits, item % product.splits);
+        if split == 0 {
+            // SAFETY: as above; the slots of the group are only read.
+            unsafe {
+                product.invalidate_input(0);
+                product.partial_sums(group, 0);
+                if !product.combine(group) {
+                    broadcast_ps_bits(QUIET_NAN_BITS, 0);
+                    broadcast_ps_bits(QUIET_NAN_BITS, 1);
+                    status = STATUS_COMBINE_TIMEOUT;
+                }
+                product.finish(group);
+            }
+        }
+    }
+    status
+}
+
+/// The validated shape of one matrix-vector product.
+struct Product<'a> {
+    args: &'a MatvecF16Args,
+    cols: usize,
+    split_columns: usize,
+    splits: usize,
+}
+
+impl Product<'_> {
+    /// First column and number of columns of split `split`.
+    fn columns(&self, split: usize) -> (usize, usize) {
+        let first = split * self.split_columns;
+        (first, self.split_columns.min(self.cols - first))
+    }
+
+    /// Invalidates the lines of the input that split `split` reads.
+    ///
+    /// # Safety
+    /// The input vector must have `cols` f32.
+    unsafe fn invalidate_input(&self, split: usize) {
+        let (first, count) = self.columns(split);
+        // SAFETY: per the caller; `first` and `count` are multiples of 16.
+        unsafe { cache_invalidate(self.args.input as usize + first * 4, count * 4) };
+    }
+
+    /// Leaves in f0 and f1 the partial sums of rows `16 group .. 16 group +
+    /// 16` over the columns of split `split`.
+    ///
+    /// # Safety
+    /// The weights and input must be valid for the shape, and the input lines
+    /// of the split current in this hart's caches.
+    unsafe fn partial_sums(&self, group: usize, split: usize) {
+        let (first, count) = self.columns(split);
+        let mut weights = self.args.weights as usize + (group * self.cols + first) * COLUMN_BYTES;
+        let mut input = self.args.input as usize + first * 4;
+        // SAFETY: per the caller; the code between the PS instructions uses
+        // no floating point.
+        unsafe {
             for register in 0..8 {
                 broadcast_ps_bits(0, register);
             }
-            for _ in 0..cols / COLUMNS_PER_BLOCK {
+            for _ in 0..count / COLUMNS_PER_BLOCK {
                 accumulate_four_columns(weights, input);
                 weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
                 input += COLUMNS_PER_BLOCK * 4;
@@ -128,7 +239,86 @@ pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
             fadd_ps::<1, 1, 3>();
             fadd_ps::<5, 5, 7>();
             fadd_ps::<1, 1, 5>();
-            if let Some(addend) = addend {
+        }
+    }
+
+    /// Address of the workspace slot of split `split` (at least 1) of row
+    /// group `group`; its flag is the following line.
+    fn slot(&self, group: usize, split: usize) -> usize {
+        self.args.workspace as usize
+            + matvec_partial_offset(group as u32, split as u32, self.splits as u32) as usize
+    }
+
+    /// Writes f0 and f1 to the slot of `(group, split)` and makes the slot
+    /// visible in L3, then raises its flag. Each write-back completes before
+    /// the next store issues, so a reader that observes the flag in L3 finds
+    /// the partial sums there.
+    ///
+    /// # Safety
+    /// The slot must lie in the workspace and be written by this hart alone.
+    unsafe fn publish(&self, group: usize, split: usize) {
+        let slot = self.slot(group, split);
+        // SAFETY: per the caller.
+        unsafe {
+            store_ps(0, slot);
+            store_ps(1, slot + HIGH_HALF);
+            cache_writeback_to(CacheDest::L3, slot, LINE);
+            write_volatile((slot + LINE) as *mut u32, self.args.epoch);
+            cache_writeback_to(CacheDest::L3, slot + LINE, LINE);
+        }
+    }
+
+    /// Adds to f0 and f1 the partial sums of splits `1 .. splits` of row
+    /// group `group`, in that order, waiting for each flag to hold the
+    /// epoch. Returns `false` if a flag does not arrive within
+    /// [`COMBINE_TIMEOUT_CYCLES`].
+    ///
+    /// # Safety
+    /// The slots of the group must lie in the workspace, and are not
+    /// written by this hart.
+    unsafe fn combine(&self, group: usize) -> bool {
+        for split in 1..self.splits {
+            let slot = self.slot(group, split);
+            let flag = slot + LINE;
+            // SAFETY: per the caller; this hart never writes the slot, so
+            // invalidating it discards no data. The polling code uses no
+            // floating point, so f0 and f1 survive it.
+            unsafe {
+                let start = timestamp();
+                loop {
+                    cache_invalidate_to(CacheDest::L3, flag, LINE);
+                    if read_volatile(flag as *const u32) == self.args.epoch {
+                        break;
+                    }
+                    // timestamp() guards against the late carry of
+                    // hpmcounter3; the difference saturates regardless.
+                    if timestamp().saturating_sub(start) > COMBINE_TIMEOUT_CYCLES {
+                        return false;
+                    }
+                }
+                cache_invalidate_to(CacheDest::L3, slot, LINE);
+                load_ps(8, slot);
+                load_ps(9, slot + HIGH_HALF);
+                fadd_ps::<0, 0, 8>();
+                fadd_ps::<1, 1, 9>();
+            }
+        }
+        true
+    }
+
+    /// Adds the addend, if any, to f0 and f1 and writes them to the output
+    /// line of row group `group`.
+    ///
+    /// # Safety
+    /// The output line of the group must belong to this hart alone, and the
+    /// addend line, if any, must be valid.
+    unsafe fn finish(&self, group: usize) {
+        let output = self.args.output as usize + group * LINE;
+        // SAFETY: per the caller.
+        unsafe {
+            if self.args.addend != 0 {
+                let addend = self.args.addend as usize + group * LINE;
+                cache_invalidate(addend, LINE);
                 load_ps(8, addend);
                 load_ps(9, addend + HIGH_HALF);
                 fadd_ps::<0, 0, 8>();
@@ -139,7 +329,6 @@ pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
             cache_writeback(output, LINE);
         }
     }
-    0
 }
 
 /// Accumulates four columns of one row group into f0..f7 (see the module

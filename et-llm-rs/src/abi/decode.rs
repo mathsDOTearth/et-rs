@@ -144,12 +144,28 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// [`f16_matrix_word_index`].
 ///
 /// # Distribution
-/// Row group `g` (rows `16 g .. 16 g + 16`) is computed by worker
-/// `g % (32 n_shires)`, which writes one 64-byte line of the output.
+/// The columns are divided into [`matvec_splits`] consecutive *splits* of
+/// `split_columns` columns (the last may be shorter). Item `i` of the
+/// `rows / 16 x splits` items is row group `i / splits` (rows `16 g .. 16 g +
+/// 16`) over split `i % splits`, and is computed by worker
+/// `i % (32 n_shires)`. With one split the worker of a group writes its
+/// output line directly. With more, the worker of split `s > 0` *publishes*
+/// its 16 partial sums: it writes them to the group's slot `s - 1` of the
+/// workspace ([`matvec_partial_offset`]), writes the slot back to L3, then
+/// writes `epoch` to the slot's flag line and writes that back. The worker
+/// of split 0 *combines*: it adds the partial sums of splits `1, 2, ..` in
+/// that order to its own, once each flag holds `epoch`, adds the addend and
+/// writes the output line. The order of summation is fixed, so the result
+/// does not depend on the order of arrival.
+///
+/// Every worker publishes all of its items of a split `s > 0` before it
+/// combines any item of split 0, so that no worker waits on one that is
+/// itself waiting: the schedule is free of deadlock for any number of items
+/// per worker.
 ///
 /// # Aliasing
 /// `addend` may equal `output` (an in-place residual addition); `input` must
-/// not overlap `output`.
+/// not overlap `output`, and the workspace overlaps no other buffer.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatvecF16Args {
@@ -170,11 +186,48 @@ pub struct MatvecF16Args {
     pub rows: u32,
     /// Columns of the matrix; a nonzero multiple of [`DECODE_BLOCK`].
     pub cols: u32,
+    /// Columns of each split; a nonzero multiple of [`DECODE_BLOCK`] no
+    /// greater than `cols`, and equal to `cols` for an unsplit product.
+    pub split_columns: u32,
+    /// Launch epoch written to the flags of published partial sums; nonzero,
+    /// and distinct from that of the previous launch that used the
+    /// workspace. Ignored with one split.
+    pub epoch: u32,
+    /// Device address of the workspace, [`matvec_workspace_bytes`] bytes;
+    /// zero, and ignored, with one split.
+    pub workspace: u64,
 }
 
-// SAFETY: repr(C), two u32, four u64 and two u32 fields, no padding.
+// SAFETY: repr(C), two u32, four u64, four u32 and one u64 fields, no
+// padding.
 unsafe impl DeviceArgs for MatvecF16Args {}
-const _: () = assert!(core::mem::size_of::<MatvecF16Args>() == 48);
+const _: () = assert!(core::mem::size_of::<MatvecF16Args>() == 64);
+
+/// Number of column splits of a matrix-vector product of `cols` columns with
+/// `split_columns` columns per split (see [`MatvecF16Args`]).
+/// `split_columns` must be nonzero.
+pub const fn matvec_splits(cols: u32, split_columns: u32) -> u32 {
+    cols.div_ceil(split_columns)
+}
+
+/// Bytes of the workspace of a matrix-vector product of `rows` rows split
+/// `splits` ways: two lines (the partial sums and the flag) for each split
+/// after the first of each row group.
+pub const fn matvec_workspace_bytes(rows: u32, splits: u32) -> u64 {
+    let groups = (rows / DECODE_BLOCK) as u64;
+    groups * (splits as u64).saturating_sub(1) * MATVEC_SLOT_BYTES
+}
+
+/// Bytes of one workspace slot of a split matrix-vector product: a line of
+/// 16 partial sums followed by a flag line.
+pub const MATVEC_SLOT_BYTES: u64 = 128;
+
+/// Byte offset, within the workspace, of the partial sums that split `split`
+/// (at least 1) of row group `group` publishes; its flag is the line that
+/// follows.
+pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
+    (group as u64 * (splits as u64 - 1) + split as u64 - 1) * MATVEC_SLOT_BYTES
+}
 
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`]:
 /// `output[i] = input[i] / sqrt(mean(input^2) + epsilon) * weight[i]`.
@@ -498,6 +551,26 @@ mod tests {
             assert!(!low_high && high_high);
             assert_eq!(low, (2 * u64::from(cols) + 5) * 8 + u64::from(i));
         }
+    }
+
+    #[test]
+    fn matvec_slots_are_disjoint_and_fill_the_workspace() {
+        let (rows, cols, split_columns) = (48_u32, 80_u32, 32_u32);
+        let splits = matvec_splits(cols, split_columns);
+        assert_eq!(splits, 3);
+        let bytes = matvec_workspace_bytes(rows, splits);
+        let mut offsets = std::vec::Vec::new();
+        for group in 0..rows / DECODE_BLOCK {
+            for split in 1..splits {
+                offsets.push(matvec_partial_offset(group, split, splits));
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len() as u64 * MATVEC_SLOT_BYTES, bytes);
+        assert_eq!(*offsets.last().unwrap() + MATVEC_SLOT_BYTES, bytes);
+        assert_eq!(matvec_workspace_bytes(rows, 1), 0);
+        assert_eq!(matvec_splits(cols, cols), 1);
     }
 
     #[test]

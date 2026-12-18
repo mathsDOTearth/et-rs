@@ -8,6 +8,46 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.4.0] - Unreleased
+
+Version 0.4.0, requiring the SDK crates at 0.7.0: split-K matrix-vector
+products, so that products with fewer row groups of 16 than there are workers
+occupy every Minion. The `MatvecF16Args` ABI changes, so `decode-rs` and the
+host crate must be of the same version; the other operators are unchanged.
+
+### Changed
+
+- **`et-llm-rs`**: `MatvecF16Args` grows from 48 to 64 bytes with
+  `split_columns`, `epoch` and `workspace`. `matvec_f16_args` builds unsplit
+  arguments (`split_columns = cols`), as before.
+- **`et-llm-rs`**: `DecodeLauncher::new` allocates a workspace of
+  `matvec_split_workspace_capacity(n_shires)` bytes (512 KiB on 32 shires),
+  and `DecodeLauncher::matvec_f16` splits the columns of a product as
+  `matvec_split_columns` chooses, unless `set_matvec_split_policy` says
+  otherwise.
+- **`et-llm-k-rs`**: `decode-rs` `MATVEC_F16` distributes (row group,
+  column split) items. The worker of each split after the first publishes
+  its 16 partial sums and a flag holding the launch epoch through L3; the
+  worker of split 0 adds them in split order, so the result does not depend
+  on the order of arrival. Every worker publishes before it combines, so no
+  wait is circular. A partial sum not seen within 2^31 cycles leaves its
+  output line NaN and fails the launch with status -3.
+
+### Added
+
+- **`et-llm-rs`**: `MatvecSplit`, `split_matvec_f16_args`,
+  `matvec_split_columns` (the policy: the split width that minimises an
+  estimate of the critical path, rounds of items times the split width plus
+  the combining of the partial sums, for products of fewer row groups than
+  workers), `MatvecSplitPolicy` (`Auto`, `Unsplit`, `Columns`),
+  `MATVEC_SPLIT_ITEMS_PER_WORKER` and `matvec_split_workspace_capacity`; in
+  `abi`, `matvec_splits`, `matvec_workspace_bytes`, `matvec_partial_offset`
+  and `MATVEC_SLOT_BYTES`.
+- **`et-llm-rs`**: the `decode` example checks an uneven split and a split
+  with two items per worker, and sweeps the split width over the products of
+  Qwen2.5 0.5B (896 x 4864, 896 x 896, 1152 x 896, 9728 x 896), checking
+  each product and reporting its cycles.
+
 ## [0.3.0] - 2026-12-18
 
 Version 0.3.0, requiring the SDK crates at 0.7.0: the operators of a
@@ -159,7 +199,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...HEAD
+[0.4.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...et-llm-v0.4.0
 [0.3.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...et-llm-v0.3.0
 [0.2.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...et-llm-v0.2.0
 [0.1.0]: https://github.com/mathsDOTearth/et-rs/releases/tag/et-llm-v0.1.0
