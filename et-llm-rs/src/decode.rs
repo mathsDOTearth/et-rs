@@ -1,0 +1,1161 @@
+//! Host side of the single-token decoding operators of the `decode-rs`
+//! kernel image (crate `et-llm-k-rs`): f16 weight preparation, the rotary
+//! table, validating argument builders and a launcher.
+//!
+//! The operators, their argument structs and the memory layouts they share
+//! with the kernels are described in [`crate::abi`] (see
+//! [`DecodeHeader`](crate::abi::DecodeHeader) and the `DECODE_OPERATOR_*`
+//! codes). One decoding step of a transformer layer is a sequence of
+//! launches:
+//!
+//! ```text
+//! RMS_NORM        x -> h                       attention norm
+//! MATVEC_F16      h -> qkv  (+ bias)           concatenated Q, K, V
+//! ROPE_APPEND     qkv -> q', key/value caches  at the token's position
+//! ATTENTION       q', caches -> a
+//! MATVEC_F16      a -> x    (+ x)              output projection, residual
+//! RMS_NORM        x -> h                       feed-forward norm
+//! MATVEC_F16      h -> gate_up                 concatenated gate and up
+//! SWIGLU          gate_up -> g
+//! MATVEC_F16      g -> x    (+ x)              down projection, residual
+//! ```
+//!
+//! # Example
+//!
+//! ```no_run
+//! use et_llm::decode::{DecodeLauncher, pack_f16_matrix};
+//! use et_soc1::{Device, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let dev = Device::open(0)?;
+//!     let kernel = dev.load_kernel(&std::fs::read("decode-rs").unwrap())?;
+//!     let n_shires = dev.topology()?.shire_mask.trailing_ones().min(63);
+//!     let launcher = DecodeLauncher::new(&dev, &kernel, n_shires)?;
+//!
+//!     let (rows, cols) = (256, 128);
+//!     let matrix = vec![0.5_f32; rows as usize * cols as usize];
+//!     let weights = dev.upload(&pack_f16_matrix(rows, cols, &matrix)?)?;
+//!     launcher.evict(weights.addr(), weights.byte_len() as u64)?;
+//!
+//!     let input = dev.upload(&vec![1.0_f32; cols as usize])?;
+//!     let output = dev.alloc_array::<f32>(rows as usize)?;
+//!     launcher.matvec_f16(weights.addr(), input.addr(), None, output.addr(), rows, cols)?;
+//!     let product = dev.download(&output)?;
+//!     # let _ = product;
+//!     Ok(())
+//! }
+//! ```
+
+use et_abi::{CACHE_LINE, DeviceArgs};
+use et_soc1::transport::Transport;
+use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+
+use crate::abi::{
+    ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16,
+    DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MatvecF16Args, RmsNormArgs,
+    RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes,
+};
+
+// ---------------------------------------------------------------------------
+// f16
+// ---------------------------------------------------------------------------
+
+/// Converts `value` to the nearest IEEE 754 binary16 value (round to
+/// nearest, ties to even), returned as its bit pattern. Values beyond the
+/// f16 range become infinities; a NaN becomes a quiet NaN that keeps the
+/// sign and the leading bits of the payload. Subnormal results are produced.
+pub fn f16_bits_from_f32(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        let payload = if mantissa == 0 {
+            0
+        } else {
+            0x0200 | (mantissa >> 13) as u16
+        };
+        return sign | 0x7c00 | payload;
+    }
+    let unbiased = exponent - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased >= -14 {
+        // Normal range: the carry of a round-up propagates into the
+        // exponent, and from the largest finite value into infinity.
+        let truncated = (((unbiased + 15) as u32) << 10) | (mantissa >> 13);
+        let remainder = mantissa & 0x1fff;
+        let round_up = remainder > 0x1000 || (remainder == 0x1000 && truncated & 1 == 1);
+        return sign | (truncated + u32::from(round_up)) as u16;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    // Subnormal range: the significand in units of 2^-24, the least f16
+    // subnormal. A round-up from the largest subnormal yields the least
+    // normal value, whose encoding follows it.
+    let significand = if exponent == 0 {
+        mantissa
+    } else {
+        mantissa | 0x0080_0000
+    };
+    let shift = (-unbiased - 1) as u32;
+    let truncated = significand >> shift;
+    let remainder = significand & ((1 << shift) - 1);
+    let halfway = 1 << (shift - 1);
+    let round_up = remainder > halfway || (remainder == halfway && truncated & 1 == 1);
+    sign | (truncated + u32::from(round_up)) as u16
+}
+
+/// The f32 value of the binary16 bit pattern `bits`; exact for every
+/// pattern, subnormals included.
+pub fn f32_from_f16_bits(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 0x1f);
+    let mantissa = u32::from(bits & 0x03ff);
+    let magnitude = match exponent {
+        0 => {
+            // Zero or subnormal: mantissa units of 2^-24, exact in f32.
+            let magnitude = mantissa as f32 * 2.0_f32.powi(-24);
+            return if sign == 0 { magnitude } else { -magnitude };
+        }
+        0x1f => 0x7f80_0000 | (mantissa << 13),
+        _ => ((exponent + 112) << 23) | (mantissa << 13),
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+/// Whether the binary16 pattern `bits` is subnormal (nonzero, with a zero
+/// exponent field).
+pub fn is_f16_subnormal(bits: u16) -> bool {
+    bits & 0x7c00 == 0 && bits & 0x03ff != 0
+}
+
+/// [`f16_bits_from_f32`] with a subnormal result replaced by a zero of the
+/// same sign: the f16 encoding of a weight as [`pack_f16_matrix`] stores it.
+///
+/// The PRM states that FCVT.PS.F16 flushes subnormal inputs to zero. The
+/// packed weights contain no subnormal, so that the device converts each
+/// weight to exactly [`f16_round`] of its value whatever the instruction
+/// does with subnormals.
+pub fn f16_bits_flushed(value: f32) -> u16 {
+    let bits = f16_bits_from_f32(value);
+    if is_f16_subnormal(bits) {
+        bits & 0x8000
+    } else {
+        bits
+    }
+}
+
+/// `value` rounded to f16 as [`f16_bits_flushed`] rounds it: the value that
+/// the device multiplies by when `value` is a weight of a packed matrix.
+pub fn f16_round(value: f32) -> f32 {
+    f32_from_f16_bits(f16_bits_flushed(value))
+}
+
+/// Packs the row-major `rows x cols` matrix `values` into the f16 layout of
+/// [`MatvecF16Args`] (see [`f16_matrix_word_index`]), with each element
+/// rounded by [`f16_bits_flushed`]. The result has `rows cols / 2` words,
+/// [`f16_matrix_bytes`]`(rows, cols)` bytes.
+///
+/// # Errors
+/// [`Error::Limit`] when `rows` or `cols` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], or `values` does not have `rows cols` elements.
+pub fn pack_f16_matrix(rows: u32, cols: u32, values: &[f32]) -> Result<Vec<u32>> {
+    check_whole_lines("rows", rows)?;
+    check_whole_lines("cols", cols)?;
+    let elements = rows as usize * cols as usize;
+    if values.len() != elements {
+        return Err(limit(format!(
+            "a {rows} x {cols} matrix has {elements} elements, not {}",
+            values.len()
+        )));
+    }
+    let mut words = vec![0_u32; elements / 2];
+    for (row, row_values) in values.chunks_exact(cols as usize).enumerate() {
+        for (column, &value) in row_values.iter().enumerate() {
+            let (word, high) = f16_matrix_word_index(row as u32, column as u32, cols);
+            let half = u32::from(f16_bits_flushed(value));
+            words[word as usize] |= if high { half << 16 } else { half };
+        }
+    }
+    Ok(words)
+}
+
+// ---------------------------------------------------------------------------
+// Rotary position embedding
+// ---------------------------------------------------------------------------
+
+/// Pairing of the dimensions that [`DECODE_OPERATOR_ROPE_APPEND`] rotates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RopeStyle {
+    /// Dimensions `2 i` and `2 i + 1` ([`DECODE_ROPE_INTERLEAVED`]).
+    Interleaved,
+    /// Dimensions `i` and `i + r / 2` of `r` rotated dimensions
+    /// ([`DECODE_ROPE_HALVES`]).
+    Halves,
+}
+
+impl RopeStyle {
+    /// The [`RopeAppendArgs::style`] code of this style.
+    pub const fn code(self) -> u32 {
+        match self {
+            RopeStyle::Interleaved => DECODE_ROPE_INTERLEAVED,
+            RopeStyle::Halves => DECODE_ROPE_HALVES,
+        }
+    }
+}
+
+/// The rotation table of [`DECODE_OPERATOR_ROPE_APPEND`] for positions
+/// `0 .. context`: for each position `t` and pair `p`, `cos` and then `sin`
+/// of `t inverse_frequencies[p]`, the product formed in f32 (see
+/// [`rope_table_index`](crate::abi::rope_table_index)). The table has
+/// `context` times twice as many elements as `inverse_frequencies`.
+pub fn rope_table(inverse_frequencies: &[f32], context: u32) -> Vec<f32> {
+    let mut table = Vec::with_capacity(context as usize * inverse_frequencies.len() * 2);
+    for position in 0..context {
+        for &inverse_frequency in inverse_frequencies {
+            let (sine, cosine) = (position as f32 * inverse_frequency).sin_cos();
+            table.push(cosine);
+            table.push(sine);
+        }
+    }
+    table
+}
+
+// ---------------------------------------------------------------------------
+// Argument builders
+// ---------------------------------------------------------------------------
+
+/// Head counts and cache dimensions of one attention layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadShape {
+    /// Query heads; a nonzero multiple of `kv_heads`.
+    pub query_heads: u32,
+    /// Key/value heads; nonzero.
+    pub kv_heads: u32,
+    /// Head dimension; a nonzero multiple of [`DECODE_BLOCK`].
+    pub head_dim: u32,
+    /// Capacity of the key and value caches in positions; a nonzero
+    /// multiple of [`DECODE_BLOCK`].
+    pub context: u32,
+}
+
+impl HeadShape {
+    /// f32 elements of the queries, `query_heads head_dim`.
+    pub fn query_elements(&self) -> u64 {
+        u64::from(self.query_heads) * u64::from(self.head_dim)
+    }
+
+    /// f32 elements of the keys of one token, and of its values,
+    /// `kv_heads head_dim`.
+    pub fn kv_elements(&self) -> u64 {
+        u64::from(self.kv_heads) * u64::from(self.head_dim)
+    }
+
+    /// f32 elements of the concatenated query, key and value projections of
+    /// one token.
+    pub fn qkv_elements(&self) -> u64 {
+        self.query_elements() + 2 * self.kv_elements()
+    }
+
+    /// Bytes of one layer's key cache, and of its value cache.
+    pub fn cache_bytes(&self) -> u64 {
+        kv_cache_bytes(self.kv_heads, self.head_dim, self.context)
+    }
+
+    /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`].
+    pub fn attention_workspace_bytes(&self) -> u64 {
+        decode_attention_workspace_bytes(self.query_heads, self.head_dim, self.context)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.kv_heads == 0
+            || self.query_heads == 0
+            || !self.query_heads.is_multiple_of(self.kv_heads)
+        {
+            return Err(limit(format!(
+                "query_heads ({}) must be a nonzero multiple of kv_heads ({})",
+                self.query_heads, self.kv_heads
+            )));
+        }
+        check_whole_lines("head_dim", self.head_dim)?;
+        check_whole_lines("context", self.context)
+    }
+}
+
+fn limit(message: String) -> Error {
+    Error::Limit(format!("decode: {message}"))
+}
+
+fn check_whole_lines(name: &str, value: u32) -> Result<()> {
+    if value == 0 || !value.is_multiple_of(DECODE_BLOCK) {
+        return Err(limit(format!(
+            "{name} ({value}) must be a nonzero multiple of {DECODE_BLOCK}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_shires(n_shires: u32) -> Result<()> {
+    if !(1..=63).contains(&n_shires) {
+        return Err(limit(format!("n_shires ({n_shires}) must be in 1..=63")));
+    }
+    Ok(())
+}
+
+/// A buffer argument: its name, device address and extent in bytes.
+#[derive(Clone, Copy)]
+struct Extent {
+    name: &'static str,
+    address: u64,
+    bytes: u64,
+}
+
+impl Extent {
+    fn new(name: &'static str, address: u64, bytes: u64) -> Self {
+        Self {
+            name,
+            address,
+            bytes,
+        }
+    }
+
+    /// Checks that the buffer is nonzero, line-aligned and within the
+    /// address space.
+    fn check(self) -> Result<Self> {
+        if self.address == 0 || !self.address.is_multiple_of(CACHE_LINE as u64) {
+            return Err(limit(format!(
+                "{} at {:#x} must be nonzero and {CACHE_LINE}-byte aligned",
+                self.name, self.address
+            )));
+        }
+        if self.address.checked_add(self.bytes).is_none() {
+            return Err(limit(format!(
+                "{} at {:#x} overflows the address space",
+                self.name, self.address
+            )));
+        }
+        Ok(self)
+    }
+
+    fn end(self) -> u64 {
+        self.address + self.bytes
+    }
+
+    fn overlaps(self, other: Extent) -> bool {
+        self.address < other.end() && other.address < self.end()
+    }
+
+    /// Checks that the buffers are disjoint.
+    fn check_disjoint(self, other: Extent) -> Result<()> {
+        if self.overlaps(other) {
+            return Err(limit(format!(
+                "{} at {:#x} overlaps {} at {:#x}",
+                self.name, self.address, other.name, other.address
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks that the buffers are identical or disjoint.
+    fn check_same_or_disjoint(self, other: Extent) -> Result<()> {
+        if self.address == other.address && self.bytes == other.bytes {
+            return Ok(());
+        }
+        self.check_disjoint(other)
+    }
+}
+
+/// Arguments of [`DECODE_OPERATOR_CONVERT_F16`] over `words` input words.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `words` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], a buffer is zero, unaligned or
+/// overflows, or two buffers overlap.
+pub fn convert_f16_args(
+    n_shires: u32,
+    input: u64,
+    direct: u64,
+    low: u64,
+    high: u64,
+    words: u32,
+) -> Result<ConvertF16Args> {
+    check_shires(n_shires)?;
+    check_whole_lines("words", words)?;
+    let bytes = u64::from(words) * 4;
+    let extents = [
+        Extent::new("input", input, bytes).check()?,
+        Extent::new("direct", direct, bytes).check()?,
+        Extent::new("low", low, bytes).check()?,
+        Extent::new("high", high, bytes).check()?,
+    ];
+    for (index, first) in extents.iter().enumerate() {
+        for second in &extents[index + 1..] {
+            first.check_disjoint(*second)?;
+        }
+    }
+    Ok(ConvertF16Args {
+        operator: DECODE_OPERATOR_CONVERT_F16,
+        n_shires,
+        input,
+        direct,
+        low,
+        high,
+        words,
+        reserved: 0,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_MATVEC_F16`]: `output = W input +
+/// addend`, for `weights` packed by [`pack_f16_matrix`].
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `rows` or `cols`
+/// is not a nonzero multiple of [`DECODE_BLOCK`], a buffer is zero,
+/// unaligned or overflows, `output` overlaps `input` or `weights`, or
+/// `addend` is neither `output` nor disjoint from it.
+pub fn matvec_f16_args(
+    n_shires: u32,
+    weights: u64,
+    input: u64,
+    addend: Option<u64>,
+    output: u64,
+    rows: u32,
+    cols: u32,
+) -> Result<MatvecF16Args> {
+    check_shires(n_shires)?;
+    check_whole_lines("rows", rows)?;
+    check_whole_lines("cols", cols)?;
+    let weights_extent = Extent::new("weights", weights, f16_matrix_bytes(rows, cols)).check()?;
+    let input_extent = Extent::new("input", input, u64::from(cols) * 4).check()?;
+    let output_extent = Extent::new("output", output, u64::from(rows) * 4).check()?;
+    output_extent.check_disjoint(input_extent)?;
+    output_extent.check_disjoint(weights_extent)?;
+    if let Some(addend) = addend {
+        Extent::new("addend", addend, u64::from(rows) * 4)
+            .check()?
+            .check_same_or_disjoint(output_extent)?;
+    }
+    Ok(MatvecF16Args {
+        operator: DECODE_OPERATOR_MATVEC_F16,
+        n_shires,
+        weights,
+        input,
+        addend: addend.unwrap_or(0),
+        output,
+        rows,
+        cols,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_RMS_NORM`].
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `epsilon` is negative or not
+/// finite, a buffer is zero, unaligned or overflows, `output` overlaps
+/// `weight`, or `output` is neither `input` nor disjoint from it.
+pub fn rms_norm_args(
+    n_shires: u32,
+    input: u64,
+    weight: u64,
+    output: u64,
+    length: u32,
+    epsilon: f32,
+) -> Result<RmsNormArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("length", length)?;
+    if !(epsilon.is_finite() && epsilon >= 0.0) {
+        return Err(limit(format!(
+            "epsilon ({epsilon}) must be finite and non-negative"
+        )));
+    }
+    let bytes = u64::from(length) * 4;
+    let input_extent = Extent::new("input", input, bytes).check()?;
+    let weight_extent = Extent::new("weight", weight, bytes).check()?;
+    let output_extent = Extent::new("output", output, bytes).check()?;
+    output_extent.check_same_or_disjoint(input_extent)?;
+    output_extent.check_disjoint(weight_extent)?;
+    Ok(RmsNormArgs {
+        operator: DECODE_OPERATOR_RMS_NORM,
+        n_shires,
+        input,
+        weight,
+        output,
+        length,
+        epsilon_bits: epsilon.to_bits(),
+        inverse_length_bits: (1.0 / length as f32).to_bits(),
+        reserved: 0,
+    })
+}
+
+/// Device buffers of [`DECODE_OPERATOR_ROPE_APPEND`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RopeAppendBuffers {
+    /// Query, key and value projections of the token,
+    /// [`HeadShape::qkv_elements`] f32.
+    pub qkv: u64,
+    /// Rotation table of [`rope_table`], at least `context
+    /// rotated_dimensions` f32.
+    pub rope_table: DeviceRegion,
+    /// This layer's key cache, [`HeadShape::cache_bytes`] bytes.
+    pub key_cache: u64,
+    /// This layer's value cache, [`HeadShape::cache_bytes`] bytes.
+    pub value_cache: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_ROPE_APPEND`] for the token at
+/// `position`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
+/// invalid, `position` is not below `shape.context`, `rotated_dimensions`
+/// is zero, odd or above `head_dim`, the table is smaller than its
+/// `context` rows, a buffer is zero, unaligned or overflows, or two buffers
+/// overlap.
+pub fn rope_append_args(
+    n_shires: u32,
+    shape: &HeadShape,
+    style: RopeStyle,
+    rotated_dimensions: u32,
+    buffers: &RopeAppendBuffers,
+    position: u32,
+) -> Result<RopeAppendArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    if position >= shape.context {
+        return Err(limit(format!(
+            "position ({position}) must be below the context ({})",
+            shape.context
+        )));
+    }
+    if rotated_dimensions == 0
+        || !rotated_dimensions.is_multiple_of(2)
+        || rotated_dimensions > shape.head_dim
+    {
+        return Err(limit(format!(
+            "rotated_dimensions ({rotated_dimensions}) must be even, nonzero and at most \
+             head_dim ({})",
+            shape.head_dim
+        )));
+    }
+    let table_bytes = u64::from(shape.context) * u64::from(rotated_dimensions) * 4;
+    if buffers.rope_table.size < table_bytes {
+        return Err(limit(format!(
+            "rope table of {} bytes is smaller than the {table_bytes} bytes of {} positions",
+            buffers.rope_table.size, shape.context
+        )));
+    }
+    let extents = [
+        Extent::new("qkv", buffers.qkv, shape.qkv_elements() * 4).check()?,
+        Extent::new("rope_table", buffers.rope_table.addr, table_bytes).check()?,
+        Extent::new("key_cache", buffers.key_cache, shape.cache_bytes()).check()?,
+        Extent::new("value_cache", buffers.value_cache, shape.cache_bytes()).check()?,
+    ];
+    for (index, first) in extents.iter().enumerate() {
+        for second in &extents[index + 1..] {
+            first.check_disjoint(*second)?;
+        }
+    }
+    Ok(RopeAppendArgs {
+        operator: DECODE_OPERATOR_ROPE_APPEND,
+        n_shires,
+        qkv: buffers.qkv,
+        rope_table: buffers.rope_table.addr,
+        key_cache: buffers.key_cache,
+        value_cache: buffers.value_cache,
+        position,
+        context: shape.context,
+        head_dim: shape.head_dim,
+        rotated_dimensions,
+        query_heads: shape.query_heads,
+        kv_heads: shape.kv_heads,
+        style: style.code(),
+        reserved: 0,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_SWIGLU`] over `length` outputs.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], a buffer is zero, unaligned or
+/// overflows, or `output` overlaps `gate_up` other than at its gate half.
+pub fn swiglu_args(n_shires: u32, gate_up: u64, output: u64, length: u32) -> Result<SwigluArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("length", length)?;
+    let half_bytes = u64::from(length) * 4;
+    let gate_up_extent = Extent::new("gate_up", gate_up, 2 * half_bytes).check()?;
+    let output_extent = Extent::new("output", output, half_bytes).check()?;
+    if output != gate_up {
+        output_extent.check_disjoint(gate_up_extent)?;
+    }
+    Ok(SwigluArgs {
+        operator: DECODE_OPERATOR_SWIGLU,
+        n_shires,
+        gate_up,
+        output,
+        length,
+        reserved: 0,
+    })
+}
+
+/// Device buffers of [`DECODE_OPERATOR_ATTENTION`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeAttentionBuffers {
+    /// Rotated queries, [`HeadShape::query_elements`] f32.
+    pub query: u64,
+    /// This layer's key cache.
+    pub key_cache: u64,
+    /// This layer's value cache.
+    pub value_cache: u64,
+    /// Output, [`HeadShape::query_elements`] f32.
+    pub output: u64,
+    /// Workspace of at least [`HeadShape::attention_workspace_bytes`]
+    /// bytes; it may be reused by launches that do not run concurrently.
+    pub workspace: DeviceRegion,
+}
+
+/// Arguments of [`DECODE_OPERATOR_ATTENTION`] over cache positions
+/// `0 .. positions`, with scores scaled by `scale` (conventionally
+/// `1 / sqrt(head_dim)`).
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
+/// invalid, `positions` is zero or above `shape.context`, `scale` is zero
+/// or not finite after multiplication by `log2(e)`, the workspace is too
+/// small, a buffer is zero, unaligned or overflows, or two buffers overlap.
+pub fn decode_attention_args(
+    n_shires: u32,
+    shape: &HeadShape,
+    positions: u32,
+    scale: f32,
+    buffers: &DecodeAttentionBuffers,
+) -> Result<DecodeAttentionArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    if positions == 0 || positions > shape.context {
+        return Err(limit(format!(
+            "positions ({positions}) must be in 1..={}",
+            shape.context
+        )));
+    }
+    let scale_log2 = scale * core::f32::consts::LOG2_E;
+    if scale == 0.0 || !scale_log2.is_finite() {
+        return Err(limit(format!(
+            "scale ({scale}) must be finite and nonzero, also after multiplication by log2(e)"
+        )));
+    }
+    let required = shape.attention_workspace_bytes();
+    if buffers.workspace.size < required {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {required} bytes required",
+            buffers.workspace.size
+        )));
+    }
+    let query_bytes = shape.query_elements() * 4;
+    let extents = [
+        Extent::new("query", buffers.query, query_bytes).check()?,
+        Extent::new("key_cache", buffers.key_cache, shape.cache_bytes()).check()?,
+        Extent::new("value_cache", buffers.value_cache, shape.cache_bytes()).check()?,
+        Extent::new("output", buffers.output, query_bytes).check()?,
+        Extent::new("workspace", buffers.workspace.addr, required).check()?,
+    ];
+    for (index, first) in extents.iter().enumerate() {
+        for second in &extents[index + 1..] {
+            first.check_disjoint(*second)?;
+        }
+    }
+    Ok(DecodeAttentionArgs {
+        operator: DECODE_OPERATOR_ATTENTION,
+        n_shires,
+        query: buffers.query,
+        key_cache: buffers.key_cache,
+        value_cache: buffers.value_cache,
+        output: buffers.output,
+        workspace: buffers.workspace.addr,
+        query_heads: shape.query_heads,
+        kv_heads: shape.kv_heads,
+        head_dim: shape.head_dim,
+        positions,
+        context: shape.context,
+        scale_log2_bits: scale_log2.to_bits(),
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_EVICT`] over `bytes` bytes at `address`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63` or the region is
+/// zero, unaligned or overflows.
+pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> {
+    check_shires(n_shires)?;
+    Extent::new("region", address, bytes).check()?;
+    Ok(EvictArgs {
+        operator: DECODE_OPERATOR_EVICT,
+        n_shires,
+        address,
+        bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Launcher
+// ---------------------------------------------------------------------------
+
+/// A loaded `decode-rs` image and the shires on which its operators run.
+///
+/// Each method validates its arguments with the corresponding builder,
+/// launches the operator on shires `0..n_shires` and waits for completion.
+/// A nonzero kernel status (arguments rejected by the kernel, or an unknown
+/// operator) is reported by the launch as an error.
+pub struct DecodeLauncher<'a, Tr: Transport> {
+    dev: &'a Device<Tr>,
+    kernel: &'a LoadedKernel,
+    n_shires: u32,
+}
+
+impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
+    /// A launcher of `kernel` (the `decode-rs` image) on shires
+    /// `0..n_shires` of `dev`.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
+    /// `0..n_shires` are not all present; transport errors reading the
+    /// topology.
+    pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
+        check_shires(n_shires)?;
+        // The kernel assigns work by physical shire index.
+        let shire_mask = (1_u64 << n_shires) - 1;
+        let available = dev.topology()?.shire_mask;
+        if shire_mask & !available != 0 {
+            return Err(limit(format!(
+                "n_shires ({n_shires}) requires shires 0..{n_shires} (mask {shire_mask:#x}), \
+                 but the device provides mask {available:#x}"
+            )));
+        }
+        Ok(Self {
+            dev,
+            kernel,
+            n_shires,
+        })
+    }
+
+    /// The number of shires of each launch.
+    pub fn n_shires(&self) -> u32 {
+        self.n_shires
+    }
+
+    fn launch<A: DeviceArgs>(&self, args: &A) -> Result<LaunchResult> {
+        self.dev
+            .launch_spmd(self.kernel, (1_u64 << self.n_shires) - 1, args)
+    }
+
+    /// [`DECODE_OPERATOR_CONVERT_F16`]; see [`convert_f16_args`].
+    ///
+    /// # Errors
+    /// As [`convert_f16_args`]; launch and transport errors.
+    pub fn convert_f16(
+        &self,
+        input: u64,
+        direct: u64,
+        low: u64,
+        high: u64,
+        words: u32,
+    ) -> Result<LaunchResult> {
+        self.launch(&convert_f16_args(
+            self.n_shires,
+            input,
+            direct,
+            low,
+            high,
+            words,
+        )?)
+    }
+
+    /// [`DECODE_OPERATOR_MATVEC_F16`]; see [`matvec_f16_args`].
+    ///
+    /// # Errors
+    /// As [`matvec_f16_args`]; launch and transport errors.
+    pub fn matvec_f16(
+        &self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<LaunchResult> {
+        self.launch(&matvec_f16_args(
+            self.n_shires,
+            weights,
+            input,
+            addend,
+            output,
+            rows,
+            cols,
+        )?)
+    }
+
+    /// [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
+    ///
+    /// # Errors
+    /// As [`rms_norm_args`]; launch and transport errors.
+    pub fn rms_norm(
+        &self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        epsilon: f32,
+    ) -> Result<LaunchResult> {
+        self.launch(&rms_norm_args(
+            self.n_shires,
+            input,
+            weight,
+            output,
+            length,
+            epsilon,
+        )?)
+    }
+
+    /// [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
+    ///
+    /// # Errors
+    /// As [`rope_append_args`]; launch and transport errors.
+    pub fn rope_append(
+        &self,
+        shape: &HeadShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &RopeAppendBuffers,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        self.launch(&rope_append_args(
+            self.n_shires,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            position,
+        )?)
+    }
+
+    /// [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`swiglu_args`]; launch and transport errors.
+    pub fn swiglu(&self, gate_up: u64, output: u64, length: u32) -> Result<LaunchResult> {
+        self.launch(&swiglu_args(self.n_shires, gate_up, output, length)?)
+    }
+
+    /// [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
+    ///
+    /// # Errors
+    /// As [`decode_attention_args`]; launch and transport errors.
+    pub fn attention(
+        &self,
+        shape: &HeadShape,
+        positions: u32,
+        scale: f32,
+        buffers: &DecodeAttentionBuffers,
+    ) -> Result<LaunchResult> {
+        self.launch(&decode_attention_args(
+            self.n_shires,
+            shape,
+            positions,
+            scale,
+            buffers,
+        )?)
+    }
+
+    /// [`DECODE_OPERATOR_EVICT`]; see [`evict_args`]. Run once over every
+    /// weight buffer after it is uploaded: the operators read weights
+    /// without invalidating them.
+    ///
+    /// # Errors
+    /// As [`evict_args`]; launch and transport errors.
+    pub fn evict(&self, address: u64, bytes: u64) -> Result<LaunchResult> {
+        self.launch(&evict_args(self.n_shires, address, bytes)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x0080_0000_0000;
+
+    fn is_limit<T>(result: Result<T>) -> bool {
+        matches!(result, Err(Error::Limit(_)))
+    }
+
+    #[test]
+    fn f16_conversion_round_trips_every_pattern() {
+        for bits in 0..=u16::MAX {
+            let value = f32_from_f16_bits(bits);
+            if value.is_nan() {
+                assert!(f32_from_f16_bits(f16_bits_from_f32(value)).is_nan());
+            } else {
+                assert_eq!(f16_bits_from_f32(value), bits, "{bits:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn f16_conversion_decodes_known_values() {
+        assert_eq!(f32_from_f16_bits(0x3c00), 1.0);
+        assert_eq!(f32_from_f16_bits(0xc000), -2.0);
+        assert_eq!(f32_from_f16_bits(0x7bff), 65504.0);
+        assert_eq!(f32_from_f16_bits(0x0001), 2.0_f32.powi(-24));
+        assert_eq!(f32_from_f16_bits(0x8001), -(2.0_f32.powi(-24)));
+        assert_eq!(f32_from_f16_bits(0x0400), 2.0_f32.powi(-14));
+        assert_eq!(f32_from_f16_bits(0x7c00), f32::INFINITY);
+        assert!(f32_from_f16_bits(0x8000).is_sign_negative());
+    }
+
+    #[test]
+    fn f16_conversion_rounds_to_nearest_even() {
+        let unit = 2.0_f32.powi(-10);
+        // Halfway between 1 and the next f16: ties to the even 1.
+        assert_eq!(f16_bits_from_f32(1.0 + unit / 2.0), 0x3c00);
+        // Halfway above 1 + unit: ties to the even 1 + 2 unit.
+        assert_eq!(f16_bits_from_f32(1.0 + 1.5 * unit), 0x3c02);
+        // Just above halfway rounds up.
+        assert_eq!(f16_bits_from_f32(1.0 + unit / 2.0 + unit / 64.0), 0x3c01);
+        // 65520 is halfway between 65504 and 65536 (infinity): ties to even.
+        assert_eq!(f16_bits_from_f32(65520.0), 0x7c00);
+        assert_eq!(f16_bits_from_f32(65519.0), 0x7bff);
+        // Subnormal ties: 2^-25 to zero, 3 2^-25 to 2 2^-24.
+        assert_eq!(f16_bits_from_f32(2.0_f32.powi(-25)), 0x0000);
+        assert_eq!(f16_bits_from_f32(3.0 * 2.0_f32.powi(-25)), 0x0002);
+        // The largest subnormal rounds up into the least normal.
+        assert_eq!(
+            f16_bits_from_f32(2.0_f32.powi(-14) - 2.0_f32.powi(-26)),
+            0x0400
+        );
+    }
+
+    #[test]
+    fn flushing_replaces_subnormals_by_signed_zero() {
+        assert_eq!(f16_bits_flushed(1e-6), 0x0000);
+        assert_eq!(f16_bits_flushed(-1e-6), 0x8000);
+        assert_eq!(f16_bits_flushed(2.0_f32.powi(-14)), 0x0400);
+        assert_eq!(f16_round(0.1), f32_from_f16_bits(0x2e66));
+    }
+
+    #[test]
+    fn packing_places_each_element_at_its_word_and_half() {
+        let (rows, cols) = (32_u32, 16_u32);
+        let values: Vec<f32> = (0..rows * cols).map(|index| index as f32).collect();
+        let words = pack_f16_matrix(rows, cols, &values).unwrap();
+        assert_eq!(words.len() as u64 * 4, f16_matrix_bytes(rows, cols));
+        for row in 0..rows {
+            for column in 0..cols {
+                let (word, high) = f16_matrix_word_index(row, column, cols);
+                let half = if high {
+                    words[word as usize] >> 16
+                } else {
+                    words[word as usize] & 0xffff
+                };
+                assert_eq!(
+                    f32_from_f16_bits(half as u16),
+                    f16_round((row * cols + column) as f32)
+                );
+            }
+        }
+        assert!(is_limit(pack_f16_matrix(24, 16, &[0.0; 384])));
+        assert!(is_limit(pack_f16_matrix(16, 16, &[0.0; 255])));
+    }
+
+    #[test]
+    fn rope_table_holds_cosine_then_sine() {
+        let table = rope_table(&[1.0, 0.5], 3);
+        assert_eq!(table.len(), 12);
+        let index = crate::abi::rope_table_index(2, 1, 4) as usize;
+        assert_eq!(table[index], 1.0_f32.cos());
+        assert_eq!(table[index + 1], 1.0_f32.sin());
+    }
+
+    #[test]
+    fn matvec_accepts_in_place_addend_and_rejects_overlap() {
+        let (rows, cols) = (64, 32);
+        let weights = BASE;
+        let input = BASE + 0x10000;
+        let output = BASE + 0x20000;
+        let args = matvec_f16_args(2, weights, input, Some(output), output, rows, cols).unwrap();
+        assert_eq!(args.addend, output);
+        assert_eq!(args.operator, DECODE_OPERATOR_MATVEC_F16);
+        assert_eq!(
+            matvec_f16_args(2, weights, input, None, output, rows, cols)
+                .unwrap()
+                .addend,
+            0
+        );
+        // An addend that overlaps the output partially.
+        assert!(is_limit(matvec_f16_args(
+            2,
+            weights,
+            input,
+            Some(output + 64),
+            output,
+            rows,
+            cols
+        )));
+        // An output that overlaps the input.
+        assert!(is_limit(matvec_f16_args(
+            2, weights, input, None, input, rows, cols
+        )));
+        assert!(is_limit(matvec_f16_args(
+            2,
+            weights,
+            input + 4,
+            None,
+            output,
+            rows,
+            cols
+        )));
+        assert!(is_limit(matvec_f16_args(
+            0, weights, input, None, output, rows, cols
+        )));
+        assert!(is_limit(matvec_f16_args(
+            2, weights, input, None, output, 24, cols
+        )));
+    }
+
+    #[test]
+    fn rms_norm_records_epsilon_and_inverse_length() {
+        let args = rms_norm_args(1, BASE, BASE + 0x1000, BASE, 896, 1e-6).unwrap();
+        assert_eq!(f32::from_bits(args.epsilon_bits), 1e-6);
+        assert_eq!(f32::from_bits(args.inverse_length_bits), 1.0 / 896.0);
+        // An output over the weight.
+        assert!(is_limit(rms_norm_args(
+            1,
+            BASE,
+            BASE + 0x1000,
+            BASE + 0x1000,
+            896,
+            1e-6
+        )));
+        assert!(is_limit(rms_norm_args(
+            1,
+            BASE,
+            BASE + 0x1000,
+            BASE + 0x2000,
+            896,
+            f32::NAN
+        )));
+    }
+
+    #[test]
+    fn rope_append_validates_shape_position_and_table() {
+        let shape = HeadShape {
+            query_heads: 14,
+            kv_heads: 2,
+            head_dim: 64,
+            context: 128,
+        };
+        let buffers = RopeAppendBuffers {
+            qkv: BASE,
+            rope_table: DeviceRegion {
+                addr: BASE + 0x10000,
+                size: 128 * 64 * 4,
+            },
+            key_cache: BASE + 0x20000,
+            value_cache: BASE + 0x40000,
+        };
+        let args = rope_append_args(1, &shape, RopeStyle::Halves, 64, &buffers, 127).unwrap();
+        assert_eq!(args.style, DECODE_ROPE_HALVES);
+        assert!(is_limit(rope_append_args(
+            1,
+            &shape,
+            RopeStyle::Halves,
+            64,
+            &buffers,
+            128
+        )));
+        assert!(is_limit(rope_append_args(
+            1,
+            &shape,
+            RopeStyle::Halves,
+            63,
+            &buffers,
+            0
+        )));
+        let mut short_table = buffers;
+        short_table.rope_table.size -= 4;
+        assert!(is_limit(rope_append_args(
+            1,
+            &shape,
+            RopeStyle::Halves,
+            64,
+            &short_table,
+            0
+        )));
+        let mut uneven = shape;
+        uneven.query_heads = 13;
+        assert!(is_limit(rope_append_args(
+            1,
+            &uneven,
+            RopeStyle::Halves,
+            64,
+            &buffers,
+            0
+        )));
+    }
+
+    #[test]
+    fn swiglu_allows_output_over_the_gate_half_only() {
+        assert!(swiglu_args(1, BASE, BASE, 64).is_ok());
+        assert!(swiglu_args(1, BASE, BASE + 0x1000, 64).is_ok());
+        assert!(is_limit(swiglu_args(1, BASE, BASE + 256, 64)));
+    }
+
+    #[test]
+    fn attention_validates_positions_scale_and_workspace() {
+        let shape = HeadShape {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 128,
+            context: 64,
+        };
+        let buffers = DecodeAttentionBuffers {
+            query: BASE,
+            key_cache: BASE + 0x10000,
+            value_cache: BASE + 0x20000,
+            output: BASE + 0x30000,
+            workspace: DeviceRegion {
+                addr: BASE + 0x40000,
+                size: shape.attention_workspace_bytes(),
+            },
+        };
+        let args = decode_attention_args(4, &shape, 33, 0.125, &buffers).unwrap();
+        assert_eq!(args.positions, 33);
+        assert_eq!(
+            f32::from_bits(args.scale_log2_bits),
+            0.125 * core::f32::consts::LOG2_E
+        );
+        assert!(is_limit(decode_attention_args(
+            4, &shape, 0, 0.125, &buffers
+        )));
+        assert!(is_limit(decode_attention_args(
+            4, &shape, 65, 0.125, &buffers
+        )));
+        assert!(is_limit(decode_attention_args(4, &shape, 1, 0.0, &buffers)));
+        let mut small = buffers;
+        small.workspace.size -= 4;
+        assert!(is_limit(decode_attention_args(4, &shape, 1, 0.125, &small)));
+    }
+
+    #[test]
+    fn evict_requires_an_aligned_region() {
+        assert!(evict_args(32, BASE, 100).is_ok());
+        assert!(is_limit(evict_args(32, BASE + 4, 100)));
+        assert!(is_limit(evict_args(32, 0, 100)));
+    }
+}

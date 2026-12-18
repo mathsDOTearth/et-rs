@@ -8,6 +8,48 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+Version 0.3.0, requiring the SDK crates at 0.7.0: the operators of a
+single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI and
+`attention-rs` are unchanged.
+
+### Added
+
+- **`et-llm-k-rs`**: `decode-rs` (`src/bin/decode/`), one kernel image that
+  holds every decode operator and dispatches on the operator code at the head
+  of its arguments, since only one kernel image is resident at a time. The
+  operators are `CONVERT_F16` (a probe of `FCVT.PS.F16`), `MATVEC_F16` (an f16
+  weight matrix times an f32 vector, with an optional addend that carries
+  the bias or the residual), `RMS_NORM` (`FLOG.PS` and `FEXP.PS` with one
+  Newton step for the inverse square root), `ROPE_APPEND` (rotary embedding
+  of the query and key heads from a host-computed table, fused with the
+  append of K and V to the cache), `SWIGLU`, `ATTENTION` (one query per head,
+  one Minion per query head, the heads of a GQA group in one shire) and
+  `EVICT` (writes back and invalidates a weight region after upload). Every
+  operator invalidates its vector inputs before reading and writes back every
+  line it writes; workers are the even harts. Unknown operators return status
+  2 and invalid arguments status 1.
+- **`et-llm-k-rs`**: wrappers for `FCVT.PS.F16`, `FSLLI.PI`, `FSRLI.PI`,
+  `FOR.PI` and the memory form of `FBC.PS`, local to `decode-rs` until they
+  move to `et-k-rs`.
+- **`et-llm-rs`**: `abi::DecodeHeader`, `ConvertF16Args`, `MatvecF16Args`,
+  `RmsNormArgs`, `RopeAppendArgs`, `SwigluArgs`, `DecodeAttentionArgs`,
+  `EvictArgs`, the `DECODE_*` constants, and the layout functions of the f16
+  weight matrix (eight rows of a column per group of words, the low and high
+  halves holding rows `r` and `r + 8`), the f32 KV cache (K transposed in
+  blocks of 16 positions, V row-major by position), the RoPE table and the
+  attention workspace.
+- **`et-llm-rs`**: the host module `decode`, with `DecodeLauncher`,
+  `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix`, the f16
+  conversions (`f16_bits_from_f32`, `f32_from_f16_bits`, `f16_round`,
+  `f16_bits_flushed`) and argument builders that validate shapes, alignment,
+  extents and aliasing before launch.
+- **Examples**: `decode` checks every operator against a host reference:
+  the f16 conversion over all 65536 patterns, matrix-vector products up to
+  the Qwen2-0.5B shapes with and without addends, eviction of stale weights,
+  RMS normalisation and SwiGLU in and out of place, RoPE with cache append in
+  both styles bit for bit, decode attention over several GQA shapes and
+  context lengths, and the rejection of an unknown operator.
+
 ## [0.2.0] - 2026-12-18
 
 Version 0.2.0, requiring the SDK crates at 0.7.0. The launch arguments and the

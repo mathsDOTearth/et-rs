@@ -12,13 +12,14 @@ run without it.
 
 | Module | Feature | Contents |
 |--------|---------|----------|
-| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel. |
+| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants and the f16 weight and KV cache layouts. |
 | `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
+| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix` and f16 conversions. |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.2", default-features = false }
+et-llm-rs = { version = "0.3", default-features = false }
 ```
 
 ## Fused attention
@@ -99,7 +100,7 @@ fn main() -> Result<()> {
 }
 ```
 
-## Example
+## Examples
 
 `examples/attention.rs` runs single-tile, multi-block, causal, sharp-softmax
 and `head_dim` 128 cases in both V layouts, and causal cases under each
@@ -115,6 +116,14 @@ figures). From the repository root, on hardware:
 ( cd et-llm-k-rs && cargo build --release )
 L=et-llm-k-rs/target/riscv64imac-unknown-none-elf/release
 cargo run --release -p et-llm-rs --example attention -- $L/attention-rs [n_shires]
+```
+
+`examples/decode.rs` checks every operator of `decode-rs` against a host
+reference (exact where the operator is exact, otherwise with a stated
+tolerance) and reports cycles and bandwidth:
+
+```bash
+cargo run --release -p et-llm-rs --example decode -- $L/decode-rs [n_shires]
 ```
 
 The host-only unit tests run with `cargo test -p et-llm-rs`.

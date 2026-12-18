@@ -1,6 +1,6 @@
 [package]
 name = "et-llm-rs"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Transformer (LLM) operators for the Esperanto ET-SoC-1: launch arguments and host launchers"
@@ -23,7 +23,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["host"]
-# Host launchers (`et_llm::attention`), built on the et-rs driver.
+# Host launchers (`et_llm::attention`, `et_llm::decode`), built on the et-rs driver.
 host = ["dep:et-rs"]
 
 [dependencies]
@@ -35,6 +35,14 @@ et-rs = { path = "../et-rs", version = "0.7.0", optional = true }
 [[example]]
 name = "attention"
 path = "examples/attention.rs"
+required-features = ["host"]
+
+# Single-token decoding operators on hardware: checks each operator of the
+# `decode-rs` image against a host reference. Run with the `decode-rs` image of
+# et-llm-k-rs.
+[[example]]
+name = "decode"
+path = "examples/decode.rs"
 required-features = ["host"]
 
 [package.metadata.docs.rs]

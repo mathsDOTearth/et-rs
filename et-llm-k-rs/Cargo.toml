@@ -1,6 +1,6 @@
 [package]
 name = "et-llm-k-rs"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Transformer (LLM) operator kernels for the Esperanto ET-SoC-1, in no_std Rust"
@@ -17,7 +17,7 @@ build = "build.rs"
 et-abi = { path = "../et-abi", version = "0.7.0" }
 et-k-rs = { path = "../et-k-rs", version = "0.7.0" }
 # The launch-argument structs only: no host launchers and no et-rs.
-et-llm-rs = { path = "../et-llm-rs", version = "0.2.0", default-features = false }
+et-llm-rs = { path = "../et-llm-rs", version = "0.3.0", default-features = false }
 
 # Fused scaled-dot-product attention with an online softmax: TensorFMA32 for
 # Q K^T and P V, PS vector arithmetic for the softmax. Host launcher:
@@ -25,6 +25,14 @@ et-llm-rs = { path = "../et-llm-rs", version = "0.2.0", default-features = false
 [[bin]]
 name = "attention-rs"
 path = "src/bin/attention.rs"
+
+# The operators of single-token decoding (f16 matrix-vector product, RMSNorm,
+# rotary embedding with cache append, SwiGLU, decode attention), in one image
+# selected by an operator code. Host launchers: `et_llm::decode`; host test:
+# the et-llm-rs `decode` example.
+[[bin]]
+name = "decode-rs"
+path = "src/bin/decode/main.rs"
 
 # As et-k-rs: a freestanding image with no unwinding, statically linked at the
 # fixed U-mode entry address.

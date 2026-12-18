@@ -1,0 +1,968 @@
+//! Single-token decoding operators on the ET-SoC-1.
+//!
+//! Runs each operator of the `decode-rs` kernel image (crate `et-llm-k-rs`)
+//! and checks its output against a reference computed on the host:
+//!
+//! - the f16 conversion probe: every f16 bit pattern converted by
+//!   FCVT.PS.F16 directly and after each half of the word is replicated
+//!   into both halves; the replicated conversions must be exact (NaN as NaN,
+//!   subnormals exact or flushed to a zero of the same sign), and the direct
+//!   conversion identifies the half that the instruction reads;
+//! - the f16 matrix-vector product, with no addend, with a separate addend
+//!   (a bias), and in place (the residual connection), for shapes from one
+//!   row group to the 9728-row gate/up projection of a 0.5B-parameter
+//!   model, against an f64 product of the f16-rounded weights;
+//! - eviction: a weight buffer overwritten by the host is read stale or
+//!   fresh before eviction (reported) and must be read fresh after it;
+//! - RMS normalisation, including in place and an all-zero input;
+//! - SwiGLU, including gates of magnitude 100, where `2^(-g log2 e)`
+//!   overflows or underflows, and in place over the gate half;
+//! - rotary embedding with the key/value cache append, for each pairing
+//!   style and with partial rotation, over a sequence of positions; the
+//!   rotated queries and the caches must equal the host's bit for bit, and
+//!   cache positions not yet appended must remain untouched; the attention
+//!   operator is then run on the caches so produced;
+//! - attention over the cache, for grouped-query ratios 7:1, 4:1, 1:1 and
+//!   64:1 (two heads per Minion), `head_dim` 64 and 128, and position counts
+//!   that do and do not fill the last block of 16, with the unwritten cache
+//!   positions holding NaN;
+//! - an unknown operator code, which the kernel must reject with a nonzero
+//!   status.
+//!
+//! Every output buffer is prefilled with NaN, so an unwritten element fails
+//! its check.
+//!
+//! Run on hardware:
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires]
+//!
+//! `n_shires` defaults to the number of consecutive shires present from shire 0.
+
+use std::env;
+
+use et_llm::abi::{
+    DECODE_BLOCK, DecodeHeader, f16_matrix_bytes, key_cache_index, value_cache_index,
+};
+use et_llm::decode::{
+    DecodeAttentionBuffers, DecodeLauncher, HeadShape, RopeAppendBuffers, RopeStyle, f16_round,
+    f32_from_f16_bits, is_f16_subnormal, pack_f16_matrix, rope_table,
+};
+use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+
+/// Absolute tolerance of each attention output, as in the `attention`
+/// example: every output is a convex combination of values in [-1, 1), and
+/// the device error (f32 scores, 1.3 ULP of FEXP.PS, FRCP.PS of the sum) is
+/// about 1e-5 relative.
+const ATTENTION_TOLERANCE: f64 = 1e-4;
+
+/// Relative tolerance of RMS normalisation. The sum of squares accumulates
+/// at most `length / 16 + 8` f32 roundings per lane (1.9e-5 for 4864
+/// elements), halved by the square root; the reciprocal square root after
+/// one Newton step and the two products add a few units of 2^-24.
+const RMS_NORM_RELATIVE_TOLERANCE: f64 = 3e-5;
+
+/// Relative tolerance of SwiGLU, on `|g u|`: FEXP.PS (1.3 ULP, plus the
+/// rounding of its argument, up to 8 ULP for |g| = 8), FRCP.PS (1 ULP) and
+/// three roundings.
+const SWIGLU_RELATIVE_TOLERANCE: f64 = 2e-5;
+
+/// Unit roundoff of f32.
+const F32_UNIT_ROUNDOFF: f64 = 1.0 / (1u64 << 24) as f64;
+
+/// Element-wise comparison of one operator's output with its reference.
+struct Check {
+    name: String,
+    compared: usize,
+    failures: usize,
+    max_error: f64,
+}
+
+impl Check {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            compared: 0,
+            failures: 0,
+            max_error: 0.0,
+        }
+    }
+
+    fn fail(&mut self, message: impl FnOnce() -> String) {
+        if self.failures < 8 {
+            eprintln!("  FAIL {}: {}", self.name, message());
+        }
+        self.failures += 1;
+    }
+
+    /// Requires `|reference - device| <= tolerance`; a NaN device value
+    /// fails.
+    fn near(&mut self, what: impl FnOnce() -> String, reference: f64, device: f32, tolerance: f64) {
+        self.compared += 1;
+        let error = (reference - f64::from(device)).abs();
+        if error <= tolerance {
+            self.max_error = self.max_error.max(error);
+        } else {
+            self.fail(|| format!("{}: reference {reference:.7e}, device {device:e}", what()));
+        }
+    }
+
+    /// Requires identical bit patterns, or NaN for NaN.
+    fn exact(&mut self, what: impl FnOnce() -> String, expected: f32, device: f32) {
+        self.compared += 1;
+        let same = expected.to_bits() == device.to_bits() || (expected.is_nan() && device.is_nan());
+        if !same {
+            self.fail(|| format!("{}: expected {expected:e}, device {device:e}", what()));
+        }
+    }
+
+    /// Prints the outcome with `detail`; returns whether every element
+    /// passed.
+    fn report(&self, detail: &str) -> bool {
+        let outcome = if self.failures == 0 {
+            "pass".to_string()
+        } else {
+            format!("FAIL {}/{}", self.failures, self.compared)
+        };
+        println!(
+            "  {:<44} {outcome}: {detail}, max error {:.2e}",
+            self.name, self.max_error
+        );
+        self.failures == 0
+    }
+}
+
+/// Xorshift64 generator for reproducible inputs.
+struct XorShift(u64);
+
+impl XorShift {
+    /// Returns the next value in [-1, 1), from the top 24 bits so that every
+    /// output is exactly representable as f32.
+    fn uniform(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 40) as f32 / (1_u32 << 23) as f32) - 1.0
+    }
+
+    fn vector(&mut self, length: usize, range: f32) -> Vec<f32> {
+        (0..length).map(|_| self.uniform() * range).collect()
+    }
+}
+
+/// The test context: device, launcher and clock.
+struct Bench<'a> {
+    dev: &'a Device,
+    launcher: DecodeLauncher<'a, et_soc1::transport::IoctlTransport>,
+    clock_mhz: Option<u32>,
+}
+
+impl Bench<'_> {
+    /// The device cycle count of a launch, with the rate of `bytes` moved in
+    /// that time when the clock is known.
+    fn timing(&self, result: &LaunchResult, bytes: Option<u64>) -> String {
+        let cycles = result.timing.execute_dur;
+        match (bytes, self.clock_mhz.filter(|_| cycles > 0)) {
+            (Some(bytes), Some(mhz)) => {
+                let seconds = cycles as f64 / (f64::from(mhz) * 1e6);
+                format!("{cycles} cycles, {:.1} GB/s", bytes as f64 / seconds / 1e9)
+            }
+            _ => format!("{cycles} cycles"),
+        }
+    }
+
+    fn nan_buffer(&self, elements: usize) -> Result<et_soc1::DeviceBuffer<f32>> {
+        self.dev.upload(&vec![f32::NAN; elements])
+    }
+}
+
+fn main() -> Result<()> {
+    let mut arguments = env::args().skip(1);
+    let elf_path = arguments
+        .next()
+        .expect("usage: decode <decode-rs> [n_shires]");
+    let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
+
+    let dev = Device::open(0)?;
+    let kernel = dev.load_kernel(&elf)?;
+    let present = dev.topology()?.shire_mask;
+    let n_shires = match arguments.next() {
+        Some(text) => text.parse().expect("n_shires must be a u32"),
+        None => present.trailing_ones().min(63),
+    };
+    let bench = Bench {
+        dev: &dev,
+        launcher: DecodeLauncher::new(&dev, &kernel, n_shires)?,
+        clock_mhz: dev.properties()?.minion_boot_freq,
+    };
+    println!("decode-rs on {n_shires} shires");
+
+    let mut outcomes = vec![convert_probe(&bench)?];
+
+    for (name, rows, cols, addend) in [
+        ("matvec 48 x 32", 48, 32, Addend::None),
+        ("matvec 1152 x 896, bias", 1152, 896, Addend::Separate),
+        (
+            "matvec 896 x 896, residual in place",
+            896,
+            896,
+            Addend::InPlace,
+        ),
+        (
+            "matvec 896 x 4864, residual in place",
+            896,
+            4864,
+            Addend::InPlace,
+        ),
+        ("matvec 9728 x 896", 9728, 896, Addend::None),
+    ] {
+        outcomes.push(matvec_case(&bench, name, rows, cols, addend)?);
+    }
+    outcomes.push(evict_case(&bench)?);
+
+    for (name, length, range, in_place) in [
+        ("rms norm 896", 896, 1.0, false),
+        ("rms norm 4864, in place", 4864, 100.0, true),
+        ("rms norm 64, zero input", 64, 0.0, false),
+    ] {
+        outcomes.push(rms_norm_case(&bench, name, length, range, in_place)?);
+    }
+
+    for (name, length, in_place) in [
+        ("swiglu 4864", 4864, false),
+        ("swiglu 4864, in place", 4864, true),
+        ("swiglu 16", 16, false),
+    ] {
+        outcomes.push(swiglu_case(&bench, name, length, in_place)?);
+    }
+
+    for case in [
+        RopeCase {
+            name: "rope halves 14:2 d 64",
+            shape: HeadShape {
+                query_heads: 14,
+                kv_heads: 2,
+                head_dim: 64,
+                context: 64,
+            },
+            style: RopeStyle::Halves,
+            rotated_dimensions: 64,
+            positions: 37,
+        },
+        RopeCase {
+            name: "rope interleaved 8:4 d 128, 32 rotated",
+            shape: HeadShape {
+                query_heads: 8,
+                kv_heads: 4,
+                head_dim: 128,
+                context: 32,
+            },
+            style: RopeStyle::Interleaved,
+            rotated_dimensions: 32,
+            positions: 32,
+        },
+    ] {
+        outcomes.extend(rope_case(&bench, &case)?);
+    }
+
+    for (name, query_heads, kv_heads, head_dim, context, positions) in [
+        ("attention 14:2 d 64, 1 position", 14, 2, 64, 64, 1),
+        ("attention 14:2 d 64, 37 positions", 14, 2, 64, 64, 37),
+        ("attention 32:8 d 128, 16 positions", 32, 8, 128, 128, 16),
+        ("attention 32:8 d 128, 100 positions", 32, 8, 128, 128, 100),
+        ("attention 16:16 d 64, 64 positions", 16, 16, 64, 64, 64),
+        ("attention 64:1 d 64, 33 positions", 64, 1, 64, 64, 33),
+        ("attention 14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000),
+    ] {
+        let shape = HeadShape {
+            query_heads,
+            kv_heads,
+            head_dim,
+            context,
+        };
+        outcomes.push(attention_case(&bench, name, &shape, positions)?);
+    }
+
+    outcomes.push(unknown_operator_case(&bench, &kernel, n_shires));
+
+    let failed = outcomes.iter().filter(|&&passed| !passed).count();
+    if failed == 0 {
+        println!("All operators within tolerance.");
+        Ok(())
+    } else {
+        Err(Error::Protocol(format!(
+            "decode: {failed} of {} checks failed",
+            outcomes.len()
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// f16 conversion probe
+// ---------------------------------------------------------------------------
+
+/// Converts all 65536 f16 patterns. Word `i` holds pattern `i` in its low
+/// half and `i ^ 0x5a5a` in its high half, so that every pattern occurs in
+/// each half and the halves of a word differ.
+fn convert_probe(bench: &Bench) -> Result<bool> {
+    const WORDS: u32 = 1 << 16;
+    let words: Vec<u32> = (0..WORDS).map(|i| i | ((i ^ 0x5a5a) << 16)).collect();
+    let input = bench.dev.upload(&words)?;
+    let direct = bench.nan_buffer(WORDS as usize)?;
+    let low = bench.nan_buffer(WORDS as usize)?;
+    let high = bench.nan_buffer(WORDS as usize)?;
+    let result =
+        bench
+            .launcher
+            .convert_f16(input.addr(), direct.addr(), low.addr(), high.addr(), WORDS)?;
+    let direct = bench.dev.download(&direct)?;
+    let low = bench.dev.download(&low)?;
+    let high = bench.dev.download(&high)?;
+
+    let mut check = Check::new("convert f16, every pattern");
+    let (mut subnormals_exact, mut subnormals_flushed) = (0_usize, 0_usize);
+    let (mut direct_low, mut direct_high) = (0_usize, 0_usize);
+    let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+    for (index, &word) in words.iter().enumerate() {
+        for (half_name, bits, device) in [
+            ("low", word as u16, low[index]),
+            ("high", (word >> 16) as u16, high[index]),
+        ] {
+            let expected = f32_from_f16_bits(bits);
+            if is_f16_subnormal(bits) {
+                let zero = if bits & 0x8000 == 0 { 0.0 } else { -0.0_f32 };
+                if device.to_bits() == expected.to_bits() {
+                    subnormals_exact += 1;
+                    check.compared += 1;
+                } else if device.to_bits() == f32::to_bits(zero) {
+                    subnormals_flushed += 1;
+                    check.compared += 1;
+                } else {
+                    check.exact(
+                        || format!("{half_name} half of {word:#010x}"),
+                        expected,
+                        device,
+                    );
+                }
+            } else {
+                check.exact(
+                    || format!("{half_name} half of {word:#010x}"),
+                    expected,
+                    device,
+                );
+            }
+        }
+        // The direct conversion against the device's own conversions of
+        // each half; a word whose halves convert alike tells nothing.
+        let (from_low, from_high) = (low[index], high[index]);
+        if same(from_low, from_high) {
+            continue;
+        }
+        if same(direct[index], from_low) {
+            direct_low += 1;
+        } else if same(direct[index], from_high) {
+            direct_high += 1;
+        } else {
+            check.fail(|| {
+                format!(
+                    "direct conversion of {word:#010x} is {:e}, neither half ({from_low:e}, \
+                     {from_high:e})",
+                    direct[index]
+                )
+            });
+        }
+    }
+    let half_read = match (direct_low, direct_high) {
+        (_, 0) => "the low half",
+        (0, _) => "the high half",
+        _ => "either half",
+    };
+    let subnormals = match (subnormals_exact, subnormals_flushed) {
+        (_, 0) => "converted exactly",
+        (0, _) => "flushed to zero",
+        _ => "partly flushed",
+    };
+    Ok(check.report(&format!(
+        "FCVT.PS.F16 reads {half_read} ({direct_low} low, {direct_high} high), subnormals \
+         {subnormals}; {}",
+        bench.timing(&result, None)
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Matrix-vector product and eviction
+// ---------------------------------------------------------------------------
+
+/// The addend of a matrix-vector case.
+#[derive(Clone, Copy)]
+enum Addend {
+    None,
+    /// A separate vector, as for a bias.
+    Separate,
+    /// The output vector itself, as for a residual connection.
+    InPlace,
+}
+
+/// `W x + a` in f64 from the f16-rounded weights, and the tolerance of each
+/// row: `(cols / 4 + 4) u` times the sum of the magnitudes of its terms, a
+/// bound on the error of the device's four interleaved f32 accumulations.
+fn matvec_reference(
+    rounded_weights: &[f32],
+    input: &[f32],
+    addend: Option<&[f32]>,
+) -> Vec<(f64, f64)> {
+    let cols = input.len();
+    let bound = (cols / 4 + 4) as f64 * F32_UNIT_ROUNDOFF;
+    rounded_weights
+        .chunks_exact(cols)
+        .enumerate()
+        .map(|(row, weights)| {
+            let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+            for (&weight, &value) in weights.iter().zip(input) {
+                let term = f64::from(weight) * f64::from(value);
+                sum += term;
+                magnitude += term.abs();
+            }
+            if let Some(addend) = addend {
+                sum += f64::from(addend[row]);
+                magnitude += f64::from(addend[row]).abs();
+            }
+            (sum, bound * magnitude + f64::MIN_POSITIVE)
+        })
+        .collect()
+}
+
+fn matvec_case(bench: &Bench, name: &str, rows: u32, cols: u32, addend: Addend) -> Result<bool> {
+    let (row_count, col_count) = (rows as usize, cols as usize);
+    let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
+    let weights = generator.vector(row_count * col_count, 0.5);
+    let input_host = generator.vector(col_count, 1.0);
+    let addend_host = generator.vector(row_count, 1.0);
+
+    let packed = bench.dev.upload(&pack_f16_matrix(rows, cols, &weights)?)?;
+    bench
+        .launcher
+        .evict(packed.addr(), f16_matrix_bytes(rows, cols))?;
+    let input = bench.dev.upload(&input_host)?;
+    let (output, addend_address) = match addend {
+        Addend::None => (bench.nan_buffer(row_count)?, None),
+        Addend::Separate => (
+            bench.nan_buffer(row_count)?,
+            Some(bench.dev.upload(&addend_host)?.addr()),
+        ),
+        Addend::InPlace => {
+            let output = bench.dev.upload(&addend_host)?;
+            (output, Some(output.addr()))
+        }
+    };
+    let result = bench.launcher.matvec_f16(
+        packed.addr(),
+        input.addr(),
+        addend_address,
+        output.addr(),
+        rows,
+        cols,
+    )?;
+    let device = bench.dev.download(&output)?;
+
+    let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
+    let reference = matvec_reference(
+        &rounded,
+        &input_host,
+        addend_address.map(|_| addend_host.as_slice()),
+    );
+    let mut check = Check::new(name);
+    for (row, (&(expected, tolerance), &value)) in reference.iter().zip(&device).enumerate() {
+        check.near(|| format!("row {row}"), expected, value, tolerance);
+    }
+    Ok(check.report(&bench.timing(&result, Some(f16_matrix_bytes(rows, cols)))))
+}
+
+/// A weight buffer is read, overwritten by the host and read again before
+/// and after eviction. The read before eviction is reported, not checked:
+/// whether it is stale depends on where the earlier read left the lines.
+fn evict_case(bench: &Bench) -> Result<bool> {
+    let (rows, cols) = (64_u32, 64_u32);
+    let mut generator = XorShift(0x0123_4567_89AB_CDEF);
+    let first = generator.vector((rows * cols) as usize, 0.5);
+    let second = generator.vector((rows * cols) as usize, 0.5);
+    let input_host = generator.vector(cols as usize, 1.0);
+    let packed_first = pack_f16_matrix(rows, cols, &first)?;
+    let packed_second = pack_f16_matrix(rows, cols, &second)?;
+    let reference = |weights: &[f32]| {
+        let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
+        matvec_reference(&rounded, &input_host, None)
+    };
+    let (reference_first, reference_second) = (reference(&first), reference(&second));
+
+    let weights = bench.dev.upload(&packed_first)?;
+    let bytes = f16_matrix_bytes(rows, cols);
+    let input = bench.dev.upload(&input_host)?;
+    let output = bench.nan_buffer(rows as usize)?;
+    let product = || -> Result<Vec<f32>> {
+        bench.launcher.matvec_f16(
+            weights.addr(),
+            input.addr(),
+            None,
+            output.addr(),
+            rows,
+            cols,
+        )?;
+        bench.dev.download(&output)
+    };
+    let matches = |device: &[f32], reference: &[(f64, f64)]| {
+        device
+            .iter()
+            .zip(reference)
+            .filter(|&(&value, &(expected, tolerance))| {
+                (f64::from(value) - expected).abs() <= tolerance
+            })
+            .count()
+    };
+
+    let mut check = Check::new("evict after host overwrite");
+    bench.launcher.evict(weights.addr(), bytes)?;
+    let before = product()?;
+    for (row, (&(expected, tolerance), &value)) in reference_first.iter().zip(&before).enumerate() {
+        check.near(
+            || format!("first weights, row {row}"),
+            expected,
+            value,
+            tolerance,
+        );
+    }
+    bench.dev.write_buffer(&weights, &packed_second)?;
+    let unevicted = product()?;
+    let stale_rows = matches(&unevicted, &reference_first);
+    let fresh_rows = matches(&unevicted, &reference_second);
+    bench.launcher.evict(weights.addr(), bytes)?;
+    let after = product()?;
+    for (row, (&(expected, tolerance), &value)) in reference_second.iter().zip(&after).enumerate() {
+        check.near(
+            || format!("second weights, row {row}"),
+            expected,
+            value,
+            tolerance,
+        );
+    }
+    Ok(check.report(&format!(
+        "without eviction {stale_rows} of {rows} rows stale, {fresh_rows} fresh"
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// RMS normalisation and SwiGLU
+// ---------------------------------------------------------------------------
+
+fn rms_norm_case(
+    bench: &Bench,
+    name: &str,
+    length: u32,
+    range: f32,
+    in_place: bool,
+) -> Result<bool> {
+    let elements = length as usize;
+    let epsilon = 1e-6_f32;
+    let mut generator = XorShift(0xD1B5_4A32_D192_ED03 ^ u64::from(length));
+    let input_host = generator.vector(elements, range);
+    let weight_host: Vec<f32> = generator
+        .vector(elements, 0.5)
+        .into_iter()
+        .map(|w| w + 1.0)
+        .collect();
+
+    let input = bench.dev.upload(&input_host)?;
+    let weight = bench.dev.upload(&weight_host)?;
+    let output = if in_place {
+        input
+    } else {
+        bench.nan_buffer(elements)?
+    };
+    let result =
+        bench
+            .launcher
+            .rms_norm(input.addr(), weight.addr(), output.addr(), length, epsilon)?;
+    let device = bench.dev.download(&output)?;
+
+    let mean_square = input_host
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        / elements as f64;
+    let scale = 1.0 / (mean_square + f64::from(epsilon)).sqrt();
+    let mut check = Check::new(name);
+    for (index, ((&x, &w), &value)) in input_host.iter().zip(&weight_host).zip(&device).enumerate()
+    {
+        let expected = f64::from(x) * scale * f64::from(w);
+        let tolerance = RMS_NORM_RELATIVE_TOLERANCE * expected.abs();
+        check.near(|| format!("element {index}"), expected, value, tolerance);
+    }
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+fn swiglu_case(bench: &Bench, name: &str, length: u32, in_place: bool) -> Result<bool> {
+    let elements = length as usize;
+    let mut generator = XorShift(0x94D0_49BB_1331_11EB ^ u64::from(length) ^ u64::from(in_place));
+    let mut gate_up_host = generator.vector(2 * elements, 8.0);
+    // Gates of magnitude 100, where 2^(-g log2 e) overflows (g < 0) or
+    // underflows (g > 0).
+    gate_up_host[0] = -100.0;
+    gate_up_host[1] = 100.0;
+
+    let gate_up = bench.dev.upload(&gate_up_host)?;
+    let output = if in_place {
+        gate_up
+    } else {
+        bench.nan_buffer(elements)?
+    };
+    let result = bench
+        .launcher
+        .swiglu(gate_up.addr(), output.addr(), length)?;
+    let device = bench.dev.download(&output)?;
+
+    let mut check = Check::new(name);
+    let (gates, ups) = gate_up_host.split_at(elements);
+    for (index, ((&gate, &up), &value)) in gates.iter().zip(ups).zip(&device).enumerate() {
+        let (g, u) = (f64::from(gate), f64::from(up));
+        let expected = g / (1.0 + (-g).exp()) * u;
+        let tolerance = SWIGLU_RELATIVE_TOLERANCE * (g * u).abs() + 1e-30;
+        check.near(
+            || format!("element {index} (gate {gate})"),
+            expected,
+            value,
+            tolerance,
+        );
+    }
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+// ---------------------------------------------------------------------------
+// Rotary embedding, cache append and attention
+// ---------------------------------------------------------------------------
+
+struct RopeCase {
+    name: &'static str,
+    shape: HeadShape,
+    style: RopeStyle,
+    rotated_dimensions: u32,
+    /// Tokens appended, at positions `0 .. positions`.
+    positions: u32,
+}
+
+/// Rotates each head of `heads` in f32, as the kernel does, with the
+/// factors of `table` at `position`.
+fn rotate_heads(
+    heads: &mut [f32],
+    head_dim: usize,
+    style: RopeStyle,
+    rotated_dimensions: usize,
+    table: &[f32],
+    position: usize,
+) {
+    let pairs = rotated_dimensions / 2;
+    let row = &table[position * pairs * 2..][..pairs * 2];
+    for head in heads.chunks_exact_mut(head_dim) {
+        for pair in 0..pairs {
+            let (first, second) = match style {
+                RopeStyle::Interleaved => (2 * pair, 2 * pair + 1),
+                RopeStyle::Halves => (pair, pair + pairs),
+            };
+            let (cosine, sine) = (row[2 * pair], row[2 * pair + 1]);
+            let (x0, x1) = (head[first], head[second]);
+            head[first] = x0 * cosine - x1 * sine;
+            head[second] = x0 * sine + x1 * cosine;
+        }
+    }
+}
+
+/// Appends `positions` tokens with ROPE_APPEND, checking the rotated
+/// queries after each and the caches at the end, then runs attention for
+/// the last token on the caches so produced. Returns the outcomes of the
+/// two checks.
+fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
+    let shape = &case.shape;
+    let head_dim = shape.head_dim as usize;
+    let query_elements = shape.query_elements() as usize;
+    let kv_elements = shape.kv_elements() as usize;
+    let cache_elements = (shape.cache_bytes() / 4) as usize;
+    let pairs = case.rotated_dimensions / 2;
+    let inverse_frequencies: Vec<f32> = (0..pairs)
+        .map(|pair| 1.0 / 10_000_f32.powf(2.0 * pair as f32 / case.rotated_dimensions as f32))
+        .collect();
+    let table_host = rope_table(&inverse_frequencies, shape.context);
+    let table = bench.dev.upload(&table_host)?;
+    let key_cache = bench.nan_buffer(cache_elements)?;
+    let value_cache = bench.nan_buffer(cache_elements)?;
+    let qkv = bench
+        .dev
+        .alloc_array::<f32>(shape.qkv_elements() as usize)?;
+    let buffers = RopeAppendBuffers {
+        qkv: qkv.addr(),
+        rope_table: DeviceRegion {
+            addr: table.addr(),
+            size: table.byte_len() as u64,
+        },
+        key_cache: key_cache.addr(),
+        value_cache: value_cache.addr(),
+    };
+
+    let mut key_cache_host = vec![f32::NAN; cache_elements];
+    let mut value_cache_host = vec![f32::NAN; cache_elements];
+    let mut rotated_query = Vec::new();
+    let mut generator = XorShift(0xBF58_476D_1CE4_E5B9 ^ u64::from(case.rotated_dimensions));
+    let mut check = Check::new(case.name);
+    let mut cycles = 0_u64;
+    for position in 0..case.positions {
+        let mut qkv_host = generator.vector(shape.qkv_elements() as usize, 2.0);
+        bench.dev.write_buffer(&qkv, &qkv_host)?;
+        let result = bench.launcher.rope_append(
+            shape,
+            case.style,
+            case.rotated_dimensions,
+            &buffers,
+            position,
+        )?;
+        cycles = cycles.max(result.timing.execute_dur);
+        let device = bench.dev.download(&qkv)?;
+
+        // The host model: queries rotated in place; keys rotated into the
+        // cache; values copied.
+        let (queries, keys_and_values) = qkv_host.split_at_mut(query_elements);
+        rotate_heads(
+            queries,
+            head_dim,
+            case.style,
+            case.rotated_dimensions as usize,
+            &table_host,
+            position as usize,
+        );
+        let (keys, values) = keys_and_values.split_at(kv_elements);
+        let mut rotated_keys = keys.to_vec();
+        rotate_heads(
+            &mut rotated_keys,
+            head_dim,
+            case.style,
+            case.rotated_dimensions as usize,
+            &table_host,
+            position as usize,
+        );
+        for kv_head in 0..shape.kv_heads {
+            for dimension in 0..shape.head_dim {
+                let source = kv_head as usize * head_dim + dimension as usize;
+                let key_index =
+                    key_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
+                let value_index =
+                    value_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
+                key_cache_host[key_index as usize] = rotated_keys[source];
+                value_cache_host[value_index as usize] = values[source];
+            }
+        }
+        // The queries are rotated in place; the key and value projections
+        // are left as they were.
+        for (index, (&expected, &value)) in qkv_host.iter().zip(&device).enumerate() {
+            check.exact(
+                || format!("position {position}, qkv element {index}"),
+                expected,
+                value,
+            );
+        }
+        rotated_query = qkv_host[..query_elements].to_vec();
+    }
+
+    // Every appended element, and no other, has been written.
+    let key_device = bench.dev.download(&key_cache)?;
+    let value_device = bench.dev.download(&value_cache)?;
+    for (index, (&expected, &value)) in key_cache_host.iter().zip(&key_device).enumerate() {
+        check.exact(|| format!("key cache element {index}"), expected, value);
+    }
+    for (index, (&expected, &value)) in value_cache_host.iter().zip(&value_device).enumerate() {
+        check.exact(|| format!("value cache element {index}"), expected, value);
+    }
+    let rope_passed = check.report(&format!(
+        "{} positions, {:?}, {} of {} dimensions rotated; up to {cycles} cycles",
+        case.positions, case.style, case.rotated_dimensions, shape.head_dim
+    ));
+
+    // Attention for the last token, from the caches as appended.
+    let attention_name = format!("{} -> attention", case.name);
+    let output = bench.nan_buffer(query_elements)?;
+    let workspace = bench.dev.alloc(shape.attention_workspace_bytes())?;
+    let scale = 1.0 / (shape.head_dim as f32).sqrt();
+    let result = bench.launcher.attention(
+        shape,
+        case.positions,
+        scale,
+        &DecodeAttentionBuffers {
+            query: qkv.addr(),
+            key_cache: key_cache.addr(),
+            value_cache: value_cache.addr(),
+            output: output.addr(),
+            workspace,
+        },
+    )?;
+    let device = bench.dev.download(&output)?;
+    let attention_passed = check_attention(
+        &attention_name,
+        shape,
+        case.positions,
+        scale,
+        &rotated_query,
+        &key_cache_host,
+        &value_cache_host,
+        &device,
+    )
+    .report(&bench.timing(&result, None));
+    Ok([rope_passed, attention_passed])
+}
+
+/// Compares the attention output `device` with an f64 reference computed
+/// from the host's caches.
+#[allow(clippy::too_many_arguments)]
+fn check_attention(
+    name: &str,
+    shape: &HeadShape,
+    positions: u32,
+    scale: f32,
+    query: &[f32],
+    key_cache: &[f32],
+    value_cache: &[f32],
+    device: &[f32],
+) -> Check {
+    let head_dim = shape.head_dim as usize;
+    let group = shape.query_heads / shape.kv_heads;
+    let mut check = Check::new(name);
+    let mut scores = vec![0.0_f64; positions as usize];
+    let mut accumulator = vec![0.0_f64; head_dim];
+    for head in 0..shape.query_heads {
+        let kv_head = head / group;
+        let q = &query[head as usize * head_dim..][..head_dim];
+        for (position, score) in scores.iter_mut().enumerate() {
+            let dot: f64 = (0..shape.head_dim)
+                .map(|dimension| {
+                    let index = key_cache_index(
+                        kv_head,
+                        position as u32,
+                        dimension,
+                        shape.head_dim,
+                        shape.context,
+                    );
+                    f64::from(q[dimension as usize]) * f64::from(key_cache[index as usize])
+                })
+                .sum();
+            *score = dot * f64::from(scale);
+        }
+        let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        accumulator.fill(0.0);
+        let mut total = 0.0_f64;
+        for (position, &score) in scores.iter().enumerate() {
+            let weight = (score - maximum).exp();
+            total += weight;
+            for (dimension, sum) in accumulator.iter_mut().enumerate() {
+                let index = value_cache_index(
+                    kv_head,
+                    position as u32,
+                    dimension as u32,
+                    shape.head_dim,
+                    shape.context,
+                );
+                *sum += weight * f64::from(value_cache[index as usize]);
+            }
+        }
+        let row = &device[head as usize * head_dim..][..head_dim];
+        for (dimension, (&sum, &value)) in accumulator.iter().zip(row).enumerate() {
+            check.near(
+                || format!("head {head}, dimension {dimension}"),
+                sum / total,
+                value,
+                ATTENTION_TOLERANCE,
+            );
+        }
+    }
+    check
+}
+
+/// Attention over caches written by the host, with NaN at every position
+/// not attended to, so that a score or value read beyond `positions`
+/// corrupts the output.
+fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) -> Result<bool> {
+    let cache_elements = (shape.cache_bytes() / 4) as usize;
+    let mut generator = XorShift(0x2545_F491_4F6C_DD1D ^ u64::from(positions * shape.query_heads));
+    let query_host = generator.vector(shape.query_elements() as usize, 2.0);
+    let mut key_cache_host = vec![f32::NAN; cache_elements];
+    let mut value_cache_host = vec![f32::NAN; cache_elements];
+    for kv_head in 0..shape.kv_heads {
+        for position in 0..positions {
+            for dimension in 0..shape.head_dim {
+                let key_index =
+                    key_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
+                let value_index =
+                    value_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
+                key_cache_host[key_index as usize] = generator.uniform() * 2.0;
+                value_cache_host[value_index as usize] = generator.uniform();
+            }
+        }
+    }
+
+    let query = bench.dev.upload(&query_host)?;
+    let key_cache = bench.dev.upload(&key_cache_host)?;
+    let value_cache = bench.dev.upload(&value_cache_host)?;
+    let output = bench.nan_buffer(shape.query_elements() as usize)?;
+    let workspace = bench.dev.alloc(shape.attention_workspace_bytes())?;
+    let scale = 1.0 / (shape.head_dim as f32).sqrt();
+    let result = bench.launcher.attention(
+        shape,
+        positions,
+        scale,
+        &DecodeAttentionBuffers {
+            query: query.addr(),
+            key_cache: key_cache.addr(),
+            value_cache: value_cache.addr(),
+            output: output.addr(),
+            workspace,
+        },
+    )?;
+    let device = bench.dev.download(&output)?;
+    // The bytes of the caches that the launch reads: whole key blocks and
+    // the attended value rows.
+    let blocks = u64::from(positions.div_ceil(DECODE_BLOCK));
+    let read_bytes = u64::from(shape.kv_heads)
+        * u64::from(shape.head_dim)
+        * 4
+        * (blocks * u64::from(DECODE_BLOCK) + u64::from(positions));
+    Ok(check_attention(
+        name,
+        shape,
+        positions,
+        scale,
+        &query_host,
+        &key_cache_host,
+        &value_cache_host,
+        &device,
+    )
+    .report(&bench.timing(&result, Some(read_bytes))))
+}
+
+// ---------------------------------------------------------------------------
+// Unknown operator
+// ---------------------------------------------------------------------------
+
+/// A header with an operator code outside the image's table: the launch
+/// must fail.
+fn unknown_operator_case(bench: &Bench, kernel: &LoadedKernel, n_shires: u32) -> bool {
+    let header = DecodeHeader {
+        operator: 99,
+        n_shires,
+    };
+    let outcome = bench
+        .dev
+        .launch_spmd(kernel, (1_u64 << n_shires) - 1, &header);
+    let passed = outcome.is_err();
+    println!(
+        "  {:<44} {}: {}",
+        "unknown operator",
+        if passed { "pass" } else { "FAIL" },
+        match outcome {
+            Err(error) => format!("rejected ({error})"),
+            Ok(_) => "accepted".to_string(),
+        }
+    );
+    passed
+}

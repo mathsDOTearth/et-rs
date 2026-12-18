@@ -1,0 +1,549 @@
+//! Launch arguments and layouts of the single-token decoding operators, which
+//! share one kernel image, `decode-rs`.
+//!
+//! # One image, many operators
+//!
+//! A kernel image is linked at the fixed base of user DRAM, so that loading
+//! one replaces any other. The operators of a decoding step are therefore
+//! compiled into one image and selected by the first field of their
+//! arguments, [`DecodeHeader::operator`]. Every argument struct begins with
+//! the same two fields, `operator` and `n_shires`, so that the kernel reads
+//! the header before it knows which struct it has been given.
+//!
+//! # Workers
+//!
+//! Only the even hart of each Minion works, as in `attention-rs`. Worker `w`
+//! of a launch on `n_shires` shires is Minion `w % 32` of shire `w / 32`, and
+//! there are `32 n_shires` workers.
+//!
+//! # Vectors
+//!
+//! Every vector is f32, 64-byte aligned, and of a length that is a multiple of
+//! [`DECODE_BLOCK`], so that it occupies whole cache lines and no line is
+//! shared between workers.
+//!
+//! # f16 matrices
+//!
+//! The weights of a matrix-vector product are f16 in a layout prepared by the
+//! host at load time ([`f16_matrix_word_index`]). The rows are taken in groups
+//! of 16; for group `g` and column `c` a 32-byte block at byte offset
+//! `(g cols + c) 32` holds eight 32-bit words, word `i` holding row
+//! `16 g + i` in its low half and row `16 g + 8 + i` in its high half. One
+//! 32-byte load thus delivers one column of a row group, and the worker that
+//! owns the group reads its weights as one contiguous stream of `32 cols`
+//! bytes. Each output lane accumulates one row, so the product needs no
+//! reduction across lanes.
+//!
+//! # Key and value caches
+//!
+//! Both caches are f32. For a cache of `context` positions (a multiple of
+//! 16), key/value head `k` occupies `context head_dim` elements of each:
+//!
+//! - keys are stored in blocks of 16 positions, transposed within the block
+//!   ([`key_cache_index`]): line `(b, j)` holds dimension `j` of positions
+//!   `16 b .. 16 b + 16`, so that the scores of 16 positions accumulate in
+//!   the lanes of two PS registers;
+//! - values are stored by position ([`value_cache_index`]), as rows of
+//!   `head_dim` elements.
+//!
+//! # Coherence
+//!
+//! The ET-SoC-1 caches are not coherent. Every operator invalidates the
+//! lines it reads (to memory) before reading them and writes back every line
+//! it writes, so that consecutive launches, which may place a producer and a
+//! consumer on different shires, communicate through memory. Weights are
+//! read without invalidation: after upload they are evicted once from every
+//! shire with [`DECODE_OPERATOR_EVICT`].
+
+use et_abi::{DeviceArgs, MINIONS_PER_SHIRE};
+
+/// Granularity of every vector dimension of the decoding operators (one
+/// 64-byte line of f32) and the number of rows in a group of an f16 matrix.
+pub const DECODE_BLOCK: u32 = 16;
+
+/// Diagnostic: converts every f16 value pattern to f32 in three ways, to
+/// establish which half of a 32-bit lane FCVT.PS.F16 reads and to check the
+/// half-replicating conversion of [`DECODE_OPERATOR_MATVEC_F16`]
+/// ([`ConvertF16Args`]).
+pub const DECODE_OPERATOR_CONVERT_F16: u32 = 0;
+/// `y = W x (+ a)` with W f16 and f32 accumulation ([`MatvecF16Args`]).
+pub const DECODE_OPERATOR_MATVEC_F16: u32 = 1;
+/// Root-mean-square normalisation with a weight vector ([`RmsNormArgs`]).
+pub const DECODE_OPERATOR_RMS_NORM: u32 = 2;
+/// Rotary position embedding of the queries and keys of one token, and the
+/// appending of its keys and values to the caches ([`RopeAppendArgs`]).
+pub const DECODE_OPERATOR_ROPE_APPEND: u32 = 3;
+/// `h = silu(gate) * up` ([`SwigluArgs`]).
+pub const DECODE_OPERATOR_SWIGLU: u32 = 4;
+/// Attention of one query per head over the cached keys and values, with
+/// grouped-query sharing of key/value heads ([`DecodeAttentionArgs`]).
+pub const DECODE_OPERATOR_ATTENTION: u32 = 5;
+/// Evicts a region from every cache level of every launched shire
+/// ([`EvictArgs`]).
+pub const DECODE_OPERATOR_EVICT: u32 = 6;
+
+/// [`RopeAppendArgs::style`]: dimensions `2 i` and `2 i + 1` form pair `i`
+/// (the original Llama arrangement; GGUF `llama` models).
+pub const DECODE_ROPE_INTERLEAVED: u32 = 0;
+/// [`RopeAppendArgs::style`]: dimensions `i` and `i + r / 2` form pair `i`,
+/// for `r` rotated dimensions (GPT-NeoX arrangement; GGUF `qwen2` models).
+pub const DECODE_ROPE_HALVES: u32 = 1;
+
+/// The two fields that begin every decoding argument struct.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeHeader {
+    /// One of the `DECODE_OPERATOR_*` codes.
+    pub operator: u32,
+    /// Participating shires; shires `0..n_shires` must all be launched.
+    pub n_shires: u32,
+}
+
+// SAFETY: repr(C), two u32 fields, no padding.
+unsafe impl DeviceArgs for DecodeHeader {}
+const _: () = assert!(core::mem::size_of::<DecodeHeader>() == 8);
+
+/// Arguments of [`DECODE_OPERATOR_CONVERT_F16`].
+///
+/// For each 32-bit input word `w`, the kernel writes three f32 results:
+///
+/// - `direct`: FCVT.PS.F16 applied to `w` itself;
+/// - `low`: FCVT.PS.F16 applied to `w` with its low half copied into both
+///   halves, as the matrix-vector product does for rows `16 g + i`;
+/// - `high`: likewise with the high half, as for rows `16 g + 8 + i`.
+///
+/// `low` and `high` must equal the f32 values of the two halves whichever
+/// half the instruction reads; `direct` equals one of them and identifies it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvertF16Args {
+    /// [`DECODE_OPERATOR_CONVERT_F16`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the input words.
+    pub input: u64,
+    /// Device address of the `direct` results, `words` f32.
+    pub direct: u64,
+    /// Device address of the `low` results, `words` f32.
+    pub low: u64,
+    /// Device address of the `high` results, `words` f32.
+    pub high: u64,
+    /// Number of input words; a nonzero multiple of [`DECODE_BLOCK`].
+    pub words: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, four u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for ConvertF16Args {}
+const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
+
+/// Arguments of [`DECODE_OPERATOR_MATVEC_F16`]: `output = W input + addend`,
+/// with `W` a `rows x cols` f16 matrix in the layout of
+/// [`f16_matrix_word_index`].
+///
+/// # Distribution
+/// Row group `g` (rows `16 g .. 16 g + 16`) is computed by worker
+/// `g % (32 n_shires)`, which writes one 64-byte line of the output.
+///
+/// # Aliasing
+/// `addend` may equal `output` (an in-place residual addition); `input` must
+/// not overlap `output`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatvecF16Args {
+    /// [`DECODE_OPERATOR_MATVEC_F16`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the f16 matrix, `rows cols 2` bytes.
+    pub weights: u64,
+    /// Device address of the input vector, `cols` f32.
+    pub input: u64,
+    /// Device address of the vector added to the product (a bias or the
+    /// residual stream), `rows` f32; zero for none.
+    pub addend: u64,
+    /// Device address of the output vector, `rows` f32.
+    pub output: u64,
+    /// Rows of the matrix; a nonzero multiple of [`DECODE_BLOCK`].
+    pub rows: u32,
+    /// Columns of the matrix; a nonzero multiple of [`DECODE_BLOCK`].
+    pub cols: u32,
+}
+
+// SAFETY: repr(C), two u32, four u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for MatvecF16Args {}
+const _: () = assert!(core::mem::size_of::<MatvecF16Args>() == 48);
+
+/// Arguments of [`DECODE_OPERATOR_RMS_NORM`]:
+/// `output[i] = input[i] / sqrt(mean(input^2) + epsilon) * weight[i]`.
+///
+/// Computed by worker 0 alone. The reciprocal square root is formed from
+/// FLOG.PS and FEXP.PS, refined by one Newton step, since FSQRT.PS and
+/// FDIV.PS trap to emulation. `output` may equal `input`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmsNormArgs {
+    /// [`DECODE_OPERATOR_RMS_NORM`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the input vector, `length` f32.
+    pub input: u64,
+    /// Device address of the weight vector, `length` f32.
+    pub weight: u64,
+    /// Device address of the output vector, `length` f32.
+    pub output: u64,
+    /// Elements; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Bit pattern of the f32 `epsilon`.
+    pub epsilon_bits: u32,
+    /// Bit pattern of the f32 `1 / length`.
+    pub inverse_length_bits: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.
+unsafe impl DeviceArgs for RmsNormArgs {}
+const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 48);
+
+/// Arguments of [`DECODE_OPERATOR_ROPE_APPEND`] for one token at
+/// `position`.
+///
+/// `qkv` holds the query (`query_heads head_dim`), key (`kv_heads
+/// head_dim`) and value (`kv_heads head_dim`) projections of the token,
+/// contiguously. The queries are rotated in place; the keys are rotated and
+/// stored into the key cache, and the values copied into the value cache, at
+/// `position`. The key projection in `qkv` is left unrotated.
+///
+/// The rotation of pair `p` at position `t` uses `cos` and `sin` from
+/// `rope_table[(t rotated_dimensions / 2 + p) 2 ..]` ([`rope_table_index`]),
+/// which the host computes, so that host and device rotate by identical
+/// factors. Only the first `rotated_dimensions` dimensions of each head are
+/// rotated.
+///
+/// Computed by worker 0 alone, in scalar f32 arithmetic.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RopeAppendArgs {
+    /// [`DECODE_OPERATOR_ROPE_APPEND`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the query, key and value projections.
+    pub qkv: u64,
+    /// Device address of the rotation table, `context rotated_dimensions`
+    /// f32.
+    pub rope_table: u64,
+    /// Device address of this layer's key cache,
+    /// [`kv_cache_bytes`]`(kv_heads, head_dim, context)` bytes.
+    pub key_cache: u64,
+    /// Device address of this layer's value cache, of the same size.
+    pub value_cache: u64,
+    /// Position of the token; less than `context`.
+    pub position: u32,
+    /// Capacity of the caches in positions; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub context: u32,
+    /// Head dimension; a nonzero multiple of [`DECODE_BLOCK`].
+    pub head_dim: u32,
+    /// Rotated dimensions of each head; even, nonzero and at most
+    /// `head_dim`.
+    pub rotated_dimensions: u32,
+    /// Query heads; a multiple of `kv_heads`.
+    pub query_heads: u32,
+    /// Key/value heads.
+    pub kv_heads: u32,
+    /// [`DECODE_ROPE_INTERLEAVED`] or [`DECODE_ROPE_HALVES`].
+    pub style: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, four u64 and eight u32 fields, no padding.
+unsafe impl DeviceArgs for RopeAppendArgs {}
+const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() == 72);
+
+/// Arguments of [`DECODE_OPERATOR_SWIGLU`]:
+/// `output[i] = silu(gate[i]) up[i]`, with `gate` the first and `up` the
+/// second `length` elements of `gate_up` and `silu(x) = x / (1 + e^-x)`.
+///
+/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
+/// `output` may equal `gate_up` (the result then replaces the gate half).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwigluArgs {
+    /// [`DECODE_OPERATOR_SWIGLU`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the gate and up projections, `2 length` f32.
+    pub gate_up: u64,
+    /// Device address of the output, `length` f32.
+    pub output: u64,
+    /// Elements of the output; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, two u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for SwigluArgs {}
+const _: () = assert!(core::mem::size_of::<SwigluArgs>() == 32);
+
+/// Arguments of [`DECODE_OPERATOR_ATTENTION`]: for each query head `h`,
+///
+/// ```text
+/// output_h = softmax(q_h K_k^T scale) V_k,   k = h / (query_heads / kv_heads)
+/// ```
+///
+/// over cache positions `0 .. positions`.
+///
+/// # Algorithm
+/// Each query head is computed by one worker ([`decode_attention_worker`]),
+/// in three passes over its workspace region: the scores of all positions,
+/// 16 at a time from the transposed key blocks; the maximum, then the
+/// exponentials and their sum (FEXP.PS); finally the weighted sum of the
+/// value rows, normalised by FRCP.PS of the sum. The scale is applied to the
+/// query, with the factor `log2(e)` that FEXP.PS (`2^x`) requires.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeAttentionArgs {
+    /// [`DECODE_OPERATOR_ATTENTION`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the rotated queries, `query_heads head_dim` f32.
+    pub query: u64,
+    /// Device address of the layer's key cache.
+    pub key_cache: u64,
+    /// Device address of the layer's value cache.
+    pub value_cache: u64,
+    /// Device address of the output, `query_heads head_dim` f32.
+    pub output: u64,
+    /// Device address of the workspace,
+    /// [`decode_attention_workspace_bytes`] bytes.
+    pub workspace: u64,
+    /// Query heads; a nonzero multiple of `kv_heads`.
+    pub query_heads: u32,
+    /// Key/value heads; nonzero.
+    pub kv_heads: u32,
+    /// Head dimension; a nonzero multiple of [`DECODE_BLOCK`].
+    pub head_dim: u32,
+    /// Cache positions attended to; nonzero and at most `context`.
+    pub positions: u32,
+    /// Capacity of the caches in positions; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub context: u32,
+    /// Bit pattern of the f32 `scale log2(e)`.
+    pub scale_log2_bits: u32,
+}
+
+// SAFETY: repr(C), two u32, five u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for DecodeAttentionArgs {}
+const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 72);
+
+/// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
+/// `[address, address + bytes)` from its L1 and L2 caches and from L3, its
+/// Minions taking contiguous shares of the range. Run once over the weights
+/// after they are uploaded, so that no line left by an earlier process at
+/// the same address can be read in place of the uploaded data.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictArgs {
+    /// [`DECODE_OPERATOR_EVICT`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the region; 64-byte aligned.
+    pub address: u64,
+    /// Bytes of the region.
+    pub bytes: u64,
+}
+
+// SAFETY: repr(C), two u32 and two u64 fields, no padding.
+unsafe impl DeviceArgs for EvictArgs {}
+const _: () = assert!(core::mem::size_of::<EvictArgs>() == 24);
+
+// ---------------------------------------------------------------------------
+// Layouts
+// ---------------------------------------------------------------------------
+
+/// Index of the 32-bit word, and the half within it (`false` for the low
+/// half), that holds element `(row, column)` of an f16 matrix of `cols`
+/// columns in the layout of [`MatvecF16Args`].
+pub const fn f16_matrix_word_index(row: u32, column: u32, cols: u32) -> (u64, bool) {
+    let block = DECODE_BLOCK as u64;
+    let group = row as u64 / block;
+    let within = row as u64 % block;
+    let half = block / 2;
+    let word = (group * cols as u64 + column as u64) * half + within % half;
+    (word, within >= half)
+}
+
+/// Bytes of a `rows x cols` f16 matrix.
+pub const fn f16_matrix_bytes(rows: u32, cols: u32) -> u64 {
+    rows as u64 * cols as u64 * 2
+}
+
+/// Element index, within one layer's key cache, of dimension `dimension` of
+/// the key of head `kv_head` at `position`.
+pub const fn key_cache_index(
+    kv_head: u32,
+    position: u32,
+    dimension: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    let block = DECODE_BLOCK as u64;
+    let head_base = kv_head as u64 * context as u64 * head_dim as u64;
+    let line = (position as u64 / block) * head_dim as u64 + dimension as u64;
+    head_base + line * block + position as u64 % block
+}
+
+/// Element index, within one layer's value cache, of dimension `dimension`
+/// of the value of head `kv_head` at `position`.
+pub const fn value_cache_index(
+    kv_head: u32,
+    position: u32,
+    dimension: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    (kv_head as u64 * context as u64 + position as u64) * head_dim as u64 + dimension as u64
+}
+
+/// Bytes of one layer's key cache, and of its value cache.
+pub const fn kv_cache_bytes(kv_heads: u32, head_dim: u32, context: u32) -> u64 {
+    kv_heads as u64 * head_dim as u64 * context as u64 * 4
+}
+
+/// Index in the rotation table of the cosine for pair `pair` at `position`;
+/// the sine follows it.
+pub const fn rope_table_index(position: u32, pair: u32, rotated_dimensions: u32) -> u64 {
+    (position as u64 * (rotated_dimensions as u64 / 2) + pair as u64) * 2
+}
+
+/// Bytes of the workspace region of one query head of
+/// [`DECODE_OPERATOR_ATTENTION`]: the scaled query (`head_dim` f32) and the
+/// scores of every position (`context` f32).
+pub const fn decode_attention_workspace_bytes_per_head(head_dim: u32, context: u32) -> u64 {
+    (head_dim as u64 + context as u64) * 4
+}
+
+/// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`]: one
+/// [`decode_attention_workspace_bytes_per_head`] region for each query head,
+/// head `h` at offset `h` times that size.
+pub const fn decode_attention_workspace_bytes(
+    query_heads: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    query_heads as u64 * decode_attention_workspace_bytes_per_head(head_dim, context)
+}
+
+/// Shire and Minion that compute query head `query_head` in
+/// [`DECODE_OPERATOR_ATTENTION`].
+///
+/// The query heads of key/value head `k` share its keys and values, so they
+/// are placed together on shire `k % n_shires`, where they are served by
+/// one L2 cache; groups that share a shire occupy consecutive Minions. A
+/// Minion may receive more than one head when a shire holds more than 32.
+///
+/// `kv_heads` and `n_shires` must be nonzero and `query_heads` a multiple of
+/// `kv_heads`.
+pub const fn decode_attention_worker(
+    query_head: u32,
+    query_heads: u32,
+    kv_heads: u32,
+    n_shires: u32,
+) -> (u32, u32) {
+    let group = query_heads / kv_heads;
+    let kv_head = query_head / group;
+    let shire = kv_head % n_shires;
+    let slot = (kv_head / n_shires) * group + query_head % group;
+    (shire, slot % MINIONS_PER_SHIRE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_layout_is_a_bijection_onto_the_words() {
+        let (rows, cols) = (48_u32, 32_u32);
+        let mut seen = vec![[false; 2]; (rows * cols / 2) as usize];
+        for row in 0..rows {
+            for column in 0..cols {
+                let (word, high) = f16_matrix_word_index(row, column, cols);
+                let slot = &mut seen[word as usize][usize::from(high)];
+                assert!(!*slot, "({row}, {column}) collides");
+                *slot = true;
+            }
+        }
+        assert!(seen.iter().all(|halves| halves[0] && halves[1]));
+    }
+
+    #[test]
+    fn matrix_layout_places_a_column_of_a_group_in_one_block() {
+        // Rows 16 g + i (low) and 16 g + 8 + i (high) share word i of the
+        // 32-byte block of column c.
+        let cols = 64;
+        for i in 0..8 {
+            let (low, low_high) = f16_matrix_word_index(32 + i, 5, cols);
+            let (high, high_high) = f16_matrix_word_index(40 + i, 5, cols);
+            assert_eq!(low, high);
+            assert!(!low_high && high_high);
+            assert_eq!(low, (2 * u64::from(cols) + 5) * 8 + u64::from(i));
+        }
+    }
+
+    #[test]
+    fn key_cache_lines_hold_sixteen_positions_of_one_dimension() {
+        let (head_dim, context) = (64, 256);
+        let base = key_cache_index(1, 32, 7, head_dim, context);
+        for lane in 0..16 {
+            assert_eq!(
+                key_cache_index(1, 32 + lane, 7, head_dim, context),
+                base + u64::from(lane)
+            );
+        }
+        assert_eq!(base % 16, 0);
+        assert_eq!(
+            key_cache_index(1, 0, 0, head_dim, context),
+            u64::from(head_dim * context)
+        );
+        assert_eq!(
+            value_cache_index(1, 3, 2, head_dim, context),
+            u64::from((context + 3) * head_dim + 2)
+        );
+    }
+
+    #[test]
+    fn attention_workers_cover_every_head_once_per_shire_and_minion() {
+        for (query_heads, kv_heads, n_shires) in [
+            (14, 2, 32),
+            (32, 8, 32),
+            (32, 8, 3),
+            (64, 64, 1),
+            (14, 2, 1),
+        ] {
+            let group = query_heads / kv_heads;
+            let mut load = std::collections::HashMap::new();
+            for head in 0..query_heads {
+                let (shire, minion) =
+                    decode_attention_worker(head, query_heads, kv_heads, n_shires);
+                assert!(shire < n_shires && minion < MINIONS_PER_SHIRE);
+                assert_eq!(shire, (head / group) % n_shires);
+                *load.entry((shire, minion)).or_insert(0) += 1;
+            }
+            // No Minion holds a second head while another Minion of its
+            // shire is idle, unless the shire holds more than 32 heads.
+            let most = load.values().copied().max().unwrap();
+            let per_shire_max = kv_heads.div_ceil(n_shires) * group;
+            assert!(most <= per_shire_max.div_ceil(MINIONS_PER_SHIRE));
+        }
+    }
+}

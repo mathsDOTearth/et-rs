@@ -1,0 +1,256 @@
+//! Wrappers for the PS and packed-integer instructions that `et_kernel::simd`
+//! does not provide.
+//!
+//! Encodings follow the ET-SoC-1 PRM instruction tables; all but FBC.PS use
+//! the custom-3 opcode 0x7b.
+//!
+//! | Instruction | Format | Fields |
+//! |---|---|---|
+//! | `fbc.ps fd, imm(rs1)` | I | opcode 0x0b, funct3 0: loads 4 bytes and broadcasts them to all eight lanes |
+//! | `fcvt.ps.f16 fd, fs1` | R | funct5 11010, fmt 00 (funct7 104), rs2 01010, funct3 0 |
+//! | `fslli.pi fd, fs1, imm5` | R | funct5 01001, fmt 11 (funct7 39), rs2 = imm5, funct3 1 |
+//! | `fsrli.pi fd, fs1, imm5` | R | funct7 39, rs2 = imm5, funct3 5 |
+//! | `for.pi fd, fs1, fs2` | R | funct5 00000, fmt 11 (funct7 3), funct3 6 |
+//!
+//! A register-number field that carries a constant (the rs2 selector of
+//! FCVT.PS.F16, the shift amount) is written as the FP register of that
+//! number, as `.insn` requires a register operand there.
+//!
+//! # FCVT.PS.F16
+//!
+//! The PRM describes the conversion of "the upper 16 bits" of each 32-bit
+//! element, but its pseudocode converts the low 16 bits, and FCVT.F16.PS
+//! writes its result to the low half. [`replicate_low_pi`] and
+//! [`replicate_high_pi`] copy one half of every lane into both halves, after
+//! which the conversion is correct whichever half it reads. The operator
+//! `DECODE_OPERATOR_CONVERT_F16` establishes the behaviour on hardware.
+//! Subnormal f16 inputs are flushed to zero.
+
+/// Inline assembly that declares every FP register clobbered, as
+/// `et_kernel`'s (unexported) macro of the same name does: values held in
+/// f0..f31 between calls are invisible to the compiler, which must not keep
+/// its own values there.
+macro_rules! fp_asm {
+    ($($body:tt)*) => {
+        core::arch::asm!(
+            $($body)*
+            out("f0") _, out("f1") _, out("f2") _, out("f3") _,
+            out("f4") _, out("f5") _, out("f6") _, out("f7") _,
+            out("f8") _, out("f9") _, out("f10") _, out("f11") _,
+            out("f12") _, out("f13") _, out("f14") _, out("f15") _,
+            out("f16") _, out("f17") _, out("f18") _, out("f19") _,
+            out("f20") _, out("f21") _, out("f22") _, out("f23") _,
+            out("f24") _, out("f25") _, out("f26") _, out("f27") _,
+            out("f28") _, out("f29") _, out("f30") _, out("f31") _,
+        )
+    };
+}
+pub(crate) use fp_asm;
+
+/// Loads the 32-bit value at `address` into all eight lanes of `f{DEST}`
+/// (FBC.PS).
+///
+/// # Safety
+/// `address` must be 4-byte aligned and readable; `f{DEST}` must hold no
+/// live value.
+#[inline(always)]
+pub unsafe fn broadcast_load_ps<const DEST: u8>(address: usize) {
+    const { assert!(DEST < 32, "broadcast_load_ps: FP register above f31") };
+    // SAFETY: the caller guarantees a readable source; FBC.PS writes only
+    // f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f{d}, 0({a})",
+            d = const DEST,
+            a = in(reg) address,
+            options(nostack, preserves_flags),
+        )
+    }
+}
+
+/// `f{DEST} = f16_to_f32(f{SOURCE})` in each lane (FCVT.PS.F16); see the
+/// module documentation for the half that is read.
+///
+/// # Safety
+/// `f{DEST}` must hold no live value other than, possibly, `f{SOURCE}`.
+#[inline(always)]
+pub unsafe fn convert_f16_ps<const DEST: u8, const SOURCE: u8>() {
+    const {
+        assert!(
+            DEST < 32 && SOURCE < 32,
+            "convert_f16_ps: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 0, 104, f{d}, f{s}, f10",
+            d = const DEST,
+            s = const SOURCE,
+            options(nomem, nostack),
+        )
+    }
+}
+
+/// `f{DEST} = f{SOURCE} << 16` in each 32-bit lane (FSLLI.PI).
+///
+/// # Safety
+/// As for [`convert_f16_ps`].
+#[inline(always)]
+pub unsafe fn shift_left_16_pi<const DEST: u8, const SOURCE: u8>() {
+    const {
+        assert!(
+            DEST < 32 && SOURCE < 32,
+            "shift_left_16_pi: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 1, 39, f{d}, f{s}, f16",
+            d = const DEST,
+            s = const SOURCE,
+            options(nomem, nostack, preserves_flags),
+        )
+    }
+}
+
+/// `f{DEST} = f{SOURCE} >> 16` (logical) in each 32-bit lane (FSRLI.PI).
+///
+/// # Safety
+/// As for [`convert_f16_ps`].
+#[inline(always)]
+pub unsafe fn shift_right_16_pi<const DEST: u8, const SOURCE: u8>() {
+    const {
+        assert!(
+            DEST < 32 && SOURCE < 32,
+            "shift_right_16_pi: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 5, 39, f{d}, f{s}, f16",
+            d = const DEST,
+            s = const SOURCE,
+            options(nomem, nostack, preserves_flags),
+        )
+    }
+}
+
+/// `f{DEST} = f{LHS} | f{RHS}` in each 32-bit lane (FOR.PI).
+///
+/// # Safety
+/// As for [`convert_f16_ps`].
+#[inline(always)]
+pub unsafe fn or_pi<const DEST: u8, const LHS: u8, const RHS: u8>() {
+    const {
+        assert!(
+            DEST < 32 && LHS < 32 && RHS < 32,
+            "or_pi: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 6, 3, f{d}, f{a}, f{b}",
+            d = const DEST,
+            a = const LHS,
+            b = const RHS,
+            options(nomem, nostack, preserves_flags),
+        )
+    }
+}
+
+/// Copies the low half of each 32-bit lane of `f{SOURCE}` into both halves
+/// of `f{DEST}`, using `f{TEMPORARY}`.
+///
+/// # Safety
+/// `f{DEST}` and `f{TEMPORARY}` must be distinct, distinct from `f{SOURCE}`,
+/// and hold no live value.
+#[inline(always)]
+pub unsafe fn replicate_low_pi<const DEST: u8, const SOURCE: u8, const TEMPORARY: u8>() {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        shift_left_16_pi::<TEMPORARY, SOURCE>();
+        shift_right_16_pi::<DEST, TEMPORARY>();
+        or_pi::<DEST, DEST, TEMPORARY>();
+    }
+}
+
+/// Copies the high half of each 32-bit lane of `f{SOURCE}` into both halves
+/// of `f{DEST}`, using `f{TEMPORARY}`.
+///
+/// # Safety
+/// As for [`replicate_low_pi`].
+#[inline(always)]
+pub unsafe fn replicate_high_pi<const DEST: u8, const SOURCE: u8, const TEMPORARY: u8>() {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        shift_right_16_pi::<DEST, SOURCE>();
+        shift_left_16_pi::<TEMPORARY, DEST>();
+        or_pi::<DEST, DEST, TEMPORARY>();
+    }
+}
+
+/// `f{DEST} = f{SOURCE}`, through FMAX.PS of the register with itself.
+/// Exact for every value but a signalling NaN, which none of the operators
+/// produce.
+///
+/// # Safety
+/// `f{DEST}` must hold no live value.
+#[inline(always)]
+pub unsafe fn copy_ps<const DEST: u8, const SOURCE: u8>() {
+    // SAFETY: forwarded to the caller.
+    unsafe { et_kernel::simd::fmax_ps::<DEST, SOURCE, SOURCE>() }
+}
+
+/// One 64-byte line, aligned for FSQ2, used to move a register to memory for
+/// a reduction across its lanes.
+#[repr(C, align(64))]
+pub struct LineBuffer(pub [u32; 16]);
+
+impl LineBuffer {
+    /// A zeroed line.
+    pub const fn new() -> Self {
+        Self([0; 16])
+    }
+
+    /// Address of the line.
+    pub fn address(&mut self) -> usize {
+        self.0.as_mut_ptr() as usize
+    }
+}
+
+/// Reduces the eight lanes of `f{SOURCE}` by FADD.PS (`SUM`) or FMAX.PS
+/// (otherwise), leaving the result in every lane of `f{DEST}`; `f{TEMPORARY}`
+/// is overwritten. The lanes are combined in ascending order.
+///
+/// # Safety
+/// The three registers must be distinct, and `f{DEST}` and `f{TEMPORARY}`
+/// hold no live value.
+#[inline(always)]
+pub unsafe fn reduce_lanes_ps<
+    const DEST: u8,
+    const SOURCE: u8,
+    const TEMPORARY: u8,
+    const SUM: bool,
+>(
+    line: &mut LineBuffer,
+) {
+    let address = line.address();
+    // SAFETY: the line is 64-byte aligned and private to this hart; the
+    // register conditions are the caller's.
+    unsafe {
+        et_kernel::simd::store_ps(SOURCE, address);
+        broadcast_load_ps::<DEST>(address);
+        for lane in 1..8 {
+            broadcast_load_ps::<TEMPORARY>(address + 4 * lane);
+            if SUM {
+                et_kernel::simd::fadd_ps::<DEST, DEST, TEMPORARY>();
+            } else {
+                et_kernel::simd::fmax_ps::<DEST, DEST, TEMPORARY>();
+            }
+        }
+    }
+}

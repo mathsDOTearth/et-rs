@@ -1,0 +1,182 @@
+//! Device kernel image: the operators of single-token decoding.
+//!
+//! Kernel images are linked at the fixed base of user DRAM, so only one is
+//! resident at a time; the operators of a decoding step are therefore
+//! compiled into this one image and selected by the first field of their
+//! arguments (`et_llm::abi::DecodeHeader::operator`).
+//!
+//! | Operator | Module | Workers |
+//! |---|---|---|
+//! | `DECODE_OPERATOR_CONVERT_F16` | [`linear`] | all, one output line each in turn |
+//! | `DECODE_OPERATOR_MATVEC_F16` | [`linear`] | all, one row group of 16 each in turn |
+//! | `DECODE_OPERATOR_RMS_NORM` | [`elementwise`] | worker 0 |
+//! | `DECODE_OPERATOR_ROPE_APPEND` | [`rope`] | worker 0 |
+//! | `DECODE_OPERATOR_SWIGLU` | [`elementwise`] | all, one line each in turn |
+//! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one per query head |
+//! | `DECODE_OPERATOR_EVICT` | this module | all, on every shire |
+//!
+//! # Workers
+//!
+//! Only the even hart of each Minion works. Worker `32 s + m` is Minion `m`
+//! of shire `s`; a launch on `n_shires` shires has `32 n_shires` workers.
+//!
+//! # Coherence
+//!
+//! Each operator invalidates the lines of its vector inputs before reading
+//! them and writes back every line it writes, so that operators communicate
+//! through memory whatever shires they run on. Weights are read without
+//! invalidation; `DECODE_OPERATOR_EVICT` clears them from every cache once,
+//! after upload.
+//!
+//! # Floating point and the compiler
+//!
+//! The PS instructions clobber every FP register (see [`isa`]), and values
+//! held in f0..f31 between them are invisible to the compiler. Code that
+//! holds PS values across calls therefore contains no compiled floating
+//! point. The scalar f32 arithmetic of [`rope`] holds no PS state.
+
+#![no_std]
+#![no_main]
+
+mod attention;
+mod elementwise;
+mod isa;
+mod linear;
+mod rope;
+
+use et_abi::{CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE};
+use et_kernel::cache::cache_invalidate;
+use et_kernel::{hart_id, kernel_entry, shire_id};
+use et_llm::abi::{
+    ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader, EvictArgs, MatvecF16Args,
+    RmsNormArgs, RopeAppendArgs, SwigluArgs,
+};
+
+kernel_entry!();
+
+/// Return code for arguments that the host launcher would have rejected.
+pub const STATUS_BAD_ARGUMENTS: i64 = 1;
+/// Return code for an operator code that this image does not implement.
+pub const STATUS_UNKNOWN_OPERATOR: i64 = 2;
+
+/// Bytes of one cache line: sixteen f32.
+pub const LINE: usize = CACHE_LINE;
+/// Byte offset of lanes 8..15 within a line: the second register of a pair.
+pub const HIGH_HALF: usize = 32;
+
+/// The position of this hart among the workers of a launch.
+#[derive(Clone, Copy)]
+pub struct Worker {
+    /// Shire of the worker.
+    pub shire: u32,
+    /// Minion of the worker within its shire.
+    pub minion: u32,
+    /// `32 shire + minion`.
+    pub index: usize,
+    /// Workers in the launch, `32 n_shires`.
+    pub count: usize,
+}
+
+impl Worker {
+    /// Indices `index, index + count, ..` below `items`: the items dealt to
+    /// this worker in turn.
+    pub fn items(&self, items: usize) -> impl Iterator<Item = usize> {
+        (self.index..items).step_by(self.count)
+    }
+}
+
+/// Whether `address` is a nonzero multiple of a cache line.
+pub fn line_aligned(address: u64) -> bool {
+    address != 0 && address.is_multiple_of(LINE as u64)
+}
+
+/// Whether `value` is a nonzero multiple of `DECODE_BLOCK`.
+pub fn whole_lines(value: u32) -> bool {
+    value != 0 && value.is_multiple_of(et_llm::abi::DECODE_BLOCK)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
+    let hart = hart_id();
+    if hart & 1 != 0 {
+        return 0;
+    }
+    // SAFETY: every decoding argument struct begins with a DecodeHeader, and
+    // the firmware staged one of them at args_ptr.
+    let header: &DecodeHeader = unsafe { DecodeHeader::from_ptr(args_ptr as *const u8) };
+    let shire = shire_id();
+    if header.n_shires == 0 {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    if shire >= header.n_shires {
+        return 0;
+    }
+    let minion = (hart & 63) >> 1;
+    let worker = Worker {
+        shire,
+        minion,
+        index: (shire * MINIONS_PER_SHIRE + minion) as usize,
+        count: (header.n_shires * MINIONS_PER_SHIRE) as usize,
+    };
+    let pointer = args_ptr as *const u8;
+
+    // SAFETY (each arm): the operator code identifies the struct that the
+    // host launcher staged.
+    match header.operator {
+        DECODE_OPERATOR_CONVERT_F16 => {
+            linear::convert_f16(unsafe { ConvertF16Args::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_MATVEC_F16 => {
+            linear::matvec_f16(unsafe { MatvecF16Args::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_RMS_NORM => {
+            elementwise::rms_norm(unsafe { RmsNormArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_ROPE_APPEND => {
+            rope::rope_append(unsafe { RopeAppendArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_SWIGLU => {
+            elementwise::swiglu(unsafe { SwigluArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_ATTENTION => {
+            attention::decode_attention(unsafe { DecodeAttentionArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_EVICT => evict(unsafe { EvictArgs::from_ptr(pointer) }, worker),
+        _ => STATUS_UNKNOWN_OPERATOR,
+    }
+}
+
+/// `DECODE_OPERATOR_EVICT`: the 32 Minions of each shire evict contiguous
+/// shares of the region, so that every line leaves each shire's L1 and L2
+/// caches and L3.
+fn evict(args: &EvictArgs, worker: Worker) -> i64 {
+    if !line_aligned(args.address) {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let lines = args.bytes.div_ceil(LINE as u64);
+    let share = lines.div_ceil(u64::from(MINIONS_PER_SHIRE));
+    let first = (u64::from(worker.minion) * share).min(lines);
+    let end = (first + share).min(lines);
+    if end > first {
+        // SAFETY: the range lies within the region named by the host, which
+        // is device memory outside the L2 scratchpad.
+        unsafe {
+            cache_invalidate(
+                (args.address + first * LINE as u64) as usize,
+                ((end - first) * LINE as u64) as usize,
+            );
+        }
+    }
+    0
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    // No unwinding support; spin indefinitely on panic.
+    loop {
+        // SAFETY: WFI has no effect beyond suspending the hart.
+        unsafe { core::arch::asm!("wfi") };
+    }
+}

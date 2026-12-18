@@ -12,6 +12,11 @@
 //! - `attention` (feature `host`, enabled by default): the validating host
 //!   launcher for the fused scaled-dot-product attention kernel
 //!   `attention-rs`.
+//! - `decode` (feature `host`): f16 weight packing, the rotary table and the
+//!   validating launcher of the single-token decoding operators of the
+//!   kernel image `decode-rs` (matrix-vector product, RMS normalisation,
+//!   rotary embedding with key/value cache append, SwiGLU and attention
+//!   over the cache).
 //!
 //! # Use from a kernel crate
 //!
@@ -19,7 +24,7 @@
 //! which leaves only [`abi`] and removes the dependency on `et-rs`:
 //!
 //! ```toml
-//! et-llm-rs = { version = "0.2", default-features = false }
+//! et-llm-rs = { version = "0.3", default-features = false }
 //! ```
 
 #![cfg_attr(not(feature = "host"), no_std)]
@@ -28,3 +33,6 @@ pub mod abi;
 
 #[cfg(feature = "host")]
 pub mod attention;
+
+#[cfg(feature = "host")]
+pub mod decode;

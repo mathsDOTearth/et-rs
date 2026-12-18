@@ -34,6 +34,14 @@ with the host through `et_llm::abi` (`et-llm-rs` with
 | rescaling of the running sum and output | `FMADD.PS` |
 | normalisation | `FRCP.PS`, `FMUL.PS` |
 
+- **`decode-rs`** (`src/bin/decode/`): the operators of a single-token decode
+  step in one image, selected by the operator code at the head of the
+  arguments: f16 matrix-vector product with an optional addend (bias or
+  residual), RMS normalisation, RoPE fused with the KV cache append, SwiGLU,
+  decode attention over an f32 KV cache (one Minion per query head, the heads
+  of a GQA group in one shire), cache eviction of uploaded weights, and an
+  `FCVT.PS.F16` probe. The host launcher is `et_llm::decode::DecodeLauncher`.
+
 ## Build
 
 The crate cross-compiles to `riscv64imac-unknown-none-elf` with the F
@@ -46,7 +54,7 @@ build without the F extension (see "Kernels in your own crate" in the
 ```bash
 rustup target add riscv64imac-unknown-none-elf   # once
 cargo build --release
-# -> target/riscv64imac-unknown-none-elf/release/attention-rs
+# -> target/riscv64imac-unknown-none-elf/release/attention-rs, decode-rs
 ```
 
 Build from inside this directory, so that Cargo finds `.cargo/config.toml`.
@@ -58,6 +66,7 @@ From the repository root, on hardware:
 ```bash
 L=et-llm-k-rs/target/riscv64imac-unknown-none-elf/release
 cargo run --release -p et-llm-rs --example attention -- $L/attention-rs
+cargo run --release -p et-llm-rs --example decode -- $L/decode-rs
 ```
 
 ## Publishing
