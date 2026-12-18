@@ -19,8 +19,9 @@
 //!   0.1.0), pairs (query blocks `p` and `n - 1 - p` in one task, the second
 //!   in descending key order) and split pairs (each pair shared by two tasks
 //!   and combined through L3), with an even and an odd number of query
-//!   blocks; the causal throughput case is run under all three, so that
-//!   their cycle counts compare directly;
+//!   blocks; the causal throughput case is run under all three, and a
+//!   16-block causal case under items and split pairs, so that their cycle
+//!   counts compare directly;
 //! - a non-causal launch with more items than Minions;
 //! - the effect of K/V sharing within a shire: a non-causal launch with one
 //!   query block per head, so that each Minion streams its own K and V, with
@@ -136,6 +137,15 @@ fn cases(n_shires: u32) -> Vec<Case> {
         sharp,
         case("head_dim 128", (4, 128, 256, 128), false, RowMajor),
         case("throughput, causal", (32, 512, 512, 64), true, RowMajor),
+        // Sixteen query blocks, between the two causal sizes above, to
+        // locate the length at which split pairs overtakes items.
+        case("causal 256", (16, 256, 256, 64), true, RowMajor),
+        scheduled_case(
+            "causal 256, items",
+            (16, 256, 256, 64),
+            RowMajor,
+            Schedule::Items,
+        ),
         scheduled_case(
             "throughput, causal, items",
             (32, 512, 512, 64),

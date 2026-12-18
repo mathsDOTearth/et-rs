@@ -185,10 +185,31 @@ Pairs equalise the tasks but halve their number, so on 32 shires they leave
 half the Minions idle and gain nothing; they help when there are more items
 than Minions. Split pairs give every query block a Minion and shorten the
 critical path to about `n / 2 + 1` key blocks, at the cost of one combination
-per divided query block. From the 0.1.0 cost model (about 36,000 cycles per
-key block at `head_dim` 64, 80,000 fixed, and about 30,000 for a combination
-through L3) the causal throughput case should take about 0.72 million cycles
-under split pairs, against 1.23 million; the hardware measurement is pending.
+per divided query block. On aifoundry3 (32 shires, 2026-12-18) the causal
+32-head 512 x 512 case took, in one run of the example:
+
+| Schedule | Critical path | Cycles | Relative to items |
+|---|---|---|---|
+| items | 32 | 1,342,908 | 1.00 |
+| pairs | 33 | 1,219,601 | 1.10 |
+| split pairs | 17 | 1,039,464 | 1.29 |
+
+Items took 1,227,663 to 1,287,691 cycles in earlier runs, so run-to-run
+variation is several per cent; against the fastest of those, split pairs is
+1.18 times faster. The gain falls short of the critical path. With about
+80,000 cycles fixed and 30,000 for the combination, a key-block step costs
+about 55,000 cycles under split pairs, against 35,000 to 40,000 under items,
+pairs and the non-causal case. Split pairs is the only schedule in which all
+32 Minions of a shire are active while two distinct key blocks are read in
+each step; pairs reads two blocks with 16 Minions, and the non-causal case
+one block with 32, and neither slows. The resource that saturates is not yet
+identified.
+
+For small causal launches split pairs loses: 8 heads of 128 queries took
+419,318 cycles under split pairs (critical path 5) and 383,486 under items
+(path 8), the extra query preparation and the combination outweighing the
+three key blocks saved. Pairs took 518,660 there, its 32 tasks giving each
+shire a single Minion and so no sharing at all.
 
 Unless `AttentionShape::schedule` fixes one,
 `AttentionShape::resolved_schedule` chooses: items without causal masking;
@@ -334,8 +355,9 @@ itself and returns a non-zero status if they fail.
 
 The figures below are those of 0.1.0, on aifoundry3 (600 MHz, 32 shires,
 2026-12-18); every case of the example passed. Under 0.2.0 the non-causal
-cases run as before, and the causal cases move to the split-pairs schedule;
-their measurement on the hardware is pending.
+cases run as before (the 0.2.0 run gave 1,242,570 cycles for the non-causal
+throughput case), and the causal cases move to the split-pairs schedule (see
+[Lockstep schedules](#lockstep-schedules)).
 FLOP counts are those executed: `4 * seq_q * seq_kv * head_dim` per head, and
 for the causal cases only the key blocks visited. Device rates are derived from
 the kernel's cycle count; wall rates include the launch.

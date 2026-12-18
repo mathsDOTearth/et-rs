@@ -35,7 +35,9 @@ together.
     flag; the other merges it (`m' = max(m, m_c)`, rescaling both sides by
     `2^(m - m')` and `2^(m_c - m')`) and writes the output. Publishers never
     wait, so no wait is circular. On 32 shires the critical path of the
-    causal 32-head 512 x 512 case falls from 32 key blocks to 17. A flag
+    causal 32-head 512 x 512 case falls from 32 key blocks to 17, and on
+    aifoundry3 its time from 1,342,908 cycles (items, same run) to
+    1,039,464, 1.29 times faster; pairs took 1,219,601. A flag
     that does not arrive within 2^31 cycles makes the query block's output
     NaN, and the kernel returns status 2.
 - **`et-llm-rs`**: `AttentionArgs` gains `schedule` and `epoch` (80 bytes);
