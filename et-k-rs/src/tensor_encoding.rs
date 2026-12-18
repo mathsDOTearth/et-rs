@@ -149,6 +149,22 @@ pub const fn tensor_load_interleave16_xs(addr: usize, start: u8, rows: u8) -> u6
         | (rows as u64 & 0xF)
 }
 
+/// Returns the xs value of a TensorLoadTranspose32 (CSR 0x83F).
+///
+/// Layout (PRM, "Tensor load from memory and transpose"): 63 MSK = 0,
+/// 62 COOP = 0, 61:59 = 111 (Transpose32), 58:53 START, 52 = 0, 51:48
+/// reserved, 47:6 ADDR, 5:4 reserved, 3:0 ROWS. Sixteen memory rows of
+/// `4 * ROWS + 4` bytes are read and their transpose is written to scratchpad
+/// lines `START..=START + ROWS`.
+#[must_use]
+#[inline]
+pub const fn tensor_load_transpose32_xs(addr: usize, start: u8, rows: u8) -> u64 {
+    (0b111_u64 << 59)
+        | ((start as u64 & 0x3F) << 53)
+        | (addr as u64 & ADDR_FIELD_47_6)
+        | (rows as u64 & 0xF)
+}
+
 /// Returns the xs value of a TensorLoadB (CSR 0x83F) into the TenB register
 /// file.
 ///
@@ -512,6 +528,27 @@ mod tests {
         assert_eq!(field(xs, 4, 4), 0, "reserved");
         assert_eq!(field(xs, 3, 0), 7, "ROWS");
         assert_only_fields(xs, &[(61, 59), (58, 53), (47, 5), (3, 0)]);
+    }
+
+    #[test]
+    fn tensor_load_transpose32_fields() {
+        let xs = tensor_load_transpose32_xs(ADDR, 16, 15);
+        assert_eq!(field(xs, 63, 62), 0, "MSK, COOP");
+        assert_eq!(field(xs, 61, 59), 0b111, "Transpose32 variant");
+        assert_eq!(field(xs, 58, 53), 16, "START");
+        assert_eq!(field(xs, 52, 52), 0, "variant bit 52");
+        assert_eq!(field(xs, 47, 6) << 6, ADDR as u64, "ADDR");
+        assert_eq!(field(xs, 3, 0), 15, "ROWS");
+        assert_only_fields(xs, &[(61, 59), (58, 53), (47, 6), (3, 0)]);
+    }
+
+    #[test]
+    fn tensor_load_transpose32_masks_out_of_range_arguments() {
+        let xs = tensor_load_transpose32_xs(ADDR | 0x3F | (0xFF << 48), 0xFF, 0xFF);
+        assert_eq!(field(xs, 61, 59), 0b111);
+        assert_eq!(field(xs, 58, 53), 0x3F);
+        assert_eq!(field(xs, 3, 0), 0xF);
+        assert_only_fields(xs, &[(61, 59), (58, 53), (47, 6), (3, 0)]);
     }
 
     #[test]

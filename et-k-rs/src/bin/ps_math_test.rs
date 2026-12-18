@@ -1,11 +1,14 @@
-//! PS transcendental accuracy kernel for the ET-SoC-1.
+//! PS arithmetic and transcendental accuracy kernel for the ET-SoC-1.
 //!
-//! Applies one of the native PS transcendental instructions to an input array
-//! of `f32`, so that the host can measure the error of every lane against a
-//! reference:
+//! Applies one PS instruction to an input array of `f32`, so that the host
+//! can compare every lane against a reference:
 //!
 //! - `FEXP.PS` (2^x), `FLOG.PS` (log2 x) and `FRCP.PS` (1/x), all R-type with
-//!   opcode 0x7b, funct7 0x2c and the function selected by rs2 (4, 3 and 7);
+//!   opcode 0x7b, funct7 0x2c and the function selected by rs2 (4, 3 and 7),
+//!   applied to each of the two registers of a unit;
+//! - `FADD.PS`, `FSUB.PS`, `FMUL.PS`, `FMAX.PS`, `FMIN.PS` and `FMADD.PS`,
+//!   applied to the register pair of a unit (`a` in f0, `b` in f1) in both
+//!   operand orders, results in f2 and f3 (see `et_abi::PS_MATH_OP_ADD`);
 //! - a copy operation with no arithmetic, which verifies the `FLQ2` (load)
 //!   and `FSQ2` (store) paths bit-exactly before the arithmetic results are
 //!   trusted.
@@ -24,11 +27,15 @@
 #![no_main]
 
 use et_abi::{
-    CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE, PS_MATH_OP_EXP2, PS_MATH_OP_LOG2,
-    PS_MATH_OP_RECIPROCAL, PsMathTestArgs,
+    CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE, PS_MATH_OP_ADD, PS_MATH_OP_EXP2, PS_MATH_OP_LOG2,
+    PS_MATH_OP_MAXIMUM, PS_MATH_OP_MINIMUM, PS_MATH_OP_MULTIPLY, PS_MATH_OP_MULTIPLY_ADD,
+    PS_MATH_OP_RECIPROCAL, PS_MATH_OP_SUBTRACT, PsMathTestArgs,
 };
 use et_kernel::cache::{cache_invalidate, cache_writeback};
-use et_kernel::simd::{fexp_ps, flog_ps, frcp_ps, load_ps, store_ps};
+use et_kernel::simd::{
+    fadd_ps, fexp_ps, flog_ps, fmadd_ps, fmax_ps, fmin_ps, fmul_ps, frcp_ps, fsub_ps, load_ps,
+    store_ps,
+};
 use et_kernel::{hart_id, kernel_entry, shire_id};
 
 kernel_entry!();
@@ -72,25 +79,61 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
             cache_invalidate(source, CACHE_LINE);
             load_ps(0, source);
             load_ps(1, source + PS_BYTES);
-            match args.operation {
+            // Unary operations act in place on f0 and f1; binary and ternary
+            // operations leave f0 (a) and f1 (b) intact and write f2 and f3.
+            let result_registers: (u8, u8) = match args.operation {
                 PS_MATH_OP_EXP2 => {
                     fexp_ps(0);
                     fexp_ps(1);
+                    (0, 1)
                 }
                 PS_MATH_OP_LOG2 => {
                     flog_ps(0);
                     flog_ps(1);
+                    (0, 1)
                 }
                 PS_MATH_OP_RECIPROCAL => {
                     frcp_ps(0);
                     frcp_ps(1);
+                    (0, 1)
+                }
+                PS_MATH_OP_ADD => {
+                    fadd_ps::<2, 0, 1>();
+                    fadd_ps::<3, 1, 0>();
+                    (2, 3)
+                }
+                PS_MATH_OP_SUBTRACT => {
+                    fsub_ps::<2, 0, 1>();
+                    fsub_ps::<3, 1, 0>();
+                    (2, 3)
+                }
+                PS_MATH_OP_MULTIPLY => {
+                    fmul_ps::<2, 0, 1>();
+                    fmul_ps::<3, 1, 0>();
+                    (2, 3)
+                }
+                PS_MATH_OP_MAXIMUM => {
+                    fmax_ps::<2, 0, 1>();
+                    fmax_ps::<3, 1, 0>();
+                    (2, 3)
+                }
+                PS_MATH_OP_MINIMUM => {
+                    fmin_ps::<2, 0, 1>();
+                    fmin_ps::<3, 1, 0>();
+                    (2, 3)
+                }
+                PS_MATH_OP_MULTIPLY_ADD => {
+                    // a * a + b, then b * b + a.
+                    fmadd_ps::<2, 0, 0, 1>();
+                    fmadd_ps::<3, 1, 1, 0>();
+                    (2, 3)
                 }
                 // PS_MATH_OP_COPY; an unrecognised operation also copies,
                 // which the host's per-operation checks then report.
-                _ => {}
-            }
-            store_ps(0, destination);
-            store_ps(1, destination + PS_BYTES);
+                _ => (0, 1),
+            };
+            store_ps(result_registers.0, destination);
+            store_ps(result_registers.1, destination + PS_BYTES);
             cache_writeback(destination, CACHE_LINE);
         }
         unit += n_minions;

@@ -16,6 +16,10 @@ rust-version = "1.98"
 # `et_soc1`: hart identity, trace write, fence, SCP addressing, and the `Grid`
 # data-parallel partitioning abstraction.
 build = "build.rs"
+# Declares the build-script metadata namespace, not a native library: a kernel
+# crate that depends on et-k-rs reads `DEP_ET_KERNEL_LINK_LD` (the linker script)
+# and `DEP_ET_KERNEL_FP_REGISTERS` in its own build script (see README).
+links = "et_kernel"
 
 [lib]
 name = "et_kernel"
@@ -75,9 +79,9 @@ path = "src/bin/tensor_ext_test.rs"
 name = "simd-test-rs"
 path = "src/bin/simd_test.rs"
 
-# PS transcendental accuracy: applies FEXP.PS, FLOG.PS or FRCP.PS (or a plain
-# FLQ2/FSQ2 copy) to an input array; the host `ps_math_test` example measures
-# the error of every lane.
+# PS arithmetic and transcendental accuracy: applies FEXP.PS, FLOG.PS, FRCP.PS,
+# FADD.PS, FSUB.PS, FMUL.PS, FMAX.PS, FMIN.PS or FMADD.PS (or a plain FLQ2/FSQ2
+# copy) to an input array; the host `ps_math_test` example checks every lane.
 [[bin]]
 name = "ps-math-test-rs"
 path = "src/bin/ps_math_test.rs"

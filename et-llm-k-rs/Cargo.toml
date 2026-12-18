@@ -1,0 +1,38 @@
+[package]
+name = "et-llm-k-rs"
+version = "0.1.0"
+authors = ["R Neale mathsDOTearth"]
+edition = "2024"
+description = "Transformer (LLM) operator kernels for the Esperanto ET-SoC-1, in no_std Rust"
+license = "Apache-2.0"
+repository = "https://github.com/mathsDOTearth/et-rs"
+readme = "README.md"
+keywords = ["esperanto", "et-soc-1", "attention", "riscv", "no-std"]
+categories = ["no-std", "hardware-support", "embedded"]
+rust-version = "1.98"
+# The linker script comes from et-k-rs through `DEP_ET_KERNEL_LINK_LD`.
+build = "build.rs"
+
+[dependencies]
+et-abi = { path = "../et-abi", version = "0.7.0" }
+et-k-rs = { path = "../et-k-rs", version = "0.7.0" }
+# The launch-argument structs only: no host launchers and no et-rs.
+et-llm-rs = { path = "../et-llm-rs", version = "0.1.0", default-features = false }
+
+# Fused scaled-dot-product attention with an online softmax: TensorFMA32 for
+# Q K^T and P V, PS vector arithmetic for the softmax. Host launcher:
+# `et_llm::attention::attention`; host test: the et-llm-rs `attention` example.
+[[bin]]
+name = "attention-rs"
+path = "src/bin/attention.rs"
+
+# As et-k-rs: a freestanding image with no unwinding, statically linked at the
+# fixed U-mode entry address.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = false
+
+[profile.dev]
+panic = "abort"

@@ -4,7 +4,8 @@ A compute kernel is a freestanding `no_std` RISC-V binary that links against the
 `et_kernel` library. The demo kernels in `et-k-rs/src/bin/` (`hello-rs`,
 `spsc-rs`, `reduce-rs`, `sgemm-rs`, `cache-test-rs`, `tensor-ext-test`,
 `simd-test-rs`, `ps-math-test-rs`, `channel-bench-rs`, `null-rs`) are worked
-examples; this page covers what every kernel needs.
+examples, as is `attention-rs` in the separate `et-llm-k-rs` crate; this page
+covers what every kernel needs.
 
 ## Build configuration
 
@@ -23,6 +24,31 @@ rustflags = [
 ```
 
 `build.rs` passes the linker script (`-T link.ld`) as an absolute path.
+
+### Kernels in another crate
+
+A kernel crate that depends on `et-k-rs`, rather than living in its
+`src/bin/`, does not inherit that link argument: Cargo applies
+`cargo:rustc-link-arg` only to the binaries of the package whose build script
+emits it. `et-k-rs` therefore declares `links = "et_kernel"` and publishes, for
+a riscv64 target, two build-script metadata values that Cargo passes to the
+build script of every direct dependent:
+
+- `DEP_ET_KERNEL_LINK_LD`: the absolute path of the staged `link.ld`;
+- `DEP_ET_KERNEL_FP_REGISTERS`: `1` when the F extension is enabled and
+  `et_kernel::simd` is therefore compiled, otherwise `0`.
+
+The dependent's `build.rs` forwards the first to its own binaries:
+
+```rust,ignore
+let link_ld = std::env::var("DEP_ET_KERNEL_LINK_LD").expect("et-k-rs 0.7.0 or later is required");
+println!("cargo:rustc-link-arg-bins=-T{link_ld}");
+```
+
+It also needs its own copy of the `.cargo/config.toml` above and
+`panic = "abort"` in both profiles. `et-llm-k-rs` (see
+[Fused attention](fused-attention.md)) is built this way; its entry point is
+the same 0x8005801000 as that of the kernels in `et-k-rs`.
 
 The ET-Minion implements RV64IMAC plus F, with the FP registers widened to 256
 bits for the PS SIMD extension; it has no D extension. `riscv64gc` must not be
@@ -172,6 +198,10 @@ as a vector of eight f32 lanes.
 | `fexp_ps(register)` | `FEXP.PS` | In place, `2^x` per lane. |
 | `flog_ps(register)` | `FLOG.PS` | In place, `log2 x` per lane. |
 | `frcp_ps(register)` | `FRCP.PS` | In place, `1/x` per lane. |
+| `fadd_ps::<D, L, R>()` | `FADD.PS` | `f[D] = f[L] + f[R]` per lane; `fsub_ps` and `fmul_ps` likewise. |
+| `fmax_ps::<D, L, R>()` | `FMAX.PS` | maximumNumber per lane; `fmin_ps` gives minimumNumber. |
+| `fmadd_ps::<D, F1, F2, A>()` | `FMADD.PS` | `f[D] = f[F1] * f[F2] + f[A]` per lane, rounded once. |
+| `load_c_tile(addr)` / `store_c_tile(addr)` | `FLQ2` / `FSQ2` x 32 | Moves a whole 16 x 16 C tile (1024 B) between f0..f31 and memory. |
 
 `FEXP.PS`, `FLOG.PS` and `FRCP.PS` execute natively. The PRM states 1 ULP
 with round-towards-zero; measured on aifoundry3, the maximum errors are 1.31,
@@ -182,6 +212,17 @@ log2(e) first. `FDIV.PS`, `FSQRT.PS`, `FRSQ.PS` and `FSIN.PS` are deliberately
 not wrapped: they trap to M-mode emulation and cost far more than a native
 instruction. The `ps-math-test-rs` kernel with the `ps_math_test` example
 measures the error of every lane on hardware.
+
+The arithmetic wrappers take their register numbers as const generics, checked
+at compile time, so that each call compiles to a single instruction with the
+registers in its encoding; all use round to nearest, ties to even. They follow
+IEEE 754 except that subnormal operands are read as zero and a result smaller
+in magnitude than the least normal (before rounding) is flushed to zero of the
+same sign. `FMAX.PS` and `FMIN.PS` return the other operand when one is a NaN
+and order -0 below +0. `ps_math_test` checks every lane of each against a host
+reference bit-exactly. Together with `load_c_tile` and `store_c_tile` they
+allow a tile produced by `tensor_fma32` to be post-processed in registers, for
+example the online softmax of the fused attention kernel.
 
 The typical pattern for scaling a row of a C tile by alpha:
 

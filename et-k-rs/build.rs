@@ -12,6 +12,17 @@
 // F extension. `cfg(target_feature = "f")` cannot serve: the RISC-V `f` and `d`
 // target features are unstable, and stable rustc never exposes them to `cfg`,
 // even where they are enabled.
+//
+// `rustc-link-arg` applies only to this package's own binaries, so a kernel
+// crate that depends on et-k-rs cannot inherit the linker script. The package
+// therefore declares `links = "et_kernel"` and publishes two metadata values,
+// which cargo passes to the build script of every direct dependent:
+//
+// - `DEP_ET_KERNEL_LINK_LD`: absolute path of the staged linker script;
+// - `DEP_ET_KERNEL_FP_REGISTERS`: `1` when `cfg(et_fp_registers)` is set (and
+//   hence `et_kernel::simd` exists), otherwise `0`.
+//
+// Both are emitted only for a riscv64 target.
 use std::path::Path;
 
 fn main() {
@@ -24,9 +35,11 @@ fn main() {
         return;
     }
 
-    if target_has_fp_registers() {
+    let fp_registers = target_has_fp_registers();
+    if fp_registers {
         println!("cargo:rustc-cfg=et_fp_registers");
     }
+    println!("cargo::metadata=fp_registers={}", u8::from(fp_registers));
 
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set by cargo");
@@ -37,6 +50,7 @@ fn main() {
     std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("failed to copy link.ld to OUT_DIR: {e}"));
 
     println!("cargo:rustc-link-arg=-T{}", dst.display());
+    println!("cargo::metadata=link_ld={}", dst.display());
 }
 
 /// Whether the RISC-V target includes the F extension: either the triple's ISA

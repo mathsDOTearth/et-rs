@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0/). The three crates
 (`et-abi`, `et-rs`, `et-k-rs`) are released together and share a version.
+The optional `et-llm-rs` and `et-llm-k-rs` crates have their own version and
+are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 
 ## [Unreleased]
 
@@ -17,8 +19,10 @@ way that Cargo treats as incompatible:
 - **`et-k-rs`**: `cache::CacheDest` is now defined in `cache_encoding` and
   re-exported from `cache`; paths through `cache` are unchanged.
 
-The fused attention kernel, cooperative tensor loads and the convolution
-CSRs, previously planned for 0.7.0, move to 0.8.0.
+The fused attention kernel planned for 0.7.0 ships alongside it as the first
+release (0.1.0) of the new `et-llm-rs` and `et-llm-k-rs` crates, which depend
+on this SDK but are not depended on by it. Cooperative tensor loads and the
+convolution CSRs move to 0.8.0.
 
 ### Added
 
@@ -40,6 +44,35 @@ CSRs, previously planned for 0.7.0, move to 0.8.0.
   limit. On aifoundry3 the PRM's 1 ULP bound held only for `FRCP.PS`
   (0.998 ULP); `FEXP.PS` reached 1.31 ULP and `FLOG.PS` 2.38 ULP. The limits
   are 1.5, 2.5 and 1.0 ULP, and lanes above 1 ULP are reported separately.
+- **`et-k-rs`**: `simd::fadd_ps`, `fsub_ps`, `fmul_ps`, `fmax_ps`, `fmin_ps`
+  and `fmadd_ps`, which take their register numbers as const generic
+  parameters and compile to a single PS instruction each, and
+  `simd::load_c_tile`/`store_c_tile`, which move the 16-row TensorFMA32 result
+  (`C_TILE_BYTES`, 1 KiB) between f0..f31 and memory. `FDIV.PS` is not
+  wrapped, since it traps to M-mode emulation.
+- **`et-k-rs`**: `tensor::tensor_load_transpose32` and its encoding
+  `tensor_encoding::tensor_load_transpose32_xs` (TensorLoad transform
+  `0b111`): reads `rows + 1` fp32 values from each of sixteen memory rows and
+  writes element `j` of every row to line `start + j`.
+- **`et-k-rs`**: `ps-math-test-rs` also applies the PS arithmetic
+  instructions, selected by the new `et-abi` codes `PS_MATH_OP_ADD`,
+  `_SUBTRACT`, `_MULTIPLY`, `_MAXIMUM`, `_MINIMUM` and `_MULTIPLY_ADD` (4 to
+  9). Each unit holds eight operand pairs; both operand orders are computed,
+  and `FMADD.PS` computes `a * a + b` and `b * b + a`.
+- **Examples**: `ps_math_test` checks the six arithmetic operations bit-exactly
+  against a host model of the PRM semantics (round to nearest even, subnormal
+  operands read as signed zero, results below 2^-126 before rounding flushed to
+  signed zero, `FMAX`/`FMIN` as maximumNumber/minimumNumber with -0 < +0),
+  over every ordered pair of special values and 2^20 sampled pairs weighted
+  towards cancellation, nearby exponents and the underflow threshold. Any NaN
+  is accepted where a NaN is expected, and it reports the NaN patterns
+  observed. Host unit tests of the model run with
+  `cargo test -p et-rs --example ps_math_test`.
+- **`et-k-rs`**: `links = "et_kernel"`, with build-script metadata giving the
+  kernel linker script and whether FP registers are enabled. A kernel crate
+  outside this repository that depends on `et-k-rs` reads them as
+  `DEP_ET_KERNEL_LINK_LD` and `DEP_ET_KERNEL_FP_REGISTERS` in its own
+  `build.rs`; the README and the guide describe the set-up.
 - **`et-k-rs`**: `channel-bench-rs`, and in `et-abi` its `ChannelBenchArgs`
   with the buffer and results layout constants and `CHANNEL_STATUS_*` codes:
   a ping-pong between the primary harts of two Minions through device memory.

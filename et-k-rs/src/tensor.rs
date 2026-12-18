@@ -44,8 +44,8 @@ use core::arch::asm;
 // re-exported here so that kernels name every tensor item through this module.
 pub use crate::tensor_encoding::{
     ReduceFunct, TensorEvent, fma16a32_xs, fma32_xs, ima8a32_xs, load_stride_operand,
-    tensor_load_b_xs, tensor_load_interleave16_xs, tensor_load_l2_xs, tensor_load_xs,
-    tensor_recv_xs, tensor_send_xs, tensor_store_from_scp_xs, tensor_store_xs,
+    tensor_load_b_xs, tensor_load_interleave16_xs, tensor_load_l2_xs, tensor_load_transpose32_xs,
+    tensor_load_xs, tensor_recv_xs, tensor_send_xs, tensor_store_from_scp_xs, tensor_store_xs,
 };
 
 // ---------------------------------------------------------------------------
@@ -318,6 +318,54 @@ pub unsafe fn tensor_load_interleave16(addr: usize, start: u8, rows: u8, id: boo
         "tensor_load_interleave16: addr must be 32-byte aligned"
     );
     let xs = tensor_load_interleave16_xs(addr, start, rows);
+    unsafe {
+        asm!(
+            "mv t6, {stride}",
+            concat!("csrrw x0, ", stringify!(0x83F), ", {xs}"),
+            stride = in(reg) load_stride_operand(stride, id),
+            xs     = in(reg) xs,
+            out("x31") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Initiate an asynchronous TensorLoadTranspose32 from memory into the L1
+/// scratchpad.
+///
+/// Reads 16 memory rows of `4 * rows + 4` bytes (that is, `rows + 1` f32
+/// elements each), row `r` from `addr + r * stride`, and writes their
+/// transpose to scratchpad lines `start..=start + rows`: element `c` of line
+/// `start + j` is element `j` of memory row `c` (PRM, "Tensor load from memory
+/// and transpose"). With `rows = 15` a 16 x 16 f32 block is transposed
+/// whole. Like every TensorLoad, it reads memory bypassing the L1 data cache.
+///
+/// The transposed lines serve as the A operand of [`tensor_fma32`]
+/// (`astart = start`) or as its B operand (`tenb = false`, `bstart = start`),
+/// which avoids a transposition pass in memory when an operand is stored in
+/// the opposite orientation.
+///
+/// # Parameters
+/// - `addr`: 64-byte aligned virtual address of the first memory row.
+/// - `start`: L1 scratchpad starting line index (0..=47).
+/// - `rows`: number of scratchpad lines to write minus one (ROWS field,
+///   0..=15).
+/// - `id`: selects the TensorWait event (false = `Load0`, true = `Load1`).
+/// - `stride`: distance in bytes between memory rows (64-byte aligned);
+///   placed in x31.
+///
+/// Not verified in isolation; exercised on hardware by the `attention-rs`
+/// kernel when `AttentionArgs::v_layout` is `ATTENTION_V_ROW_MAJOR`.
+///
+/// # Safety
+/// Same constraints as [`tensor_load`]; 16 rows of `stride` bytes are read.
+#[inline(always)]
+pub unsafe fn tensor_load_transpose32(addr: usize, start: u8, rows: u8, id: bool, stride: u64) {
+    debug_assert!(
+        addr.is_multiple_of(64),
+        "tensor_load_transpose32: addr must be 64-byte aligned"
+    );
+    let xs = tensor_load_transpose32_xs(addr, start, rows);
     unsafe {
         asm!(
             "mv t6, {stride}",

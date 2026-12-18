@@ -1,0 +1,19 @@
+# Cross-compile for the ET-SoC-1 compute harts, exactly as et-k-rs does (see
+# et-k-rs/.cargo/config.toml for the reasoning). The kernel is linked at a fixed
+# high U-mode address, so the medany code model is required; the linker script
+# is supplied by build.rs from et-k-rs.
+#
+# The ET-Minion implements RV64IMAC plus the single-precision F extension, with
+# no D extension, so the target is `riscv64imac` with `+f` rather than
+# `riscv64gc`, whose LP64D ABI would save fs0-fs11 with `fsd`, an illegal
+# instruction on every hart.
+[build]
+target = "riscv64imac-unknown-none-elf"
+
+[target.riscv64imac-unknown-none-elf]
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=static",
+    # Reported by rustc as an unstable target feature; the warning is cosmetic.
+    "-C", "target-feature=+f",
+]

@@ -19,7 +19,7 @@ ILLEGAL INSTRUCTION exception):
 | `CSR_TENSOR_ERROR` | `tensor_error` | `0x808` | latched co-processor error flags (`#[must_use]`) |
 | `CSR_TENSOR_MASK` | `tensor_mask` | `0x805` | per-row FMA enable bits |
 | `CSR_TENSOR_STORE` | `tensor_store` | `0x87F` | store from FP registers (bit 48=0) or scratchpad (bit 48=1) |
-| `CSR_TENSOR_LOAD` | `tensor_load` | `0x83F` | load to scratchpad (bit 52=0) or TenB register file (bit 52=1) |
+| `CSR_TENSOR_LOAD` | `tensor_load` | `0x83F` | load to scratchpad (bit 52=0) or TenB register file (bit 52=1); the transform field selects the plain, interleaved fp16 (`tensor_load_interleave16`) or transposed fp32 (`tensor_load_transpose32`) layout |
 | `CSR_TENSOR_LOAD_L2` | `tensor_load_l2` | `0x85F` | copy from memory into L2 scratchpad lines |
 
 All constants are defined in `et_kernel::tensor` and marked `pub`.
@@ -229,7 +229,7 @@ so no separate `mv` is needed at the call site.
 
 The `xs` operand of every tensor instruction is built by a `const fn` in
 `et_kernel::tensor_encoding` (`tensor_load_xs`, `tensor_load_interleave16_xs`,
-`tensor_load_b_xs`, `tensor_load_l2_xs`, `tensor_store_xs`,
+`tensor_load_transpose32_xs`, `tensor_load_b_xs`, `tensor_load_l2_xs`, `tensor_store_xs`,
 `tensor_store_from_scp_xs`, `tensor_send_xs`, `tensor_recv_xs`, `fma32_xs`,
 `fma16a32_xs`, `ima8a32_xs`), and the `x31` value by `load_stride_operand`.
 The module contains no inline assembly and is compiled for every target, so

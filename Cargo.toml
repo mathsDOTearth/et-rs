@@ -1,15 +1,18 @@
-# Virtual workspace root for the three crates that publish independently to
+# Virtual workspace root. The SDK is three crates that publish independently to
 # crates.io:
 #   * et-abi  -- shared host/device ABI (no_std, no deps)
 #   * et-rs   -- the host driver (lib `et_soc1`)
 #   * et-k-rs -- device-side kernel-authoring library (lib `et_kernel`)
+# and above it, a transformer-operator layer that the SDK does not depend on:
+#   * et-llm-rs   -- LLM operator ABI and host launchers (lib `et_llm`)
+#   * et-llm-k-rs -- LLM operator kernels, built with et-k-rs
 #
-# et-rs and et-abi are host crates and form this workspace; `default-members`
-# makes bare cargo commands (build/test/run --example) operate on et-rs. et-k-rs
-# cross-compiles to riscv64imac (+f) with its own target config, so it is excluded and
-# built/published from its own directory. Both et-rs and et-k-rs depend on et-abi.
+# The host crates form this workspace; `default-members` makes bare cargo
+# commands (build/test/run --example) operate on et-rs. The kernel crates
+# cross-compile to riscv64imac (+f) with their own target configuration, so they
+# are excluded and built/published from their own directories.
 [workspace]
 resolver = "2"
-members = ["et-abi", "et-rs"]
-exclude = ["et-k-rs"]
+members = ["et-abi", "et-rs", "et-llm-rs"]
+exclude = ["et-k-rs", "et-llm-k-rs"]
 default-members = ["et-rs"]

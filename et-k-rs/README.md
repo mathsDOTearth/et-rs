@@ -43,8 +43,10 @@ host example of the same name (see the `et-rs` README):
   `cache_writeback`, `cache_invalidate` or `cache_flush`; also the payload of
   the `double_buffer` example.
 - **`simd-test-rs`**: PS SIMD broadcast and multiply on every Minion.
-- **`ps-math-test-rs`**: applies `FEXP.PS`, `FLOG.PS`, `FRCP.PS` or a plain
-  `FLQ2`/`FSQ2` copy to an input array, for error measurement on the host.
+- **`ps-math-test-rs`**: applies `FEXP.PS`, `FLOG.PS`, `FRCP.PS`, `FADD.PS`,
+  `FSUB.PS`, `FMUL.PS`, `FMAX.PS`, `FMIN.PS`, `FMADD.PS` or a plain
+  `FLQ2`/`FSQ2` copy to an input array, for error measurement and bit-exact
+  checking on the host.
 - **`tensor-ext-test`**: FMA16A32, IMA8A32, TensorStoreFromScp,
   TensorLoadL2Scp and TensorLoadInterleave16 on every Minion.
 - **`channel-bench-rs`**: a ping-pong between two Minions through device
@@ -63,6 +65,7 @@ typed, inline-asm wrappers for each instruction:
 | `tensor_load` | `0x83F` | Async load from DRAM into L1 scratchpad (ID=0 or ID=1). |
 | `tensor_load_b` | `0x83F` | Async load from DRAM into the TenB register file (bit 52 set). |
 | `tensor_load_interleave16` | `0x83F` | Async load of fp16 B data into the L1 scratchpad in the layout `tensor_fma16a32` expects (32-byte-aligned address). |
+| `tensor_load_transpose32` | `0x83F` | Async load of sixteen memory rows of `rows + 1` fp32 values, transposed into L1 scratchpad lines: line `start + j` receives element `j` of every row (column `j`). |
 | `tensor_load_l2` | `0x85F` | Async copy from DRAM into the shire's L2 scratchpad lines (bypasses L1 and the L2 cache). |
 | `tensor_fma32` | `0x801` | Async FMA32: C += A * B (or C = A * B when `mul_only`). |
 | `tensor_fma16a32` | `0x801` | Async fp16 multiply with fp32 accumulation. |
@@ -178,6 +181,10 @@ extension is enabled (stable rustc never exposes `target_feature = "f"` to
 | `PS_SCRATCH_DEFAULT` | n/a | `28` (f28/ft8). Safe for C tiles with at most 14 rows. |
 | `load_ps(register, addr)` / `store_ps(register, addr)` | `FLQ2` / `FSQ2` | Full-width (256-bit, unmasked) load and store of one PS register at a 32-byte-aligned address. |
 | `fexp_ps(register)` / `flog_ps(register)` / `frcp_ps(register)` | `FEXP.PS` / `FLOG.PS` / `FRCP.PS` | In-place `2^x`, `log2 x` and `1/x` per lane; native. Measured maximum error 1.31, 2.38 and 0.998 ULP respectively (the PRM states 1 ULP). |
+| `fadd_ps::<D, L, R>()` / `fsub_ps` / `fmul_ps` | `FADD.PS` / `FSUB.PS` / `FMUL.PS` | `f{D} = f{L} op f{R}` per lane, rounded to nearest even. Register numbers are const generics, so each call is one instruction. |
+| `fmax_ps::<D, L, R>()` / `fmin_ps` | `FMAX.PS` / `FMIN.PS` | maximumNumber / minimumNumber per lane (a NaN operand yields the other; -0 orders below +0). |
+| `fmadd_ps::<D, F1, F2, A>()` | `FMADD.PS` | `f{D} = f{F1} * f{F2} + f{A}` per lane with a single rounding. |
+| `load_c_tile(addr)` / `store_c_tile(addr)` | `FLQ2` / `FSQ2` x 32 | Transfers a whole 16 x 16 fp32 C tile (`C_TILE_BYTES` = 1024) between f0..f31 and memory, row `r` in `f[2r]` and `f[2r+1]`. |
 
 **Scratch register.** `broadcast_ps` clobbers `f[dest]`; choose `dest` so it
 does not hold live C-tile data for the row being scaled (i.e. `dest != 2*row`
@@ -187,8 +194,12 @@ f28; the caller must spill f28 with `store_ps`, broadcast alpha into it, scale
 the conflicting row, then restore it with `load_ps`.
 
 Hardware-verified on aifoundry3 (2026-09-18): all 1024 Minions produced
-correct results for `FBCX.PS` and `FMUL.PS`. Requires `target-feature=+f`
-(set in `.cargo/config.toml`).
+correct results for `FBCX.PS` and `FMUL.PS`. The arithmetic wrappers are
+checked bit-exactly on silicon by `ps-math-test-rs`. The PS arithmetic follows
+IEEE 754 except that subnormal inputs are read as zero and tiny results are
+flushed to zero; `FDIV.PS` is not wrapped, since it traps to machine-mode
+emulation (multiply by `frcp_ps` instead). Requires `target-feature=+f` (set in
+`.cargo/config.toml`).
 
 ## Cache management (`et_kernel::cache`)
 
@@ -251,6 +262,42 @@ build from **inside** the kernel crate directory so Cargo finds the config:
 # Safer: cd into the crate first.
 cd my-kernel && cargo build --release
 ```
+
+## Kernels in your own crate
+
+A kernel crate outside this repository (or alongside it, as `et-llm-k-rs`
+is) depends on `et-k-rs` and needs three things from it: the bare-metal
+target, the F extension and the linker script. Cargo does not pass a
+dependency's `cargo:rustc-link-arg` on to the binaries of a dependent, so
+`et-k-rs` publishes the script's path instead, through the build-script
+metadata of its `links = "et_kernel"` key:
+
+| Variable (in the dependent's `build.rs`) | Value |
+|---|---|
+| `DEP_ET_KERNEL_LINK_LD` | Absolute path of the `link.ld` copied into et-k-rs's `OUT_DIR`. |
+| `DEP_ET_KERNEL_FP_REGISTERS` | `1` if the F extension is enabled (and `et_kernel::simd` therefore present), else `0`. |
+
+Both are set only when building for `riscv64`. A minimal `build.rs`:
+
+```rust,ignore
+use std::env;
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=DEP_ET_KERNEL_LINK_LD");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("riscv64") {
+        return;
+    }
+    let link_ld = env::var("DEP_ET_KERNEL_LINK_LD").expect("et-k-rs 0.7.0 or later is required");
+    println!("cargo:rustc-link-arg-bins=-T{link_ld}");
+}
+```
+
+Copy this crate's `.cargo/config.toml` (target, `code-model=medium`,
+`relocation-model=static` and `+f`), set `panic = "abort"` in both profiles,
+and build from inside the crate directory. The entry point of the result
+(`readelf -h`) is the same as that of the kernels here, 0x8005801000.
+`et-llm-k-rs/build.rs` is a complete example, which also refuses to build
+without the F extension.
 
 ## Run
 

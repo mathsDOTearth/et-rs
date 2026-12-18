@@ -439,7 +439,8 @@ macro_rules! fp_asm {
 /// Tensor-extension intrinsics, all encoded as RISC-V `csrrw` writes (PRM Ch. 9).
 ///
 /// **Load**: [`tensor::tensor_load`], [`tensor::tensor_load_b`],
-/// [`tensor::tensor_load_interleave16`], [`tensor::tensor_load_l2`].
+/// [`tensor::tensor_load_interleave16`], [`tensor::tensor_load_transpose32`],
+/// [`tensor::tensor_load_l2`].
 /// **FMA (fp32)**: [`tensor::fma32_xs`] + [`tensor::tensor_fma32`].
 /// **FMA (fp16 -> fp32)**: [`tensor::fma16a32_xs`] + [`tensor::tensor_fma16a32`]
 /// (CSR 0x801, bits 3:1 = 001).
@@ -499,14 +500,18 @@ pub mod tensor_encoding;
 ///
 /// Provides [`simd::broadcast_ps_bits`], [`simd::broadcast_ps`],
 /// [`simd::fmul_ps_row`], [`simd::scale_c_row`], the packed load and store
-/// [`simd::load_ps`] and [`simd::store_ps`], and the transcendental
+/// [`simd::load_ps`] and [`simd::store_ps`], the C-tile transfers
+/// [`simd::load_c_tile`] and [`simd::store_c_tile`], the transcendental
 /// approximations [`simd::fexp_ps`], [`simd::flog_ps`] and [`simd::frcp_ps`],
-/// encoded from
+/// and the register-to-register arithmetic [`simd::fadd_ps`],
+/// [`simd::fsub_ps`], [`simd::fmul_ps`], [`simd::fmax_ps`], [`simd::fmin_ps`]
+/// and [`simd::fmadd_ps`], whose register numbers are const generics so that
+/// each call compiles to a single instruction. The encodings are taken from
 /// `esperanto-opc.h` in the ET-SoC-1 binutils fork. Requires a target with the
 /// F extension (`riscv64imac-unknown-none-elf` with `-C target-feature=+f`; see
-/// `build.rs`);
-/// without it the module is empty. The `FBCX.PS` and `FMUL.PS` encodings were
-/// hardware-verified on aifoundry3 (2026-09-18) with all 1024 Minions.
+/// `build.rs`); without it the module is empty. The `FBCX.PS` and `FMUL.PS`
+/// encodings were hardware-verified on aifoundry3 (2026-09-18) with all 1024
+/// Minions.
 pub mod simd;
 
 /// View `n` elements of type `T` at device address `addr` as a shared slice.

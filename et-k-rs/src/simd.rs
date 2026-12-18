@@ -45,6 +45,17 @@
 //! `FDIV.PS` and `FSQRT.PS` are not wrapped: they trap to M-mode emulation
 //! (mcause 30) and are unsuitable for inner loops.
 //!
+//! # Element-wise arithmetic
+//!
+//! [`fadd_ps`](crate::simd::fadd_ps), [`fsub_ps`](crate::simd::fsub_ps),
+//! [`fmul_ps`](crate::simd::fmul_ps), [`fmax_ps`](crate::simd::fmax_ps),
+//! [`fmin_ps`](crate::simd::fmin_ps) and [`fmadd_ps`](crate::simd::fmadd_ps)
+//! take their register numbers as const parameters, for example
+//! `fmax_ps::<0, 0, 2>()` for `f0 = max(f0, f2)`: with three or four register
+//! operands, a run-time dispatch over every combination is impractical. The
+//! encodings were checked against the ET-SoC-1 binutils assembler, and the
+//! results on silicon by `ps-math-test-rs`.
+//!
 //! # Lane masking
 //!
 //! PS arithmetic and `FLW.PS`/`FSW.PS` update only the lanes enabled in mask
@@ -67,7 +78,12 @@
 //!
 //! | Instruction  | MATCH          | Format | Notes |
 //! |---|---|---|---|
-//! | `fmul.ps`    | `0x1000_007b`  | R-type | fd = fs1 .* fs2 (element-wise). funct7=0x08, funct3=0. |
+//! | `fadd.ps`    | `0x0000_007b`  | R-type | fd = fs1 + fs2. funct7=0x00, funct3=rm (0, RNE). |
+//! | `fsub.ps`    | `0x0800_007b`  | R-type | fd = fs1 - fs2. funct7=0x04, funct3=rm. |
+//! | `fmul.ps`    | `0x1000_007b`  | R-type | fd = fs1 .* fs2 (element-wise). funct7=0x08, funct3=rm. |
+//! | `fmin.ps`    | `0x2800_007b`  | R-type | fd = min(fs1, fs2). funct7=0x14, funct3=0. |
+//! | `fmax.ps`    | `0x2800_107b`  | R-type | fd = max(fs1, fs2). funct7=0x14, funct3=1. |
+//! | `fmadd.ps`   | `0x0000_005b`  | R4-type | fd = fs1 * fs2 + fs3, one rounding. opcode=0x5b, funct2=0, funct3=rm. |
 //! | `fbc.ps`     | `0x0000_000b`  | I-type | Load 4 B from `rs1+imm`, broadcast to all 8 lanes of fd. opcode=0x0b, funct3=0. |
 //! | `fbcx.ps`    | `0x0000_300b`  | I-type | Broadcast GPR `rs1` to all 8 lanes of fd; imm=0 fixed. opcode=0x0b, funct3=3. |
 //! | `fmvs.x.ps`  | `0xe000_207b`  | R-type | Extract lane `rs2[2:0]` from PS register `rs1` to GPR `rd`. funct7=0x70, funct3=2. |
@@ -284,6 +300,115 @@ mod inner {
         unsafe { dispatch_register!(register, emit_store_ps, addr) }
     }
 
+    /// Bytes of a 16 x 16 f32 tile held in f0..f31: row `r` in `f[2r]` and
+    /// `f[2r + 1]`, stored contiguously with a row stride of 64 bytes.
+    pub const C_TILE_BYTES: usize = 1024;
+
+    /// Loads a contiguous 16 x 16 f32 tile from `[addr, addr + 1024)` into
+    /// f0..f31, register `fN` from `addr + 32 * N`, so that row `r` (at
+    /// `addr + 64 * r`) occupies `f[2r]` and `f[2r + 1]`, the layout written
+    /// by TensorFMA32 with BCOLS = 3. Issues 32 `FLQ2` in one block.
+    ///
+    /// # Safety
+    /// `addr` must be 32-byte aligned and the range readable device memory.
+    /// Every FP register is overwritten.
+    #[inline(always)]
+    pub unsafe fn load_c_tile(addr: usize) {
+        // SAFETY: the caller guarantees a readable, aligned source; `fp_asm!`
+        // declares every FP register clobbered.
+        unsafe {
+            fp_asm!(
+                ".insn i 0x07, 5, f0, 0({a})",
+                ".insn i 0x07, 5, f1, 32({a})",
+                ".insn i 0x07, 5, f2, 64({a})",
+                ".insn i 0x07, 5, f3, 96({a})",
+                ".insn i 0x07, 5, f4, 128({a})",
+                ".insn i 0x07, 5, f5, 160({a})",
+                ".insn i 0x07, 5, f6, 192({a})",
+                ".insn i 0x07, 5, f7, 224({a})",
+                ".insn i 0x07, 5, f8, 256({a})",
+                ".insn i 0x07, 5, f9, 288({a})",
+                ".insn i 0x07, 5, f10, 320({a})",
+                ".insn i 0x07, 5, f11, 352({a})",
+                ".insn i 0x07, 5, f12, 384({a})",
+                ".insn i 0x07, 5, f13, 416({a})",
+                ".insn i 0x07, 5, f14, 448({a})",
+                ".insn i 0x07, 5, f15, 480({a})",
+                ".insn i 0x07, 5, f16, 512({a})",
+                ".insn i 0x07, 5, f17, 544({a})",
+                ".insn i 0x07, 5, f18, 576({a})",
+                ".insn i 0x07, 5, f19, 608({a})",
+                ".insn i 0x07, 5, f20, 640({a})",
+                ".insn i 0x07, 5, f21, 672({a})",
+                ".insn i 0x07, 5, f22, 704({a})",
+                ".insn i 0x07, 5, f23, 736({a})",
+                ".insn i 0x07, 5, f24, 768({a})",
+                ".insn i 0x07, 5, f25, 800({a})",
+                ".insn i 0x07, 5, f26, 832({a})",
+                ".insn i 0x07, 5, f27, 864({a})",
+                ".insn i 0x07, 5, f28, 896({a})",
+                ".insn i 0x07, 5, f29, 928({a})",
+                ".insn i 0x07, 5, f30, 960({a})",
+                ".insn i 0x07, 5, f31, 992({a})",
+                a = in(reg) addr,
+                options(nostack, preserves_flags, readonly),
+            )
+        }
+    }
+
+    /// Stores f0..f31 to the contiguous 16 x 16 f32 tile `[addr, addr +
+    /// 1024)`, the inverse of [`load_c_tile`]. Issues 32 `FSQ2` in one block;
+    /// the stores are cached, as for [`store_ps`].
+    ///
+    /// # Safety
+    /// `addr` must be 32-byte aligned and the range writable device memory
+    /// not concurrently accessed by another hart. If the tensor co-processor
+    /// wrote the registers, `tensor_wait(TensorEvent::Fma)` must precede the
+    /// call.
+    #[inline(always)]
+    pub unsafe fn store_c_tile(addr: usize) {
+        // SAFETY: the caller guarantees a writable, aligned, exclusive
+        // destination; the instructions only read the FP registers.
+        unsafe {
+            fp_asm!(
+                ".insn s 0x27, 5, f0, 0({a})",
+                ".insn s 0x27, 5, f1, 32({a})",
+                ".insn s 0x27, 5, f2, 64({a})",
+                ".insn s 0x27, 5, f3, 96({a})",
+                ".insn s 0x27, 5, f4, 128({a})",
+                ".insn s 0x27, 5, f5, 160({a})",
+                ".insn s 0x27, 5, f6, 192({a})",
+                ".insn s 0x27, 5, f7, 224({a})",
+                ".insn s 0x27, 5, f8, 256({a})",
+                ".insn s 0x27, 5, f9, 288({a})",
+                ".insn s 0x27, 5, f10, 320({a})",
+                ".insn s 0x27, 5, f11, 352({a})",
+                ".insn s 0x27, 5, f12, 384({a})",
+                ".insn s 0x27, 5, f13, 416({a})",
+                ".insn s 0x27, 5, f14, 448({a})",
+                ".insn s 0x27, 5, f15, 480({a})",
+                ".insn s 0x27, 5, f16, 512({a})",
+                ".insn s 0x27, 5, f17, 544({a})",
+                ".insn s 0x27, 5, f18, 576({a})",
+                ".insn s 0x27, 5, f19, 608({a})",
+                ".insn s 0x27, 5, f20, 640({a})",
+                ".insn s 0x27, 5, f21, 672({a})",
+                ".insn s 0x27, 5, f22, 704({a})",
+                ".insn s 0x27, 5, f23, 736({a})",
+                ".insn s 0x27, 5, f24, 768({a})",
+                ".insn s 0x27, 5, f25, 800({a})",
+                ".insn s 0x27, 5, f26, 832({a})",
+                ".insn s 0x27, 5, f27, 864({a})",
+                ".insn s 0x27, 5, f28, 896({a})",
+                ".insn s 0x27, 5, f29, 928({a})",
+                ".insn s 0x27, 5, f30, 960({a})",
+                ".insn s 0x27, 5, f31, 992({a})",
+                a = in(reg) addr,
+                options(nostack, preserves_flags),
+            )
+        }
+    }
+
     /// Replaces each lane `x` of PS register `register` (0..=31) by `2^x`,
     /// with `FEXP.PS` (funct7 0x2c, rs2 4).
     ///
@@ -355,6 +480,158 @@ mod inner {
         assert!(register < 32, "frcp_ps: f{register} is not an FP register");
         // SAFETY: writes only f{register}, which the caller has designated.
         unsafe { dispatch_register!(register, emit_frcp_ps) }
+    }
+
+    /// `f{DEST} = f{LHS} + f{RHS}` in each of the eight lanes, with `FADD.PS`
+    /// (R-type, opcode 0x7b, funct7 0x00, rounding mode RNE).
+    ///
+    /// The register numbers are const parameters, so that each call assembles
+    /// to the single instruction; a value above 31 is rejected at compile
+    /// time. Lanes inactive in m0 are left unchanged.
+    ///
+    /// # Safety
+    /// `DEST` must hold no data that must be preserved, and the sources must
+    /// hold the operands. Call `tensor_wait(TensorEvent::Fma)` first if the
+    /// tensor co-processor wrote any of them.
+    #[inline(always)]
+    pub unsafe fn fadd_ps<const DEST: u8, const LHS: u8, const RHS: u8>() {
+        const {
+            assert!(
+                DEST < 32 && LHS < 32 && RHS < 32,
+                "fadd_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r 0x7b, 0, 0, f{d}, f{a}, f{b}",
+                d = const DEST, a = const LHS, b = const RHS,
+                options(nomem, nostack),
+            )
+        }
+    }
+
+    /// `f{DEST} = f{LHS} - f{RHS}` in each lane, with `FSUB.PS` (funct7 0x04,
+    /// RNE).
+    ///
+    /// # Safety
+    /// As for [`fadd_ps`].
+    #[inline(always)]
+    pub unsafe fn fsub_ps<const DEST: u8, const LHS: u8, const RHS: u8>() {
+        const {
+            assert!(
+                DEST < 32 && LHS < 32 && RHS < 32,
+                "fsub_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r 0x7b, 0, 4, f{d}, f{a}, f{b}",
+                d = const DEST, a = const LHS, b = const RHS,
+                options(nomem, nostack),
+            )
+        }
+    }
+
+    /// `f{DEST} = f{LHS} * f{RHS}` in each lane, with `FMUL.PS` (funct7 0x08,
+    /// RNE). The general three-register form of the instruction issued by
+    /// [`fmul_ps_row`].
+    ///
+    /// # Safety
+    /// As for [`fadd_ps`].
+    #[inline(always)]
+    pub unsafe fn fmul_ps<const DEST: u8, const LHS: u8, const RHS: u8>() {
+        const {
+            assert!(
+                DEST < 32 && LHS < 32 && RHS < 32,
+                "fmul_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r 0x7b, 0, 8, f{d}, f{a}, f{b}",
+                d = const DEST, a = const LHS, b = const RHS,
+                options(nomem, nostack),
+            )
+        }
+    }
+
+    /// `f{DEST} = max(f{LHS}, f{RHS})` in each lane, with `FMAX.PS` (funct7
+    /// 0x14, funct3 1). As for the scalar `FMAX.S`, a quiet NaN operand yields
+    /// the other operand.
+    ///
+    /// # Safety
+    /// As for [`fadd_ps`].
+    #[inline(always)]
+    pub unsafe fn fmax_ps<const DEST: u8, const LHS: u8, const RHS: u8>() {
+        const {
+            assert!(
+                DEST < 32 && LHS < 32 && RHS < 32,
+                "fmax_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r 0x7b, 1, 20, f{d}, f{a}, f{b}",
+                d = const DEST, a = const LHS, b = const RHS,
+                options(nomem, nostack),
+            )
+        }
+    }
+
+    /// `f{DEST} = min(f{LHS}, f{RHS})` in each lane, with `FMIN.PS` (funct7
+    /// 0x14, funct3 0).
+    ///
+    /// # Safety
+    /// As for [`fadd_ps`].
+    #[inline(always)]
+    pub unsafe fn fmin_ps<const DEST: u8, const LHS: u8, const RHS: u8>() {
+        const {
+            assert!(
+                DEST < 32 && LHS < 32 && RHS < 32,
+                "fmin_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r 0x7b, 0, 20, f{d}, f{a}, f{b}",
+                d = const DEST, a = const LHS, b = const RHS,
+                options(nomem, nostack),
+            )
+        }
+    }
+
+    /// `f{DEST} = f{FACTOR1} * f{FACTOR2} + f{ADDEND}` in each lane, with a
+    /// single rounding, using `FMADD.PS` (R4-type, opcode 0x5b, funct2 00,
+    /// RNE).
+    ///
+    /// # Safety
+    /// As for [`fadd_ps`].
+    #[inline(always)]
+    pub unsafe fn fmadd_ps<
+        const DEST: u8,
+        const FACTOR1: u8,
+        const FACTOR2: u8,
+        const ADDEND: u8,
+    >() {
+        const {
+            assert!(
+                DEST < 32 && FACTOR1 < 32 && FACTOR2 < 32 && ADDEND < 32,
+                "fmadd_ps: FP register above f31"
+            )
+        };
+        // SAFETY: writes only f{DEST}, which the caller has designated.
+        unsafe {
+            fp_asm!(
+                ".insn r4 0x5b, 0, 0, f{d}, f{a}, f{b}, f{c}",
+                d = const DEST, a = const FACTOR1, b = const FACTOR2, c = const ADDEND,
+                options(nomem, nostack),
+            )
+        }
     }
 
     /// Broadcast the 32-bit pattern `bits` to all eight lanes of PS register

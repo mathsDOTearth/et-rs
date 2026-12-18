@@ -372,12 +372,14 @@ pub struct SimdTestArgs {
 unsafe impl DeviceArgs for SimdTestArgs {}
 const _: () = assert!(core::mem::size_of::<SimdTestArgs>() == 16);
 
-/// Arguments for the PS transcendental accuracy kernel (`ps-math-test-rs`).
+/// Arguments for the PS arithmetic and transcendental accuracy kernel
+/// (`ps-math-test-rs`).
 ///
 /// The input is divided into 64-byte units of 16 `f32` (two PS registers).
 /// The primary hart of every launched Minion takes units in grid-stride
-/// order, loads each with FLQ2, applies [`PsMathTestArgs::operation`] to both
-/// registers, stores the result with FSQ2 to the same offset in the output
+/// order, loads each with FLQ2, applies [`PsMathTestArgs::operation`] (to
+/// each register for a unary operation, to the register pair for a binary or
+/// ternary one), stores the result with FSQ2 to the same offset in the output
 /// and writes the line back to DDR. The host compares every lane against a
 /// reference.
 #[repr(C)]
@@ -392,8 +394,8 @@ pub struct PsMathTestArgs {
     /// Launched shires. Minions are ranked densely over the set bits, so a
     /// mask with gaps still covers every unit.
     pub shire_mask: u32,
-    /// One of [`PS_MATH_OP_COPY`], [`PS_MATH_OP_EXP2`], [`PS_MATH_OP_LOG2`]
-    /// or [`PS_MATH_OP_RECIPROCAL`].
+    /// One of the `PS_MATH_OP_*` codes: [`PS_MATH_OP_COPY`] (0) to
+    /// [`PS_MATH_OP_MULTIPLY_ADD`] (9).
     pub operation: u32,
 }
 
@@ -410,6 +412,25 @@ pub const PS_MATH_OP_EXP2: u32 = 1;
 pub const PS_MATH_OP_LOG2: u32 = 2;
 /// [`PsMathTestArgs::operation`]: `FRCP.PS` (1/x).
 pub const PS_MATH_OP_RECIPROCAL: u32 = 3;
+/// [`PsMathTestArgs::operation`]: `FADD.PS`. For the binary and ternary
+/// operations each unit holds eight operand pairs: `a` in elements 0..8 and
+/// `b` in elements 8..16. The output unit holds `a + b` in elements 0..8 and
+/// `b + a` in elements 8..16.
+pub const PS_MATH_OP_ADD: u32 = 4;
+/// [`PsMathTestArgs::operation`]: `FSUB.PS`; outputs `a - b`, then `b - a`.
+pub const PS_MATH_OP_SUBTRACT: u32 = 5;
+/// [`PsMathTestArgs::operation`]: `FMUL.PS`; outputs `a * b`, then `b * a`.
+pub const PS_MATH_OP_MULTIPLY: u32 = 6;
+/// [`PsMathTestArgs::operation`]: `FMAX.PS`; outputs `max(a, b)`, then
+/// `max(b, a)`.
+pub const PS_MATH_OP_MAXIMUM: u32 = 7;
+/// [`PsMathTestArgs::operation`]: `FMIN.PS`; outputs `min(a, b)`, then
+/// `min(b, a)`.
+pub const PS_MATH_OP_MINIMUM: u32 = 8;
+/// [`PsMathTestArgs::operation`]: `FMADD.PS`; outputs `a * a + b`, then
+/// `b * b + a`, each with a single rounding. The operand pattern distinguishes
+/// the addend register from the second factor.
+pub const PS_MATH_OP_MULTIPLY_ADD: u32 = 9;
 
 /// Arguments for the `channel-bench-rs` ping-pong kernel.
 ///

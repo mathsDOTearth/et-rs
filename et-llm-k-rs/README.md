@@ -1,0 +1,69 @@
+# et-llm-k-rs
+
+Transformer (LLM) operator kernels for the Esperanto **ET-SoC-1**, in pure
+`no_std` Rust: the device side of [`et-llm-rs`](../et-llm-rs). The kernels are
+written with [`et_kernel`](../et-k-rs) and share their launch-argument structs
+with the host through `et_llm::abi` (`et-llm-rs` with
+`default-features = false`).
+
+## Kernels
+
+- **`attention-rs`** (`src/bin/attention.rs`): fused scaled-dot-product
+  attention with an online softmax. A work item is one head and one block of
+  16 queries; for each block of 16 keys the kernel computes the transposed
+  scores `K Q^T` with TensorFMA32, applies the causal mask on the diagonal
+  block, updates the running row maximum and row sum and rescales the output
+  accumulator with PS vector instructions (`FMAX.PS`, `FSUB.PS`, `FEXP.PS`,
+  `FADD.PS`, `FMADD.PS`), and accumulates `V^T P^T` with a second TensorFMA32.
+  Row-major V is transposed on load by TensorLoadTranspose32. Items are
+  distributed over the launched shires as in `sgemm-rs`. The host launcher is
+  `et_llm::attention::attention`.
+
+| Operation | Implementation |
+|---|---|
+| `Q K^T`, `P V` | TensorFMA32 |
+| scaling by `scale * log2(e)` | `FMUL.PS`, once per query block |
+| causal mask | `FADD.PS` of a 0 / -inf tile |
+| row maximum, row sum | `FMAX.PS`, `FADD.PS` across registers |
+| exponential | `FEXP.PS` (2^x) |
+| rescaling of the running sum and output | `FMADD.PS` |
+| normalisation | `FRCP.PS`, `FMUL.PS` |
+
+## Build
+
+The crate cross-compiles to `riscv64imac-unknown-none-elf` with the F
+extension (`.cargo/config.toml`, identical to that of `et-k-rs`). The linker
+script comes from `et-k-rs` through the build-script metadata
+`DEP_ET_KERNEL_LINK_LD`; `build.rs` forwards it to the binaries and refuses to
+build without the F extension (see "Kernels in your own crate" in the
+`et-k-rs` README).
+
+```bash
+rustup target add riscv64imac-unknown-none-elf   # once
+cargo build --release
+# -> target/riscv64imac-unknown-none-elf/release/attention-rs
+```
+
+Build from inside this directory, so that Cargo finds `.cargo/config.toml`.
+
+## Run
+
+From the repository root, on hardware:
+
+```bash
+L=et-llm-k-rs/target/riscv64imac-unknown-none-elf/release
+cargo run --release -p et-llm-rs --example attention -- $L/attention-rs
+```
+
+## Publishing
+
+As with `et-k-rs`, verification must use the device target, after `et-abi`,
+`et-k-rs` and `et-llm-rs` are published:
+
+```bash
+cargo publish --target riscv64imac-unknown-none-elf   # from et-llm-k-rs/
+```
+
+## Licence
+
+Apache-2.0.
