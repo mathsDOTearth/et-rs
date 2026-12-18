@@ -64,13 +64,16 @@ let args = unsafe { ReduceArgs::from_ptr(args_ptr as *const u8) };
 Because both host and device are little-endian, the `#[repr(C)]` layout is the
 wire layout; no serialisation step is involved.
 
-The argument bytes are written by DMA on the launch's submission queue,
-immediately ahead of the launch. With the default `BARRIER` the launch is
-ordered after that DMA and `launch_async` does not wait for it; the DMA's
-completion is checked by `wait_launch`. Should it fail, the kernel has already
-been queued and may run with whatever the argument slot last held, and
-`wait_launch` returns the DMA error. Without a barrier the DMA is awaited
-before the launch is pushed. See [`et_abi::DeviceArgs`] and
+The argument bytes are written by a single DMA command on the launch's
+submission queue, immediately ahead of the launch. That command carries no
+`BARRIER`, so it does not wait for earlier commands on the queue; it writes an
+argument slot that no launch in flight is using. With the default `BARRIER` the
+launch is ordered after the argument DMA and `launch_async` does not wait for
+it; the DMA's completion is checked by `wait_launch`. Should it fail, the
+kernel has already been queued and may run with whatever the argument slot
+last held, and `wait_launch` returns the DMA error. Without a barrier the
+argument DMA alone is awaited before the launch is pushed. Arguments too large
+for one DMA command are rejected with `Error::Limit`. See [`et_abi::DeviceArgs`] and
 [Writing kernels](../developer-guide/writing-kernels.md).
 
 ### One typed call: `launch_spmd`

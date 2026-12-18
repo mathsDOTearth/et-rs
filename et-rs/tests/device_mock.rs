@@ -340,6 +340,13 @@ fn launch_sets_flags_and_payload() {
         proto::msg_id::DMA_WRITELIST_CMD
     );
     assert_eq!(*args_flags & proto::desc_flags::DMA, proto::desc_flags::DMA);
+    // The argument DMA must not wait for earlier commands on the queue; the
+    // launch's own BARRIER orders the two.
+    assert_eq!(
+        ResponseHeader::parse(args_cmd).unwrap().flags & proto::cmd_flags::BARRIER,
+        0,
+        "argument DMA must not carry BARRIER"
+    );
 
     let (sq, cmd, desc_flags) = &pushed[1];
     assert_eq!(*sq, 0);
@@ -943,6 +950,28 @@ fn args_dma_is_collected_by_wait_launch_on_the_launch_queue() {
     assert_eq!(d.transport().responses.borrow().len(), 1);
     d.wait_launch(pending).unwrap();
     assert!(d.transport().responses.borrow().is_empty());
+}
+
+#[test]
+fn args_needing_more_than_one_dma_command_are_rejected() {
+    // 4096-byte elements, at most 4 per command: one command carries 16 KiB.
+    let base = 0x80_0000_0000u64;
+    let d = Device::with_transport(MockTransport::new(dram(base, 1 << 20, 4096, 4, 64))).unwrap();
+    let kernel = kernel_at(base);
+
+    let fits = LaunchOptions::new(0x1).with_args(vec![1u8; 4 * 4096]);
+    d.launch(&kernel, &fits).unwrap();
+    let args_commands = pushed_of(&d, proto::msg_id::DMA_WRITELIST_CMD).len();
+    assert_eq!(args_commands, 1);
+
+    let too_large = LaunchOptions::new(0x1).with_args(vec![1u8; 4 * 4096 + 1]);
+    match d.launch(&kernel, &too_large) {
+        Err(Error::Limit(_)) => {}
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+    // Nothing further was pushed.
+    assert_eq!(pushed_of(&d, proto::msg_id::DMA_WRITELIST_CMD).len(), 1);
+    assert_eq!(pushed_of(&d, proto::msg_id::KERNEL_LAUNCH_CMD).len(), 1);
 }
 
 #[test]

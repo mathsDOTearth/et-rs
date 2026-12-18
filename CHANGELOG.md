@@ -105,6 +105,13 @@ CSRs, previously planned for 0.7.0, move to 0.8.0.
 
 ### Fixed
 
+- **`et-rs`**: the argument DMA of a launch no longer carries `BARRIER`.
+  Previously it waited for every earlier command on its submission queue, so
+  a launch made with `without_barrier()` and arguments in fact waited for all
+  prior work to finish, and could exceed its timeout without ever being
+  queued. The launch's own `BARRIER`, when set, still orders it after its
+  argument DMA. Arguments are now written by a single DMA command, and
+  arguments too large for one command return `Error::Limit`.
 - **`et-k-rs`**: `trace_str` wrote through the trace control block
   whenever its buffer address was non-zero, even when the launch had not
   configured tracing. On such a launch the firmware sets the control block's

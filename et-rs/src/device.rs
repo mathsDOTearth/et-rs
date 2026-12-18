@@ -845,14 +845,19 @@ impl<T: Transport> Device<T> {
     /// only when the caller has ensured the prior operations (typically the
     /// DMA filling the kernel's input buffer) have completed.
     ///
-    /// Arguments (`opts.args`) are written by DMA on the launch's submission
-    /// queue, immediately ahead of the launch. With `barrier` set the call
-    /// does not wait for that DMA: the launch is ordered after it, and its
+    /// Arguments (`opts.args`) are written by a single DMA command on the
+    /// launch's submission queue, immediately ahead of the launch. That
+    /// command does not carry `BARRIER`, so it may start whilst earlier
+    /// commands on the queue are still running; the region it writes belongs
+    /// to no other launch in flight. With `barrier` set the call does not
+    /// wait for the argument DMA: the launch is ordered after it, and its
     /// completion is checked by `wait_launch`. Should the argument DMA fail,
     /// the kernel has nevertheless been queued and may run with whatever the
     /// argument slot last held; `wait_launch` then returns the DMA error and
-    /// abandons the launch. Without `barrier` the argument DMA is awaited here,
-    /// bounded by the launch timeout, before the launch is pushed.
+    /// abandons the launch. Without `barrier` the argument DMA alone is
+    /// awaited here, bounded by the launch timeout, before the launch is
+    /// pushed. Arguments too large for one DMA command are rejected with
+    /// [`Error::Limit`].
     pub fn launch_async(
         &self,
         kernel: &LoadedKernel,
@@ -885,10 +890,12 @@ impl<T: Transport> Device<T> {
         // carries the pointer; `ra` is 0 at entry despite the SDK docs, and an
         // embedded payload leaves neither populated.)
         //
-        // With `barrier` set the launch cannot start before the argument DMA
-        // completes, so the DMA is pushed without being awaited and its
-        // completion is collected by `wait_launch`. Without `barrier` the
-        // launch could overtake it, so it is awaited here.
+        // The argument DMA carries no `BARRIER`, so it does not wait for
+        // earlier commands on the queue. With `barrier` set the launch cannot
+        // start before the argument DMA completes, so the DMA is pushed without
+        // being awaited and its completion is collected by `wait_launch`.
+        // Without `barrier` the launch could overtake it, so it is awaited
+        // here.
         //
         // The awaited argument DMA and the launch share one limit: the
         // per-launch timeout, or the device default when none is set.
@@ -1162,7 +1169,7 @@ impl<T: Transport> Device<T> {
         opts: &DmaOptions,
     ) -> Result<()> {
         self.pinned_transfer(src, |device, host, len, pending| {
-            device.push_dma_write_staged(host, len, dst, opts, pending)?;
+            device.push_dma_write_staged(host, len, dst, opts, cmd_flags::BARRIER, pending)?;
             let count = pending.len();
             device.await_dma(pending, count, opts.timeout, "dma-writelist")
         })
@@ -1420,7 +1427,9 @@ impl<T: Transport> Device<T> {
             let len = chunk.min(total - offset);
             let buffer = &mut buffers[index % buffers.len()];
             produce(&mut buffer.as_mut_slice()[..len], offset);
-            self.push_dma_write_staged(&**buffer, len, dst + offset as u64, opts, pending)?;
+            let buffer = &**buffer;
+            let dst = dst + offset as u64;
+            self.push_dma_write_staged(buffer, len, dst, opts, cmd_flags::BARRIER, pending)?;
             // The buffer refilled on the next iteration is the one whose DMA is
             // awaited here.
             self.await_dma(pending, previous_commands, opts.timeout, "dma-writelist")?;
@@ -1505,13 +1514,16 @@ impl<T: Transport> Device<T> {
 
     /// Push the DMA write-list commands transferring the first `len` bytes of
     /// `host` to device address `dst`; the counterpart of
-    /// [`Device::push_dma_read_staged`].
+    /// [`Device::push_dma_read_staged`], except that each command carries the
+    /// header flags `flags` (`BARRIER` for every transfer but the argument
+    /// DMA of a launch).
     fn push_dma_write_staged(
         &self,
         host: &dyn DmaHostBuffer,
         len: usize,
         dst: u64,
         opts: &DmaOptions,
+        flags: u16,
         pending: &mut Vec<u16>,
     ) -> Result<()> {
         let max_elem = (self.dram.dma_max_elem_size as usize).max(1);
@@ -1532,7 +1544,7 @@ impl<T: Transport> Device<T> {
             offset += size;
             if nodes.len() == max_nodes || offset >= len {
                 let tag = self.next_tag()?;
-                let cmd = proto::build_dma_writelist(tag, cmd_flags::BARRIER, &nodes);
+                let cmd = proto::build_dma_writelist(tag, flags, &nodes);
                 self.push_cmd(opts.sq_index, &cmd, desc_flags::DMA, tag)?;
                 pending.push(tag);
                 nodes.clear();
@@ -1757,10 +1769,14 @@ impl<T: Transport> Device<T> {
     /// Copy `args` into the host buffer of argument slot `slot`, mapping the
     /// buffer on first use, and push, without awaiting, the DMA commands
     /// writing them to the slot's device region on submission queue
-    /// `sq_index`. Returns the device address of the region. Tags of the
-    /// pushed commands are appended to `pending`, and the slot is assigned to
-    /// the last of them: each command carries `BARRIER`, so its completion
-    /// implies that of the others.
+    /// `sq_index`. Returns the device address of the region. The command's
+    /// tag is appended to `pending`, and the slot is assigned to it.
+    ///
+    /// The command carries no `BARRIER`, so that it does not wait for earlier
+    /// commands on the queue. Arguments needing more than one command are
+    /// rejected with [`Error::Limit`]: without `BARRIER` the commands of one
+    /// transfer may complete out of order, and the slot's owner would then
+    /// not cover the others.
     fn push_args_dma(
         &self,
         slot: usize,
@@ -1768,6 +1784,15 @@ impl<T: Transport> Device<T> {
         sq_index: u16,
         pending: &mut Vec<u16>,
     ) -> Result<u64> {
+        let max_elem = (self.dram.dma_max_elem_size as usize).max(1);
+        let capacity = max_elem.saturating_mul(self.max_list_nodes()?);
+        if args.len() > capacity {
+            return Err(Error::Limit(format!(
+                "launch arguments of {} bytes exceed the {} bytes of one DMA command",
+                args.len(),
+                capacity
+            )));
+        }
         let (region, host) = {
             let mut slots = self.args_slots.borrow_mut();
             (slots[slot].region, slots[slot].host.take())
@@ -1780,7 +1805,7 @@ impl<T: Transport> Device<T> {
         };
         host.as_mut_slice()[..args.len()].copy_from_slice(args);
         let opts = DmaOptions::new().on_sq(sq_index);
-        let pushed = self.push_dma_write_staged(&*host, args.len(), region.addr, &opts, pending);
+        let pushed = self.push_dma_write_staged(&*host, args.len(), region.addr, &opts, 0, pending);
         let mut slots = self.args_slots.borrow_mut();
         slots[slot].host = Some(host);
         if let Some(&tag) = pending.last() {
