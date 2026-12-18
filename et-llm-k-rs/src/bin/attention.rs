@@ -166,9 +166,11 @@ const LAST_ROW: u8 = (BLOCK - 1) as u8;
 const FULL_WIDTH_BCOLS: u8 = 3;
 
 /// Return code for arguments that the host launcher would have rejected.
-const STATUS_BAD_ARGUMENTS: i64 = 1;
+/// Negative, since the firmware fails a launch only on a negative return
+/// value.
+const STATUS_BAD_ARGUMENTS: i64 = -1;
 /// Return code when a published partial result did not arrive in time.
-const STATUS_COMBINE_TIMEOUT: i64 = 2;
+const STATUS_COMBINE_TIMEOUT: i64 = -2;
 
 /// Cycles for which a task polls the flag of its partner before abandoning
 /// the combination: about 3.6 s at 600 MHz. The partner publishes after at

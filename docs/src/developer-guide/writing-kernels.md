@@ -99,6 +99,17 @@ through `call entry_point` into the Rust function's first argument. (The SDK doc
 say `ra`; on the device `ra` is 0 at entry.) Firmware sets the stack pointer.
 Naked functions require Rust 1.88; the crate MSRV is 1.98.
 
+### Return value
+
+The value `entry_point` returns reaches the firmware in `a1`. On aifoundry3 a
+zero or positive value completes the launch normally, so the host cannot see a
+positive status; a negative value from any hart fails the launch with
+`Error::KernelLaunch`, status 1 (`DEV_OPS_API_KERNEL_LAUNCH_RESPONSE_ERROR`,
+which shares its value with `UNEXPECTED_ERROR`, the name the error message
+prints) and an empty faulting-shire mask. A kernel that must report a failure
+therefore returns a negative status. The host learns only that the launch
+failed, not which value was returned.
+
 ## Arguments: the shared ABI
 
 Read arguments through the struct defined once in `et-abi`, so host and device

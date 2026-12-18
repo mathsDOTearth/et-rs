@@ -259,8 +259,8 @@ other epoch issued in the process.
 
 A flag that does not arrive within 2^31 cycles (about 3.6 s) sets `l` to NaN,
 so every output row of the query block reads as NaN. The kernel then returns
-status 2. Whether the firmware reports a kernel's return value to the host is
-not established, hence the NaN.
+status -2, which the firmware reports as a failed launch (`Error::KernelLaunch`,
+status 1); the NaN rows identify the query blocks affected.
 
 The host unit tests check, for every schedule over even and odd block counts
 and several shire counts, that each (query block, key block) pair is visited

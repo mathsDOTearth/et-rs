@@ -12,6 +12,14 @@ Version 0.3.0, requiring the SDK crates at 0.7.0: the operators of a
 single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI and
 `attention-rs` are unchanged.
 
+### Changed
+
+- **`et-llm-k-rs`**: `attention-rs` returns -1 for invalid arguments and -2
+  for a combine timeout, in place of 1 and 2. On aifoundry3 the firmware
+  completes a launch normally whatever positive value the kernel returns, so
+  a timeout in 0.2.0 was visible only as NaN output; a negative value fails
+  the launch with `Error::KernelLaunch` (status 1).
+
 ### Added
 
 - **`et-llm-k-rs`**: `decode-rs` (`src/bin/decode/`), one kernel image that
