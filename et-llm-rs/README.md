@@ -88,8 +88,10 @@ fn main() -> Result<()> {
 `examples/attention.rs` runs single-tile, multi-block, causal, sharp-softmax
 and `head_dim` 128 cases in both V layouts, checks every output element
 against an f64 reference (absolute tolerance 1e-4), and reports cycles and
-GFLOP/s for two 32-head, 512 x 512 throughput cases. From the repository
-root, on hardware:
+GFLOP/s for two 32-head, 512 x 512 throughput cases. On aifoundry3 the
+non-causal case runs at about 1,040 GFLOP/s on 32 shires (see the
+[guide chapter](../docs/src/developer-guide/fused-attention.md) for all
+figures). From the repository root, on hardware:
 
 ```bash
 ( cd et-llm-k-rs && cargo build --release )

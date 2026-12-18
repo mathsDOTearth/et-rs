@@ -67,7 +67,9 @@ convolution CSRs move to 0.8.0.
   towards cancellation, nearby exponents and the underflow threshold. Any NaN
   is accepted where a NaN is expected, and it reports the NaN patterns
   observed. Host unit tests of the model run with
-  `cargo test -p et-rs --example ps_math_test`.
+  `cargo test -p et-rs --example ps_math_test`. On aifoundry3 all 2,098,504
+  lanes of each instruction matched; `FMAX.PS` and `FMIN.PS` read subnormal
+  operands as zero in every lane where that changed the result.
 - **`et-k-rs`**: `links = "et_kernel"`, with build-script metadata giving the
   kernel linker script and whether FP registers are enabled. A kernel crate
   outside this repository that depends on `et-k-rs` reads them as

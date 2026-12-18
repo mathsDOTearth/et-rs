@@ -195,7 +195,8 @@ the conflicting row, then restore it with `load_ps`.
 
 Hardware-verified on aifoundry3 (2026-09-18): all 1024 Minions produced
 correct results for `FBCX.PS` and `FMUL.PS`. The arithmetic wrappers are
-checked bit-exactly on silicon by `ps-math-test-rs`. The PS arithmetic follows
+checked bit-exactly on silicon by `ps-math-test-rs`; on aifoundry3
+(2026-12-18) every lane of all six matched the host model. The PS arithmetic follows
 IEEE 754 except that subnormal inputs are read as zero and tiny results are
 flushed to zero; `FDIV.PS` is not wrapped, since it traps to machine-mode
 emulation (multiply by `frcp_ps` instead). Requires `target-feature=+f` (set in

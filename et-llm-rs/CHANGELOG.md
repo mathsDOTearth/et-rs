@@ -31,4 +31,9 @@ First release, 0.1.0, requiring the SDK crates at 0.7.0.
   extents, workspace size and shire mask before launch.
 - **Examples**: `attention` checks single-tile, multi-block, causal,
   sharp-softmax and `head_dim` 128 cases in both V layouts against an f64
-  reference, and reports the throughput of two 32-head 512 x 512 cases.
+  reference, and reports the throughput of two 32-head 512 x 512 cases. On
+  aifoundry3 (32 shires) every case passed with a largest absolute error of
+  5.9e-6, and the non-causal throughput case (`head_dim` 64) reached
+  1,039 GFLOP/s. The causal case took the same time, because with one
+  16-query item per Minion the last query block still visits every key
+  block.

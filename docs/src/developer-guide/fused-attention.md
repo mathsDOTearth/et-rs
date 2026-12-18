@@ -216,6 +216,38 @@ misaligned or too small for the shape. `attention` also rejects a launch whose
 shires `0..n_shires` are not all present. The kernel repeats the checks that protect itself and returns a
 non-zero status if they fail.
 
+## Measured performance
+
+On aifoundry3 (600 MHz, 32 shires, 2026-12-18) every case of the example passed.
+FLOP counts are those executed: `4 * seq_q * seq_kv * head_dim` per head, and
+for the causal cases only the key blocks visited. Device rates are derived from
+the kernel's cycle count; wall rates include the launch.
+
+| Case | Heads | seq_q x seq_kv | head_dim | Cycles | GFLOP/s (device) | Max error |
+|---|---|---|---|---|---|---|
+| single tile | 1 | 16 x 16 | 16 | 79,652 | 0.12 | 1.1e-7 |
+| multi-block | 4 | 64 x 128 | 64 | 370,740 | 13.6 | 3.3e-7 |
+| multi-block, V transposed | 4 | 64 x 128 | 64 | 341,634 | 14.7 | 3.3e-7 |
+| causal | 8 | 128 x 128 | 64 | 383,684 | 29.5 | 4.2e-7 |
+| sharp softmax | 4 | 64 x 256 | 64 | 565,965 | 17.8 | 5.9e-6 |
+| head_dim 128 | 4 | 128 x 256 | 128 | 1,028,277 | 39.2 | 3.7e-7 |
+| throughput, causal | 32 | 512 x 512 | 64 | 1,227,663 | 541 | 5.5e-7 |
+| throughput, non-causal | 32 | 512 x 512 | 64 | 1,240,715 | 1,039 | 5.1e-7 |
+
+The small cases are dominated by the fixed cost of a launch (the single tile
+takes about 130 us). The transposed V layout takes 3 to 8 per cent fewer cycles than the
+row-major layout in the cases measured in both, since a plain TensorLoad
+replaces TensorLoadTranspose32.
+
+The two throughput cases take almost the same time although the causal case
+executes about half the operations. Both have 32 x 32 = 1,024 items, so each
+shire receives one head and each Minion one block of 16 queries; under the
+causal mask the Minion holding query block 31 still visits all 32 key blocks,
+and the launch lasts as long as that Minion. Balancing the causal case requires
+items to be divided by key range as well as by query block, with the partial
+results combined afterwards, or more items than Minions with the long and short
+query blocks of a head paired on one Minion.
+
 ## Running the example
 
 ```bash

@@ -67,10 +67,12 @@
 //!   (a NaN operand yields the other operand; -0 orders below +0). Whether
 //!   they flush subnormal operands is not specified, so where flushing
 //!   changes the result both the flushed and the unflushed patterns are
-//!   accepted;
+//!   accepted. On aifoundry3 (2026-12-18) the flushed pattern was observed
+//!   in every such lane (about 526,000 for each instruction);
 //! - for `FMADD.PS` with a rounded result of magnitude exactly 2^-126, the
 //!   exact value may lie immediately below the threshold, which the host cannot
-//!   always resolve; both the flushed zero and 2^-126 are accepted.
+//!   always resolve; both the flushed zero and 2^-126 are accepted. On
+//!   aifoundry3 all 44 such lanes of one run returned 2^-126.
 //!
 //! The number of lanes in which each alternative was observed is reported,
 //! together with the largest distance in ULP of any mismatching result.
