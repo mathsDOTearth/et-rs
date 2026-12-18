@@ -18,7 +18,11 @@
 //! - items split between workers and combined through L3: causal launches,
 //!   one with a single (query block, key block) pair per worker, so that an
 //!   item of `k` key blocks is computed by `k` workers, and a non-causal
-//!   launch with more items than Minions.
+//!   launch with more items than Minions;
+//! - the effect of K/V sharing within a shire: a non-causal launch with one
+//!   query block per head, so that each Minion streams its own K and V, with
+//!   the same per-Minion work as the non-causal throughput case, in which the
+//!   32 Minions of a shire read the same K and V lines together.
 //!
 //! O is prefilled with NaN, so an unwritten element fails the check, as does
 //! an item whose combination timed out (the kernel writes NaN).
@@ -79,6 +83,8 @@ fn cases(n_shires: u32) -> Vec<Case> {
     finest.shape.min_block_pairs_per_worker = 1;
     // 16 items per head: 32 more items than Minions.
     let split_heads = 2 * n_shires + 2;
+    // One item per head and per Minion.
+    let unshared_heads = n_shires * 32;
     vec![
         case("single tile", (1, 16, 16, 16), false, RowMajor),
         case(
@@ -103,6 +109,12 @@ fn cases(n_shires: u32) -> Vec<Case> {
         case(
             "throughput, non-causal",
             (32, 512, 512, 64),
+            false,
+            Transposed,
+        ),
+        case(
+            "non-causal, no K/V sharing",
+            (unshared_heads, 16, 512, 64),
             false,
             Transposed,
         ),
