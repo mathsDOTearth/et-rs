@@ -14,38 +14,53 @@ together.
 
 ### Changed
 
-- **`et-llm-k-rs`**: `attention-rs` divides the work by (query block, key
-  block) pair rather than by item. Each worker takes a contiguous range of
-  nearly equal size; an item whose key range straddles two or more workers is
-  computed in pieces, whose unnormalised partial results (`OT`, `m`, `l`) are
-  published through L3 behind an epoch flag and merged by the worker holding
-  the item's last key block (`m' = max(m, m_c)`, rescaling both sides by
-  `2^(m - m')` and `2^(m_c - m')`). Workers compute their published piece
-  first, so no wait is circular. In 0.1.0 a causal launch with one item per
-  Minion lasted as long as the last query block of a head, which visits every
-  key block; the 32-head 512 x 512 causal case now gives each Minion 16.5
-  pairs on average instead of up to 32. Non-causal launches whose items fit
-  the Minions are partitioned exactly as before. A flag that does not arrive
-  within 2^31 cycles makes the item's output NaN, and the kernel returns
-  status 2.
-- **`et-llm-rs`**: `AttentionArgs` gains `workers` and `epoch` (80 bytes);
+- **`et-llm-k-rs`**: `attention-rs` distributes its work by a lockstep
+  schedule (`AttentionArgs::schedule`). In 0.1.0 a causal launch with one
+  item per Minion lasted as long as the last query block of a head, which
+  visits every key block. The causal schedules balance the load while keeping
+  the Minions of a shire on the same key block at each step (`t` or `n - t`),
+  which the kernel's speed depends on: a diagnostic case in which every
+  Minion streams its own K and V ran 5.4 times slower than the same work
+  with K and V shared in the shire L2 cache. A first design, dividing the
+  (query block, key block) pairs into equal contiguous ranges, was correct
+  on aifoundry3 but no faster than 0.1.0 for that reason, and was not
+  released.
+  - *items*: one task per query block, as in 0.1.0; the only non-causal
+    schedule.
+  - *pairs* (causal): query blocks `p` and `n - 1 - p` in one task of
+    `n + 1` key blocks, the second visited in descending order.
+  - *split pairs* (causal, at most one task per Minion): each pair divided
+    at key block `n / 2 + 1` between two Minions. One publishes its
+    unnormalised partial result (`OT`, `m`, `l`) through L3 behind an epoch
+    flag; the other merges it (`m' = max(m, m_c)`, rescaling both sides by
+    `2^(m - m')` and `2^(m_c - m')`) and writes the output. Publishers never
+    wait, so no wait is circular. On 32 shires the critical path of the
+    causal 32-head 512 x 512 case falls from 32 key blocks to 17. A flag
+    that does not arrive within 2^31 cycles makes the query block's output
+    NaN, and the kernel returns status 2.
+- **`et-llm-rs`**: `AttentionArgs` gains `schedule` and `epoch` (80 bytes);
   the per-Minion workspace grows by `head_dim + 3` lines for the published
   partial result and its flag (`ATTENTION_WORKSPACE_FIXED_LINES` is 55).
 - **`et-llm-rs`**: `attention_args` takes the launch epoch, and rejects a zero
-  epoch or `min_block_pairs_per_worker`.
+  epoch or a schedule that does not apply to the shape.
 
 ### Added
 
-- **`et-llm-rs`**: `abi::AttentionPartition`, `AttentionPiece` and
-  `AttentionWorkerPlan`, the `no_std` partition arithmetic shared by the
-  kernel and the host, with unit tests that run the whole schedule in an f64
-  model against the exact softmax.
-- **`et-llm-rs`**: `AttentionShape::min_block_pairs_per_worker` (default 4),
-  `AttentionShape::workers`, `AttentionShape::block_pairs` and
+- **`et-llm-rs`**: `abi::AttentionSchedule`, `AttentionTask`,
+  `AttentionSegment`, `AttentionSegmentEnd` and the `ATTENTION_SCHEDULE_*`
+  codes, the `no_std` schedule shared by the kernel and the host, with unit
+  tests of its coverage, lockstep and wait properties, and of every schedule
+  in an f64 model against the exact softmax.
+- **`et-llm-rs`**: `attention::Schedule`, `AttentionShape::schedule` (`None`
+  selects items without causal masking, split pairs when every task has a
+  Minion, and pairs otherwise), `AttentionShape::resolved_schedule`,
+  `AttentionShape::attention_schedule`, `AttentionShape::block_pairs` and
   `attention::next_launch_epoch`.
-- **Examples**: `attention` adds a causal case with one pair per worker and
-  a non-causal case with more items than Minions, and reports the number of
-  workers of each case.
+- **Examples**: `attention` adds causal cases under each schedule, with even
+  and odd numbers of query blocks, the causal throughput case under all three
+  schedules, a non-causal case with more items than Minions, and a
+  diagnostic non-causal case without K and V sharing; it reports the
+  schedule and critical path of each case.
 
 ## [0.1.0] - 2026-12-18
 

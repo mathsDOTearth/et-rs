@@ -46,101 +46,176 @@ pub const fn attention_workspace_bytes_per_minion(head_dim: u32) -> u64 {
 
 /// Bytes of workspace required by an `attention-rs` launch on `n_shires`
 /// shires: one [`attention_workspace_bytes_per_minion`] region for every
-/// Minion of shires `0..n_shires`. Worker `w` (see [`AttentionPartition`])
-/// uses region `w`.
+/// Minion of shires `0..n_shires`. Minion `m` of shire `s` uses region
+/// `32 s + m`.
 pub const fn attention_workspace_bytes(head_dim: u32, n_shires: u32) -> u64 {
     n_shires as u64 * MINIONS_PER_SHIRE as u64 * attention_workspace_bytes_per_minion(head_dim)
 }
 
 // ---------------------------------------------------------------------------
-// Work partition
+// Work schedule
 // ---------------------------------------------------------------------------
 
-/// Division of an attention launch into balanced, contiguous ranges of work
-/// units, one range per worker.
+/// [`AttentionArgs::schedule`]: one task per item (a head and a query block),
+/// visiting the key blocks of the item in ascending order. The only schedule
+/// without causal masking. With it, the items of a head differ in cost by a
+/// factor of up to `seq_q / 16`, and the longest bounds the launch.
+pub const ATTENTION_SCHEDULE_ITEMS: u32 = 0;
+
+/// [`AttentionArgs::schedule`], causal masking only: one task per pair of
+/// query blocks `p` and `n - 1 - p` of a head (`n = seq_q / 16`), visiting
+/// the `p + 1` key blocks of the first in ascending order and the `n - p` of
+/// the second in descending order: `n + 1` in all. When `n` is odd the middle
+/// query block forms a task of its own.
+pub const ATTENTION_SCHEDULE_PAIRS: u32 = 1;
+
+/// [`AttentionArgs::schedule`], causal masking only: each pair of
+/// [`ATTENTION_SCHEDULE_PAIRS`] is shared by two tasks of at most
+/// `n / 2 + 1` key blocks, one of which publishes a partial result that the
+/// other combines with its own. Every task must have a Minion to itself:
+/// `batch_heads * n <= 32 n_shires`.
+pub const ATTENTION_SCHEDULE_SPLIT_PAIRS: u32 = 2;
+
+/// Division of an attention launch into tasks, and of the tasks among the
+/// Minions.
 ///
-/// A *unit* is one (query block, key block) pair of one head: one 16 x 16
-/// score tile and its share of the output. An *item* is one head and one
-/// query block, comprising the units of every key block it visits (all
-/// `seq_kv / 16` of them, or `query_block + 1` with causal masking). Units
-/// are numbered head-major, then by query block, then by ascending key block,
-/// so that the units of an item are consecutive and end with its diagonal
-/// block when causal.
+/// # Lockstep
+/// The kernel is limited by the latency and bandwidth of its K and V loads.
+/// When the Minions of a shire load the same lines at about the same time,
+/// the shire's L2 cache serves all but the first request; when each streams
+/// different lines, the requests leave the shire separately. On the
+/// ET-SoC-1 the difference is a factor of about five (et-llm 0.2.0
+/// development measurements). Each schedule is therefore arranged so that,
+/// at step `t` of a task, the key block visited is `t` or `n - t`: tasks of
+/// one head that start together read at most two key blocks per step
+/// between them.
 ///
-/// Worker `w` of `W` takes units `[floor(w T / W), floor((w + 1) T / W))` of
-/// the `T` in total. A range may therefore begin or end part-way through an
-/// item; [`plan`](Self::plan) resolves it into at most one *published* piece
-/// (the end of the range, an initial part of an item whose remainder belongs
-/// to later workers), a run of whole items, and at most one *completed*
-/// piece (the start of the range, the final part of an item begun by earlier
-/// workers). The worker holding the last unit of an item owns it: it combines
-/// the partial results published by the earlier workers that share the item
-/// with its own, and writes the output. Since the published piece is computed
-/// first and its computation waits for nothing, no worker waits on a worker
-/// that is itself waiting.
+/// # Tasks
+/// Tasks are numbered head-major; see [`task`](Self::task) for their
+/// content under each schedule. The causal schedules exploit the fact that the
+/// online softmax may visit the key blocks of a query block in any order:
+/// with `n = seq_q / 16` and `c = n / 2 + 1`,
+///
+/// - [`ATTENTION_SCHEDULE_PAIRS`]: task `p` of a head visits query block `p`
+///   over key blocks `0, 1, .., p`, then query block `n - 1 - p` over key
+///   blocks `n - 1 - p, .., 1, 0`, so that step `t` of the second part reads
+///   key block `n - t`;
+/// - [`ATTENTION_SCHEDULE_SPLIT_PAIRS`]: task `j >= c` visits key blocks
+///   `0 .. c` of query block `j`, then combines the partial result published
+///   by task `n - 1 - j` and writes the output; task `j < c` visits query
+///   block `j` whole, then key blocks `n - 1 - j` down to `c` of query block
+///   `n - 1 - j`, and publishes that partial result. Every task visits at
+///   most `c` key blocks. A publishing task never waits, and every task runs
+///   on its own Minion, so no task waits on a task that cannot proceed.
+///
+/// # Dealing
+/// Shire `s` takes the tasks `[s k, (s + 1) k)` (`k = ceil(tasks /
+/// n_shires)`), so that consecutive tasks, which share K and V, stay within
+/// one shire, and a launch with fewer tasks than Minions still uses every
+/// shire. Minion `m` of the shire takes its tasks `m, m + 32, ..`.
 ///
 /// The type is `no_std` and allocation-free, so that the kernel and the host
-/// derive the same partition from the same code.
+/// derive the same schedule from the same code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionPartition {
+pub struct AttentionSchedule {
+    kind: u32,
+    causal: bool,
     query_blocks: u64,
     key_blocks: u64,
-    causal: bool,
-    units_per_head: u64,
-    total_units: u64,
-    workers: u64,
+    tasks_per_head: u64,
+    tasks: u64,
+    tasks_per_shire: u64,
+    n_shires: u64,
 }
 
-/// A contiguous run of key blocks of one item: `[key_begin, key_end)`.
+/// What a task does with its state at the end of an [`AttentionSegment`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionPiece {
-    /// Item index, `head * (seq_q / 16) + query_block`.
-    pub item: u64,
-    /// First key block of the piece.
+pub enum AttentionSegmentEnd {
+    /// Normalise the state and write the output rows of the query block.
+    Finish,
+    /// Publish the unnormalised state for the task that combines it.
+    Publish,
+    /// Wait for the state published by task `partner`, combine it with this
+    /// state, then finish.
+    CombineAndFinish {
+        /// Index of the publishing task.
+        partner: u64,
+    },
+}
+
+/// A run of key blocks `[key_begin, key_end)` of one query block of one head,
+/// visited in ascending or descending order from a fresh softmax state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionSegment {
+    /// Head index.
+    pub head: u64,
+    /// Query block within the head.
+    pub query_block: u64,
+    /// First key block of the run.
     pub key_begin: u64,
-    /// One past the last key block of the piece.
+    /// One past the last key block of the run.
     pub key_end: u64,
+    /// Whether the key blocks are visited from `key_end - 1` down to
+    /// `key_begin`.
+    pub descending: bool,
+    /// The action that follows the last key block.
+    pub end: AttentionSegmentEnd,
 }
 
-/// The work of one worker, in the order in which the kernel performs it.
+impl AttentionSegment {
+    /// Number of key blocks visited.
+    pub fn key_blocks(&self) -> u64 {
+        self.key_end - self.key_begin
+    }
+
+    /// The key block visited at position `index` of the segment, for
+    /// `index < key_blocks()`.
+    pub fn key_block(&self, index: u64) -> u64 {
+        if self.descending {
+            self.key_end - 1 - index
+        } else {
+            self.key_begin + index
+        }
+    }
+}
+
+/// The work of one task: one or two segments, performed in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionWorkerPlan {
-    /// A piece that ends before the last key block of its item. Its
-    /// unnormalised partial result is published to the worker's workspace
-    /// for the owner of the item to combine. Computed first.
-    pub published: Option<AttentionPiece>,
-    /// First item computed entirely by this worker.
-    pub first_whole_item: u64,
-    /// One past the last item computed entirely by this worker.
-    pub end_whole_item: u64,
-    /// A piece that ends at the last key block of its item but begins after
-    /// its first, so that workers `first_contributor..` this worker each
-    /// published a partial result of the item. Computed last, then combined
-    /// with those partial results and normalised.
-    pub completed: Option<AttentionPiece>,
-    /// First of the workers whose published partial results complete
-    /// [`completed`](Self::completed); meaningful only when that is `Some`.
-    pub first_contributor: u64,
+pub struct AttentionTask {
+    /// The segments; a `None` is skipped.
+    pub segments: [Option<AttentionSegment>; 2],
 }
 
-impl AttentionPartition {
-    /// The partition of `batch_heads` heads of `seq_q` queries and `seq_kv`
-    /// keys among `workers` workers.
+impl AttentionTask {
+    /// Number of key blocks visited by the task.
+    pub fn key_blocks(&self) -> u64 {
+        self.segments
+            .iter()
+            .flatten()
+            .map(AttentionSegment::key_blocks)
+            .sum()
+    }
+}
+
+impl AttentionSchedule {
+    /// The schedule `kind` of `batch_heads` heads of `seq_q` queries and
+    /// `seq_kv` keys on `n_shires` shires.
     ///
-    /// Returns `None` if a dimension is zero or not a multiple of
-    /// [`ATTENTION_BLOCK`], if `causal` is set with `seq_q != seq_kv`, if
-    /// `workers` is zero or exceeds the number of units, or if
-    /// `units * workers` overflows `u64` (the range arithmetic forms that
-    /// product).
+    /// Returns `None` if a dimension or `n_shires` is zero, if a sequence
+    /// length is not a multiple of [`ATTENTION_BLOCK`], if `causal` is set
+    /// with `seq_q != seq_kv`, if `kind` is unknown or names a causal
+    /// schedule without `causal`, or if `kind` is
+    /// [`ATTENTION_SCHEDULE_SPLIT_PAIRS`] with more tasks than Minions.
     pub fn new(
         batch_heads: u32,
         seq_q: u32,
         seq_kv: u32,
         causal: bool,
-        workers: u32,
+        kind: u32,
+        n_shires: u32,
     ) -> Option<Self> {
         let on_grid = |value: u32| value != 0 && value.is_multiple_of(ATTENTION_BLOCK);
-        if batch_heads == 0 || !on_grid(seq_q) || !on_grid(seq_kv) || workers == 0 {
+        if batch_heads == 0 || !on_grid(seq_q) || !on_grid(seq_kv) || n_shires == 0 {
             return None;
         }
         if causal && seq_q != seq_kv {
@@ -148,35 +223,38 @@ impl AttentionPartition {
         }
         let query_blocks = u64::from(seq_q / ATTENTION_BLOCK);
         let key_blocks = u64::from(seq_kv / ATTENTION_BLOCK);
-        let units_per_head = if causal {
-            query_blocks * (query_blocks + 1) / 2
-        } else {
-            query_blocks * key_blocks
+        let tasks_per_head = match kind {
+            ATTENTION_SCHEDULE_ITEMS => query_blocks,
+            ATTENTION_SCHEDULE_PAIRS if causal => query_blocks.div_ceil(2),
+            ATTENTION_SCHEDULE_SPLIT_PAIRS if causal => query_blocks,
+            _ => return None,
         };
-        let total_units = units_per_head.checked_mul(u64::from(batch_heads))?;
-        let workers = u64::from(workers);
-        if workers > total_units {
+        let tasks = tasks_per_head * u64::from(batch_heads);
+        let n_shires = u64::from(n_shires);
+        if kind == ATTENTION_SCHEDULE_SPLIT_PAIRS && tasks > n_shires * u64::from(MINIONS_PER_SHIRE)
+        {
             return None;
         }
-        total_units.checked_mul(workers)?;
         Some(Self {
+            kind,
+            causal,
             query_blocks,
             key_blocks,
-            causal,
-            units_per_head,
-            total_units,
-            workers,
+            tasks_per_head,
+            tasks,
+            tasks_per_shire: tasks.div_ceil(n_shires),
+            n_shires,
         })
     }
 
-    /// Number of work units, `T`.
-    pub fn total_units(&self) -> u64 {
-        self.total_units
+    /// The schedule code, an `ATTENTION_SCHEDULE_*` constant.
+    pub fn kind(&self) -> u32 {
+        self.kind
     }
 
-    /// Number of workers, `W`.
-    pub fn workers(&self) -> u64 {
-        self.workers
+    /// Number of tasks.
+    pub fn tasks(&self) -> u64 {
+        self.tasks
     }
 
     /// Query blocks per head, `seq_q / 16`.
@@ -184,115 +262,110 @@ impl AttentionPartition {
         self.query_blocks
     }
 
-    /// Number of key blocks visited by `item`.
-    pub fn item_key_blocks(&self, item: u64) -> u64 {
-        if self.causal {
-            item % self.query_blocks + 1
-        } else {
-            self.key_blocks
-        }
+    /// The tasks dealt to `shire`.
+    pub fn shire_tasks(&self, shire: u64) -> core::ops::Range<u64> {
+        let first = (shire * self.tasks_per_shire).min(self.tasks);
+        let end = ((shire + 1) * self.tasks_per_shire).min(self.tasks);
+        first..end
     }
 
-    /// Index of the first unit of `item`.
-    pub fn item_first_unit(&self, item: u64) -> u64 {
-        let head = item / self.query_blocks;
-        let query_block = item % self.query_blocks;
-        let offset = if self.causal {
-            query_block * (query_block + 1) / 2
+    /// The tasks of Minion `minion_in_shire` of `shire`, in the order in
+    /// which it performs them; empty for an idle Minion or a shire outside
+    /// the launch.
+    pub fn minion_tasks(
+        &self,
+        shire: u32,
+        minion_in_shire: u32,
+    ) -> core::iter::StepBy<core::ops::Range<u64>> {
+        let tasks = if u64::from(shire) < self.n_shires {
+            self.shire_tasks(u64::from(shire))
         } else {
-            query_block * self.key_blocks
+            0..0
         };
-        head * self.units_per_head + offset
+        (tasks.start + u64::from(minion_in_shire)..tasks.end).step_by(MINIONS_PER_SHIRE as usize)
     }
 
-    /// Index of the item containing `unit`.
-    pub fn item_of_unit(&self, unit: u64) -> u64 {
-        let head = unit / self.units_per_head;
-        let offset = unit % self.units_per_head;
-        let query_block = if self.causal {
-            // The largest q with q (q + 1) / 2 <= offset.
-            ((8 * offset + 1).isqrt() - 1) / 2
-        } else {
-            offset / self.key_blocks
-        };
-        head * self.query_blocks + query_block
+    /// Global index `32 s + m` of the Minion that performs `task`, which is
+    /// also the index of its workspace region.
+    pub fn minion_of_task(&self, task: u64) -> u64 {
+        let shire = task / self.tasks_per_shire;
+        let local = task - shire * self.tasks_per_shire;
+        shire * u64::from(MINIONS_PER_SHIRE) + local % u64::from(MINIONS_PER_SHIRE)
     }
 
-    /// The units `[begin, end)` of `worker`.
-    pub fn unit_range(&self, worker: u64) -> (u64, u64) {
-        (
-            worker * self.total_units / self.workers,
-            (worker + 1) * self.total_units / self.workers,
-        )
-    }
-
-    /// The worker whose range contains `unit`: the largest `w` with
-    /// `floor(w T / W) <= unit`, which is `ceil((unit + 1) W / T) - 1`.
-    pub fn worker_of_unit(&self, unit: u64) -> u64 {
-        ((unit + 1) * self.workers - 1) / self.total_units
-    }
-
-    /// The worker run by Minion `minion_in_shire` of `shire`, on a launch of
-    /// `n_shires` shires, or `None` if that Minion is idle.
-    ///
-    /// The workers are dealt to the shires in contiguous groups of
-    /// `floor(W / n_shires)` or `ceil(W / n_shires)` (shire `s` takes workers
-    /// from `ceil(s W / n_shires)`), so that consecutive work, which mostly
-    /// shares K and V, stays within one shire's L2 cache, and a launch with
-    /// fewer workers than Minions still uses every shire. Requires
-    /// `W <= 32 n_shires`.
-    pub fn worker_of_minion(&self, shire: u32, minion_in_shire: u32, n_shires: u32) -> Option<u64> {
-        let n_shires = u64::from(n_shires);
-        let first_of = |shire: u64| (shire * self.workers).div_ceil(n_shires);
-        let shire = u64::from(shire);
-        if shire >= n_shires {
-            return None;
-        }
-        let first = first_of(shire);
-        let count = first_of(shire + 1) - first;
-        let minion_in_shire = u64::from(minion_in_shire);
-        (minion_in_shire < count).then_some(first + minion_in_shire)
-    }
-
-    /// Resolves the range of `worker` into pieces (see the type
+    /// The segments of `task`, for `task < tasks()` (see the type
     /// documentation).
-    pub fn plan(&self, worker: u64) -> AttentionWorkerPlan {
-        let (begin, end) = self.unit_range(worker);
-        let first_item = self.item_of_unit(begin);
-        let first_item_start = self.item_first_unit(first_item);
-        let first_item_end = first_item_start + self.item_key_blocks(first_item);
-        let last_item = self.item_of_unit(end - 1);
-        let last_item_start = self.item_first_unit(last_item);
-        let last_item_end = last_item_start + self.item_key_blocks(last_item);
+    pub fn task(&self, task: u64) -> AttentionTask {
+        let head = task / self.tasks_per_head;
+        let index = task % self.tasks_per_head;
+        let n = self.query_blocks;
+        let segment = |query_block, key_begin, key_end, descending, end| AttentionSegment {
+            head,
+            query_block,
+            key_begin,
+            key_end,
+            descending,
+            end,
+        };
+        let finish = AttentionSegmentEnd::Finish;
+        let segments = match self.kind {
+            ATTENTION_SCHEDULE_PAIRS => {
+                let partner = n - 1 - index;
+                [
+                    Some(segment(index, 0, index + 1, false, finish)),
+                    (partner != index).then(|| segment(partner, 0, partner + 1, true, finish)),
+                ]
+            }
+            ATTENTION_SCHEDULE_SPLIT_PAIRS => {
+                let boundary = n / 2 + 1;
+                if index >= boundary {
+                    let end = AttentionSegmentEnd::CombineAndFinish {
+                        partner: head * n + (n - 1 - index),
+                    };
+                    [Some(segment(index, 0, boundary, false, end)), None]
+                } else {
+                    let upper = n - 1 - index;
+                    [
+                        Some(segment(index, 0, index + 1, false, finish)),
+                        (upper >= boundary).then(|| {
+                            segment(
+                                upper,
+                                boundary,
+                                upper + 1,
+                                true,
+                                AttentionSegmentEnd::Publish,
+                            )
+                        }),
+                    ]
+                }
+            }
+            _ => {
+                let key_end = if self.causal {
+                    index + 1
+                } else {
+                    self.key_blocks
+                };
+                [Some(segment(index, 0, key_end, false, finish)), None]
+            }
+        };
+        AttentionTask { segments }
+    }
 
-        let published = (end < last_item_end).then(|| AttentionPiece {
-            item: last_item,
-            key_begin: begin.max(last_item_start) - last_item_start,
-            key_end: end - last_item_start,
-        });
-        let completed_starts_late = begin > first_item_start && first_item_end <= end;
-        let completed = completed_starts_late.then(|| AttentionPiece {
-            item: first_item,
-            key_begin: begin - first_item_start,
-            key_end: first_item_end - first_item_start,
-        });
-        let first_whole_item = if begin > first_item_start {
-            first_item + 1
-        } else {
-            first_item
-        };
-        let end_whole_item = if end < last_item_end {
-            last_item
-        } else {
-            last_item + 1
-        };
-        AttentionWorkerPlan {
-            published,
-            first_whole_item,
-            end_whole_item: end_whole_item.max(first_whole_item),
-            completed,
-            first_contributor: self.worker_of_unit(first_item_start),
+    /// The largest number of key blocks visited by one Minion: the length of
+    /// the critical path in key-block steps, excluding the cost of
+    /// publishing and combining partial results.
+    pub fn critical_key_blocks(&self) -> u64 {
+        let mut longest = 0;
+        for shire in 0..self.n_shires {
+            for minion in 0..MINIONS_PER_SHIRE {
+                let blocks = self
+                    .minion_tasks(shire as u32, minion)
+                    .map(|task| self.task(task).key_blocks())
+                    .sum();
+                longest = longest.max(blocks);
+            }
         }
+        longest
     }
 }
 
@@ -322,18 +395,17 @@ impl AttentionPartition {
 /// # Constraints
 /// `seq_q`, `seq_kv` and `head_dim` are nonzero multiples of
 /// [`ATTENTION_BLOCK`]; all addresses are 64-byte aligned; with `causal`
-/// set, `seq_q == seq_kv`; `workers` is in `1..=min(32 n_shires, units)`
-/// (see [`AttentionPartition`]); `epoch` is nonzero. The host launcher
-/// `et_llm::attention::attention` checks these before launch.
+/// set, `seq_q == seq_kv`; [`schedule`](Self::schedule) is valid for the
+/// shape (see [`AttentionSchedule::new`]); `epoch` is nonzero. The host
+/// launcher `et_llm::attention::attention` checks these before launch.
 ///
 /// # Distribution
-/// The work is divided into [`workers`](Self::workers) balanced ranges by
-/// [`AttentionPartition`]. A worker whose range ends part-way through an item
-/// publishes its partial result in its workspace region, followed by a flag
-/// line holding [`epoch`](Self::epoch); the owner of the item polls the flag
-/// before combining. Since the workspace may hold flags from earlier launches,
-/// each launch must use an epoch that no earlier launch on the same workspace
-/// used.
+/// The work is divided into tasks by [`AttentionSchedule`]. Under
+/// [`ATTENTION_SCHEDULE_SPLIT_PAIRS`] a task that ends with a partial result
+/// publishes it in its workspace region, followed by a flag line holding
+/// [`epoch`](Self::epoch); the task that combines it polls the flag first.
+/// Since the workspace may hold flags from earlier launches, each launch must
+/// use an epoch that no earlier launch on the same workspace used.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionArgs {
@@ -368,11 +440,11 @@ pub struct AttentionArgs {
     pub v_layout: u32,
     /// Participating shires; shires `0..n_shires` must all be launched.
     pub n_shires: u32,
-    /// Number of workers among which the work units are divided; see
-    /// [`AttentionPartition`].
-    pub workers: u32,
+    /// Work schedule: [`ATTENTION_SCHEDULE_ITEMS`],
+    /// [`ATTENTION_SCHEDULE_PAIRS`] or [`ATTENTION_SCHEDULE_SPLIT_PAIRS`].
+    pub schedule: u32,
     /// Nonzero value, distinct from that of any earlier launch on the same
-    /// workspace, written by a worker to announce its published partial
+    /// workspace, written by a task to announce its published partial
     /// result.
     pub epoch: u32,
 }
@@ -402,7 +474,7 @@ mod tests {
             causal: 1,
             v_layout: ATTENTION_V_TRANSPOSED,
             n_shires: 32,
-            workers: 1024,
+            schedule: ATTENTION_SCHEDULE_SPLIT_PAIRS,
             epoch: 0x1234_5678,
         };
         let bytes = a.as_bytes();
@@ -424,87 +496,217 @@ mod tests {
     }
 
     #[test]
-    fn partition_rejects_invalid_parameters() {
-        assert!(AttentionPartition::new(0, 16, 16, false, 1).is_none());
-        assert!(AttentionPartition::new(1, 24, 16, false, 1).is_none());
-        assert!(AttentionPartition::new(1, 16, 32, true, 1).is_none());
-        assert!(AttentionPartition::new(1, 16, 16, false, 0).is_none());
-        // One unit cannot be shared by two workers.
-        assert!(AttentionPartition::new(1, 16, 16, false, 2).is_none());
-        // units * workers overflows u64.
-        assert!(AttentionPartition::new(u32::MAX, 1 << 20, 1 << 20, false, 1024).is_none());
-        let partition = AttentionPartition::new(2, 64, 64, true, 20).unwrap();
-        // 4 query blocks: 1 + 2 + 3 + 4 units per head.
-        assert_eq!(partition.total_units(), 20);
+    fn schedule_rejects_invalid_parameters() {
+        let new = AttentionSchedule::new;
+        assert!(new(0, 16, 16, false, ATTENTION_SCHEDULE_ITEMS, 1).is_none());
+        assert!(new(1, 24, 16, false, ATTENTION_SCHEDULE_ITEMS, 1).is_none());
+        assert!(new(1, 16, 16, false, ATTENTION_SCHEDULE_ITEMS, 0).is_none());
+        assert!(new(1, 16, 32, true, ATTENTION_SCHEDULE_ITEMS, 1).is_none());
+        // Pair schedules require causal masking; unknown codes are rejected.
+        assert!(new(1, 64, 64, false, ATTENTION_SCHEDULE_PAIRS, 1).is_none());
+        assert!(new(1, 64, 64, false, ATTENTION_SCHEDULE_SPLIT_PAIRS, 1).is_none());
+        assert!(new(1, 64, 64, true, 3, 1).is_none());
+        // Split pairs need a Minion per task: 32 heads of 32 query blocks
+        // fit 32 shires but not 31.
+        assert!(new(32, 512, 512, true, ATTENTION_SCHEDULE_SPLIT_PAIRS, 32).is_some());
+        assert!(new(32, 512, 512, true, ATTENTION_SCHEDULE_SPLIT_PAIRS, 31).is_none());
+        let pairs = new(3, 112, 112, true, ATTENTION_SCHEDULE_PAIRS, 2).unwrap();
+        // 7 query blocks: three pairs and the middle block.
+        assert_eq!(pairs.tasks(), 12);
+    }
+
+    /// Every schedule of interest for a head of `n` query blocks, on
+    /// `n_shires` shires.
+    fn schedules(batch_heads: u32, n: u32, n_shires: u32) -> Vec<AttentionSchedule> {
+        let seq = 16 * n;
+        let mut result = vec![
+            AttentionSchedule::new(
+                batch_heads,
+                seq,
+                seq,
+                false,
+                ATTENTION_SCHEDULE_ITEMS,
+                n_shires,
+            )
+            .unwrap(),
+            AttentionSchedule::new(
+                batch_heads,
+                seq,
+                seq,
+                true,
+                ATTENTION_SCHEDULE_ITEMS,
+                n_shires,
+            )
+            .unwrap(),
+            AttentionSchedule::new(
+                batch_heads,
+                seq,
+                seq,
+                true,
+                ATTENTION_SCHEDULE_PAIRS,
+                n_shires,
+            )
+            .unwrap(),
+        ];
+        result.extend(AttentionSchedule::new(
+            batch_heads,
+            seq,
+            seq,
+            true,
+            ATTENTION_SCHEDULE_SPLIT_PAIRS,
+            n_shires,
+        ));
+        result
     }
 
     #[test]
-    fn item_and_unit_indices_are_inverse() {
-        for causal in [false, true] {
-            let partition = AttentionPartition::new(3, 160, 160, causal, 1).unwrap();
-            let items = 3 * partition.query_blocks();
-            let mut unit = 0;
-            for item in 0..items {
-                assert_eq!(partition.item_first_unit(item), unit);
-                for _ in 0..partition.item_key_blocks(item) {
-                    assert_eq!(partition.item_of_unit(unit), item, "unit {unit}");
-                    unit += 1;
-                }
-            }
-            assert_eq!(unit, partition.total_units());
-        }
-    }
-
-    #[test]
-    fn worker_of_unit_inverts_the_ranges() {
-        for (total_units, workers) in [(10, 3), (16_896, 1024), (288, 72), (7, 7), (1000, 1)] {
-            let partition = AttentionPartition {
-                query_blocks: total_units,
-                key_blocks: 1,
-                causal: false,
-                units_per_head: total_units,
-                total_units,
-                workers,
-            };
-            for worker in 0..workers {
-                let (begin, end) = partition.unit_range(worker);
-                assert!(begin < end);
-                for unit in begin..end {
-                    assert_eq!(partition.worker_of_unit(unit), worker);
-                }
-            }
-            assert_eq!(partition.unit_range(workers - 1).1, total_units);
-        }
-    }
-
-    #[test]
-    fn workers_are_dealt_to_every_shire_once() {
-        for (workers, n_shires) in [(1024, 32), (72, 32), (1, 1), (5, 3), (32, 1), (95, 3)] {
-            let partition = AttentionPartition::new(1, 16, 16 * workers, false, workers).unwrap();
-            let mut seen = vec![0_u32; workers as usize];
-            for shire in 0..n_shires {
-                let mut previous = None;
-                for minion in 0..MINIONS_PER_SHIRE {
-                    if let Some(worker) = partition.worker_of_minion(shire, minion, n_shires) {
-                        seen[worker as usize] += 1;
-                        // Contiguous within the shire.
-                        if let Some(previous) = previous {
-                            assert_eq!(worker, previous + 1);
+    fn tasks_cover_every_block_pair_once() {
+        for n in 1..=12 {
+            for schedule in schedules(3, n, 2) {
+                let n = u64::from(n);
+                let causal = schedule.causal;
+                let mut visits = HashMap::new();
+                let mut finished = HashMap::new();
+                let mut published = HashMap::new();
+                let mut combined = HashMap::new();
+                for task in 0..schedule.tasks() {
+                    for segment in schedule.task(task).segments.iter().flatten() {
+                        assert!(segment.key_begin < segment.key_end);
+                        for key_block in segment.key_begin..segment.key_end {
+                            let pair = (segment.head, segment.query_block, key_block);
+                            *visits.entry(pair).or_insert(0) += 1;
                         }
-                        previous = Some(worker);
+                        let item = (segment.head, segment.query_block);
+                        match segment.end {
+                            AttentionSegmentEnd::Finish => {
+                                *finished.entry(item).or_insert(0) += 1;
+                            }
+                            AttentionSegmentEnd::Publish => {
+                                assert!(published.insert(task, *segment).is_none());
+                            }
+                            AttentionSegmentEnd::CombineAndFinish { partner } => {
+                                *finished.entry(item).or_insert(0) += 1;
+                                assert!(combined.insert(partner, *segment).is_none());
+                            }
+                        }
                     }
                 }
-                // With fewer workers than Minions, every shire is still used.
-                if workers >= n_shires {
-                    assert!(previous.is_some(), "shire {shire} idle");
+                let key_blocks = |query_block: u64| if causal { query_block + 1 } else { n };
+                let expected: u64 = (0..n).map(key_blocks).sum::<u64>() * 3;
+                assert_eq!(visits.len() as u64, expected, "{schedule:?}");
+                assert!(visits.values().all(|&count| count == 1), "{schedule:?}");
+                for (head, query_block, key_block) in visits.keys() {
+                    assert!(*head < 3 && *query_block < n && *key_block < key_blocks(*query_block));
+                }
+                assert_eq!(finished.len() as u64, 3 * n);
+                assert!(finished.values().all(|&count| count == 1));
+                // Each published state is combined once, into the same item.
+                assert_eq!(published.len(), combined.len());
+                for (task, publication) in &published {
+                    let combination = combined[task];
+                    assert_eq!(publication.head, combination.head);
+                    assert_eq!(publication.query_block, combination.query_block);
                 }
             }
-            assert!(
-                seen.iter().all(|&count| count == 1),
-                "{workers} on {n_shires}"
-            );
-            assert_eq!(partition.worker_of_minion(n_shires, 0, n_shires), None);
         }
+    }
+
+    #[test]
+    fn steps_read_key_block_t_or_n_minus_t() {
+        for n in 1..=12 {
+            for schedule in schedules(2, n, 1) {
+                let n = u64::from(n);
+                for task in 0..schedule.tasks() {
+                    let mut step = 0;
+                    for segment in schedule.task(task).segments.iter().flatten() {
+                        for index in 0..segment.key_blocks() {
+                            let key_block = segment.key_block(index);
+                            assert!(
+                                key_block == step || key_block == n - step,
+                                "{schedule:?} task {task} step {step}: key block {key_block}"
+                            );
+                            step += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn publishing_tasks_never_wait() {
+        for n in 1..=12 {
+            for schedule in schedules(2, n, 1) {
+                for task in 0..schedule.tasks() {
+                    let segments = schedule.task(task).segments;
+                    let publishes = segments
+                        .iter()
+                        .flatten()
+                        .any(|segment| segment.end == AttentionSegmentEnd::Publish);
+                    let waits = segments.iter().flatten().any(|segment| {
+                        matches!(segment.end, AttentionSegmentEnd::CombineAndFinish { .. })
+                    });
+                    assert!(!(publishes && waits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minions_take_every_task_once() {
+        for (batch_heads, seq, n_shires) in [
+            (32, 512, 32),
+            (8, 128, 32),
+            (1, 16, 3),
+            (5, 80, 3),
+            (70, 512, 2),
+        ] {
+            for schedule in schedules(batch_heads, seq / 16, n_shires) {
+                let mut seen = vec![0_u32; schedule.tasks() as usize];
+                for shire in 0..n_shires {
+                    for minion in 0..MINIONS_PER_SHIRE {
+                        for task in schedule.minion_tasks(shire, minion) {
+                            seen[task as usize] += 1;
+                            assert_eq!(
+                                schedule.minion_of_task(task),
+                                u64::from(shire * MINIONS_PER_SHIRE + minion)
+                            );
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|&count| count == 1), "{schedule:?}");
+                assert_eq!(schedule.minion_tasks(n_shires, 0).count(), 0);
+                // With split pairs each Minion has at most one task.
+                if schedule.kind() == ATTENTION_SCHEDULE_SPLIT_PAIRS {
+                    for shire in 0..n_shires {
+                        assert!(schedule.shire_tasks(u64::from(shire)).count() <= 32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn critical_path_of_the_causal_schedules() {
+        // 32 heads of 32 query blocks on 32 shires.
+        let critical = |kind| {
+            AttentionSchedule::new(32, 512, 512, true, kind, 32)
+                .unwrap()
+                .critical_key_blocks()
+        };
+        assert_eq!(critical(ATTENTION_SCHEDULE_ITEMS), 32);
+        // 512 pairs of 33 key blocks on 1,024 Minions.
+        assert_eq!(critical(ATTENTION_SCHEDULE_PAIRS), 33);
+        assert_eq!(critical(ATTENTION_SCHEDULE_SPLIT_PAIRS), 17);
+        // 32 heads on 16 shires: items take two rounds of up to 32 blocks,
+        // pairs one round of 33.
+        let half = |kind| {
+            AttentionSchedule::new(32, 512, 512, true, kind, 16)
+                .unwrap()
+                .critical_key_blocks()
+        };
+        assert_eq!(half(ATTENTION_SCHEDULE_ITEMS), 64);
+        assert_eq!(half(ATTENTION_SCHEDULE_PAIRS), 33);
     }
 
     /// Partial softmax state of 16 queries: running maximum, running sum and
@@ -564,18 +766,18 @@ mod tests {
                 .sum()
         }
 
-        /// Online softmax over key blocks `[key_begin, key_end)` of `item`,
-        /// as `attend_range` in the kernel.
-        fn attend(&self, piece: &AttentionPiece) -> Partial {
-            let query_blocks = self.seq / 16;
-            let head = piece.item as usize / query_blocks;
-            let query_block = piece.item as usize % query_blocks;
+        /// Online softmax over the key blocks of `segment`, in its order, as
+        /// `attend_range` in the kernel.
+        fn attend(&self, segment: &AttentionSegment) -> Partial {
+            let head = segment.head as usize;
+            let query_block = segment.query_block as usize;
             let mut partial = Partial {
                 maximum: vec![f64::NEG_INFINITY; 16],
                 sum: vec![0.0; 16],
                 output: vec![vec![0.0; self.head_dim]; 16],
             };
-            for key_block in piece.key_begin as usize..piece.key_end as usize {
+            for index in 0..segment.key_blocks() {
+                let key_block = segment.key_block(index) as usize;
                 for lane in 0..16 {
                     let query = query_block * 16 + lane;
                     let scores: Vec<f64> = (0..16)
@@ -626,71 +828,41 @@ mod tests {
         }
     }
 
-    /// Runs every worker's plan in the f64 model, combining published
-    /// partial results as the kernel does, and checks that each unit is
-    /// computed once, each item is written once, and every output matches
-    /// the exact softmax.
-    fn check_schedule(batch_heads: u32, seq: u32, causal: bool, workers: u32) {
+    /// Runs every task in the f64 model, combining published partial
+    /// results as the kernel does, and checks every output against the exact
+    /// softmax.
+    fn check_schedule(batch_heads: u32, seq: u32, causal: bool, kind: u32, n_shires: u32) {
         let head_dim = 4;
         let model = Model::new(batch_heads as usize, seq as usize, head_dim, causal);
-        let partition = AttentionPartition::new(batch_heads, seq, seq, causal, workers).unwrap();
-        let mut unit_visits = vec![0_u32; partition.total_units() as usize];
-        let mut visit = |piece: &AttentionPiece| {
-            let first = partition.item_first_unit(piece.item);
-            for key_block in piece.key_begin..piece.key_end {
-                unit_visits[(first + key_block) as usize] += 1;
-            }
+        let schedule =
+            AttentionSchedule::new(batch_heads, seq, seq, causal, kind, n_shires).unwrap();
+        let segments = || {
+            (0..schedule.tasks()).flat_map(|task| {
+                schedule
+                    .task(task)
+                    .segments
+                    .into_iter()
+                    .flatten()
+                    .map(move |s| (task, s))
+            })
         };
 
-        // The published pieces, which wait for nothing.
-        let mut published: HashMap<u64, (u64, Partial)> = HashMap::new();
-        for worker in 0..partition.workers() {
-            if let Some(piece) = partition.plan(worker).published {
-                assert!(piece.key_end < partition.item_key_blocks(piece.item));
-                visit(&piece);
-                published.insert(worker, (piece.item, model.attend(&piece)));
+        // The published states, which wait for nothing.
+        let mut published = HashMap::new();
+        for (task, segment) in segments() {
+            if segment.end == AttentionSegmentEnd::Publish {
+                published.insert(task, model.attend(&segment));
             }
         }
 
-        // Whole items and completed pieces, each written once.
-        let mut outputs: HashMap<u64, Vec<Vec<f64>>> = HashMap::new();
-        let normalise = |partial: &Partial| -> Vec<Vec<f64>> {
-            (0..16)
-                .map(|lane| {
-                    partial.output[lane]
-                        .iter()
-                        .map(|o| o / partial.sum[lane])
-                        .collect()
-                })
-                .collect()
-        };
-        for worker in 0..partition.workers() {
-            let plan = partition.plan(worker);
-            for item in plan.first_whole_item..plan.end_whole_item {
-                let piece = AttentionPiece {
-                    item,
-                    key_begin: 0,
-                    key_end: partition.item_key_blocks(item),
-                };
-                visit(&piece);
-                assert!(
-                    outputs
-                        .insert(item, normalise(&model.attend(&piece)))
-                        .is_none()
-                );
-            }
-            if let Some(piece) = plan.completed {
-                assert_eq!(piece.key_end, partition.item_key_blocks(piece.item));
-                assert!(piece.key_begin > 0);
-                assert!(plan.first_contributor < worker);
-                visit(&piece);
-                let mut own = model.attend(&piece);
-                for contributor in plan.first_contributor..worker {
-                    let (item, other) = &published[&contributor];
-                    assert_eq!(
-                        *item, piece.item,
-                        "worker {contributor} published another item"
-                    );
+        let mut outputs = HashMap::new();
+        for (_, segment) in segments() {
+            let mut own = model.attend(&segment);
+            match segment.end {
+                AttentionSegmentEnd::Publish => continue,
+                AttentionSegmentEnd::Finish => {}
+                AttentionSegmentEnd::CombineAndFinish { partner } => {
+                    let other = &published[&partner];
                     for lane in 0..16 {
                         let maximum = own.maximum[lane].max(other.maximum[lane]);
                         let own_scale = (own.maximum[lane] - maximum).exp();
@@ -704,22 +876,25 @@ mod tests {
                         own.maximum[lane] = maximum;
                     }
                 }
-                assert!(outputs.insert(piece.item, normalise(&own)).is_none());
             }
+            let rows: Vec<Vec<f64>> = (0..16)
+                .map(|lane| own.output[lane].iter().map(|o| o / own.sum[lane]).collect())
+                .collect();
+            let item = (segment.head as usize, segment.query_block as usize);
+            assert!(outputs.insert(item, rows).is_none());
         }
 
-        assert!(unit_visits.iter().all(|&visits| visits == 1));
-        let items = u64::from(batch_heads) * partition.query_blocks();
-        assert_eq!(outputs.len() as u64, items);
-        for (&item, rows) in &outputs {
-            let query_blocks = partition.query_blocks() as usize;
-            let head = item as usize / query_blocks;
+        assert_eq!(
+            outputs.len() as u64,
+            u64::from(batch_heads) * schedule.query_blocks()
+        );
+        for (&(head, query_block), rows) in &outputs {
             for (lane, row) in rows.iter().enumerate() {
-                let query = item as usize % query_blocks * 16 + lane;
+                let query = query_block * 16 + lane;
                 for (device, exact) in row.iter().zip(model.reference(head, query)) {
                     assert!(
                         (device - exact).abs() < 1e-12,
-                        "item {item} lane {lane}: {device} vs {exact}"
+                        "head {head} query {query}: {device} vs {exact}"
                     );
                 }
             }
@@ -727,17 +902,21 @@ mod tests {
     }
 
     #[test]
-    fn split_schedule_matches_exact_softmax_causal() {
-        // From one worker (no splitting) to one unit per worker.
-        for workers in [1, 2, 7, 13, 36, 72] {
-            check_schedule(2, 128, true, workers);
+    fn schedules_match_exact_softmax_causal() {
+        // Even and odd numbers of query blocks.
+        for seq in [16, 48, 128, 144] {
+            for kind in [
+                ATTENTION_SCHEDULE_ITEMS,
+                ATTENTION_SCHEDULE_PAIRS,
+                ATTENTION_SCHEDULE_SPLIT_PAIRS,
+            ] {
+                check_schedule(2, seq, true, kind, 1);
+            }
         }
     }
 
     #[test]
-    fn split_schedule_matches_exact_softmax_non_causal() {
-        for workers in [1, 3, 8, 11, 32] {
-            check_schedule(2, 64, false, workers);
-        }
+    fn schedules_match_exact_softmax_non_causal() {
+        check_schedule(2, 64, false, ATTENTION_SCHEDULE_ITEMS, 1);
     }
 }

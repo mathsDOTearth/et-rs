@@ -15,10 +15,13 @@
 //!   maximum changes between blocks and the rescaling factor is far from 1;
 //! - `head_dim` 16, 64 and 128 (one, four and eight tiles per product);
 //! - a single work item on a multi-shire launch (idle Minions and shires);
-//! - items split between workers and combined through L3: causal launches,
-//!   one with a single (query block, key block) pair per worker, so that an
-//!   item of `k` key blocks is computed by `k` workers, and a non-causal
-//!   launch with more items than Minions;
+//! - each causal schedule: items (one task per query block, as in et-llm
+//!   0.1.0), pairs (query blocks `p` and `n - 1 - p` in one task, the second
+//!   in descending key order) and split pairs (each pair shared by two tasks
+//!   and combined through L3), with an even and an odd number of query
+//!   blocks; the causal throughput case is run under all three, so that
+//!   their cycle counts compare directly;
+//! - a non-causal launch with more items than Minions;
 //! - the effect of K/V sharing within a shire: a non-causal launch with one
 //!   query block per head, so that each Minion streams its own K and V, with
 //!   the same per-Minion work as the non-causal throughput case, in which the
@@ -35,7 +38,9 @@
 use std::env;
 use std::time::Instant;
 
-use et_llm::attention::{AttentionBuffers, AttentionShape, VLayout, alloc_workspace, attention};
+use et_llm::attention::{
+    AttentionBuffers, AttentionShape, Schedule, VLayout, alloc_workspace, attention,
+};
 use et_soc1::{Device, Error, Result};
 
 /// Absolute tolerance on each output element. Every output is a convex
@@ -70,19 +75,24 @@ fn case(
     }
 }
 
+/// [`case`] with the schedule fixed rather than chosen by the launcher.
+fn scheduled_case(
+    name: &str,
+    dimensions: (u32, u32, u32, u32),
+    v_layout: VLayout,
+    schedule: Schedule,
+) -> Case {
+    let mut scheduled = case(name, dimensions, true, v_layout);
+    scheduled.shape.schedule = Some(schedule);
+    scheduled
+}
+
 fn cases(n_shires: u32) -> Vec<Case> {
     use VLayout::{RowMajor, Transposed};
     let mut sharp = case("sharp softmax", (4, 64, 256, 64), false, RowMajor);
     sharp.shape.scale = 1.0;
-    let mut finest = case(
-        "causal, one pair per worker",
-        (8, 128, 128, 64),
-        true,
-        RowMajor,
-    );
-    finest.shape.min_block_pairs_per_worker = 1;
     // 16 items per head: 32 more items than Minions.
-    let split_heads = 2 * n_shires + 2;
+    let excess_heads = 2 * n_shires + 2;
     // One item per head and per Minion.
     let unshared_heads = n_shires * 32;
     vec![
@@ -102,10 +112,42 @@ fn cases(n_shires: u32) -> Vec<Case> {
         ),
         case("causal", (8, 128, 128, 64), true, RowMajor),
         case("causal, V transposed", (8, 128, 128, 64), true, Transposed),
-        finest,
+        scheduled_case(
+            "causal, items",
+            (8, 128, 128, 64),
+            RowMajor,
+            Schedule::Items,
+        ),
+        scheduled_case(
+            "causal, pairs",
+            (8, 128, 128, 64),
+            RowMajor,
+            Schedule::Pairs,
+        ),
+        // Nine query blocks: a singleton middle task under pairs, and an
+        // unpaired middle block under split pairs. 27 tasks fit on one shire.
+        case("causal, odd blocks", (3, 144, 144, 64), true, RowMajor),
+        scheduled_case(
+            "causal, odd blocks, pairs",
+            (3, 144, 144, 64),
+            RowMajor,
+            Schedule::Pairs,
+        ),
         sharp,
         case("head_dim 128", (4, 128, 256, 128), false, RowMajor),
         case("throughput, causal", (32, 512, 512, 64), true, RowMajor),
+        scheduled_case(
+            "throughput, causal, items",
+            (32, 512, 512, 64),
+            RowMajor,
+            Schedule::Items,
+        ),
+        scheduled_case(
+            "throughput, causal, pairs",
+            (32, 512, 512, 64),
+            RowMajor,
+            Schedule::Pairs,
+        ),
         case(
             "throughput, non-causal",
             (32, 512, 512, 64),
@@ -119,8 +161,8 @@ fn cases(n_shires: u32) -> Vec<Case> {
             Transposed,
         ),
         case(
-            "non-causal, split items",
-            (split_heads, 256, 256, 64),
+            "non-causal, excess items",
+            (excess_heads, 256, 256, 64),
             false,
             RowMajor,
         ),
@@ -296,15 +338,21 @@ fn run_case(
             )
         },
     );
+    // The longest run of key blocks on one Minion, a cost model of the
+    // schedule to set against the cycle count.
+    let critical_key_blocks = shape
+        .attention_schedule(n_shires)
+        .map_or(0, |schedule| schedule.critical_key_blocks());
     println!(
-        "  {:<28} heads {:>3}, seq {:>3} x {:>3}, d {:>3}, workers {:>4}: {} ({cycles} cycles, \
-         {rate_text}), max error {max_error:.2e}",
+        "  {:<28} heads {:>4}, seq {:>3} x {:>3}, d {:>3}, {:<11} path {:>3}: {} ({cycles} \
+         cycles, {rate_text}), max error {max_error:.2e}",
         case.name,
         shape.batch_heads,
         shape.seq_q,
         shape.seq_kv,
         shape.head_dim,
-        shape.workers(n_shires),
+        shape.resolved_schedule(n_shires).name(),
+        critical_key_blocks,
         if failures == 0 {
             "pass".to_string()
         } else {

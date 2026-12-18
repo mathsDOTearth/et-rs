@@ -30,14 +30,17 @@
 //! than across the lanes of one register, which the PS unit cannot do in one
 //! instruction. The output accumulates likewise transposed, `O^T = V^T P^T`.
 //!
-//! # Per-item algorithm
+//! # Per-segment algorithm
 //!
-//! A work item is one head and one block of 16 queries.
+//! A segment is a run of key blocks of one head and one block of 16
+//! queries, visited in ascending or descending order. The online softmax is
+//! indifferent to the order of the key blocks; with causal masking the mask
+//! is added to the diagonal block wherever it falls in the run.
 //!
 //! ```text
 //! QT = (Q_block * scale * log2 e)^T             head_dim lines of 16 queries
 //! m = -inf; l = 0
-//! for each key block kb (up to the diagonal when causal):
+//! for each key block kb of the segment, in its order:
 //!     ST = K_kb QT^T            (16 keys x 16 queries; TensorFMA32)
 //!     ST += MASK                (diagonal block, causal only)
 //!     m_new = max(m, max_j ST[j])
@@ -46,46 +49,55 @@
 //!     l = l * alpha + sum_j PT[j]
 //!     OT = OT * alpha + V_kb^T PT    (TensorFMA32; the first block stores)
 //!     m = m_new
-//! O_block = (OT / l)^T
+//! O_block = (OT / l)^T          (when the segment finishes the query block)
 //! ```
 //!
 //! # Distribution
 //!
-//! Only the even hart of each Minion works. The work units, one per (query
-//! block, key block) pair, are divided by `et_llm::abi::AttentionPartition`
-//! into `workers` contiguous ranges of nearly equal size, dealt to the shires
-//! in contiguous groups. Without the division by pairs, a causal launch would
-//! be bounded by its longest item, the last query block of a head, which
-//! visits `seq_q / 16` key blocks against a mean of about half that.
+//! Only the even hart of each Minion works. `et_llm::abi::AttentionSchedule`
+//! divides the launch into tasks of one or two segments and deals them to
+//! the shires in contiguous groups, and within a shire to the Minions in
+//! turn. Every schedule visits, at step `t` of a task, key block `t` or
+//! `n - t` (`n = seq_q / 16`), so that the Minions of a shire, which start
+//! together on consecutive tasks of mostly the same head, read the same K
+//! and V lines at about the same time and the shire's L2 cache serves all
+//! but the first request. Without that sharing the same work was measured
+//! 5.4 times slower.
 //!
-//! A range may begin or end part-way through an item. A worker therefore
-//! performs, in order:
+//! | Schedule | A task of a head |
+//! |---|---|
+//! | items | query block `p` over key blocks `0 ..` (`p + 1` causal, `n` otherwise) |
+//! | pairs | query block `p` over keys `0 ..= p`, then `n - 1 - p` over keys `n - 1 - p` down to 0 |
+//! | split pairs | as pairs, with each pair divided between two tasks at key block `c = n / 2 + 1` |
 //!
-//! 1. its *published* piece, if its range ends part-way through an item: the
-//!    online softmax over its key blocks of that item, with `m`, `l` and `OT`
-//!    held in its published region; the region is written back to L3, then
-//!    a flag line holding the launch epoch is written and written back;
-//! 2. its whole items;
-//! 3. its *completed* piece, if its range begins part-way through an item:
-//!    the online softmax over the remaining key blocks, including the
-//!    diagonal block when causal; then, for each earlier worker sharing the
-//!    item, it polls that worker's flag (invalidating the line to L3 before
-//!    each read), invalidates the published region, and merges it:
+//! Under split pairs, task `j >= c` visits key blocks `0 .. c` of query block
+//! `j` and then *combines and finishes*: it polls the flag of task
+//! `n - 1 - j` (invalidating the line to L3 before each read), invalidates
+//! that task's published region, and merges it:
 //!
 //! ```text
 //! m' = max(m, m_c);  a = 2^(m - m'),  b = 2^(m_c - m')
 //! l  = l a + l_c b;   OT = OT a + OT_c b;   m = m'
 //! ```
 //!
-//! Published pieces exclude the diagonal block, so their `m` is finite. No
-//! worker waits before publishing, so no wait is circular. A flag not seen
-//! within `COMBINE_TIMEOUT_CYCLES` sets `l` to NaN, so that the output rows
-//! of the item read as NaN, and the kernel returns `STATUS_COMBINE_TIMEOUT`.
+//! Task `j < c` finishes query block `j`, then visits key blocks
+//! `n - 1 - j` down to `c` of query block `n - 1 - j` with `m`, `l` and `OT`
+//! held in its published region, *publishes*: writes the region back to L3,
+//! then writes a flag line holding the launch epoch and writes it back.
+//!
+//! Both parts of a divided query block hold a finite `m` for every query:
+//! the combining part contains no masked entry, and the published part
+//! contains the diagonal block, where each query sees at least its own key.
+//! No task waits before publishing, and the schedule gives every task a
+//! Minion of its own, so no wait is circular. A flag not seen within
+//! `COMBINE_TIMEOUT_CYCLES` sets `l` to NaN, so that the output rows of the
+//! query block read as NaN, and the kernel returns `STATUS_COMBINE_TIMEOUT`.
 //!
 //! # Memory and coherence
 //!
-//! Worker `w` has a workspace region (`attention_workspace_bytes_per_minion`)
-//! at `workspace + w * size`, laid out in 64-byte lines:
+//! Minion `m` of shire `s` has a workspace region
+//! (`attention_workspace_bytes_per_minion`) at `workspace + (32 s + m) *
+//! size`, laid out in 64-byte lines:
 //!
 //! | Lines | Contents |
 //! |---|---|
@@ -103,7 +115,7 @@
 //! data cache. `QT` and `PT`, which the hart writes and the tensor unit then
 //! reads, are therefore written back to L2 first. Q is invalidated before the
 //! hart reads it, and O is written back to memory after. The published lines
-//! and the flag are written by their worker only, so the reader's
+//! and the flag are written by their Minion only, so the reader's
 //! invalidations discard no dirty data.
 //!
 //! # Floating point and the compiler
@@ -133,7 +145,7 @@ use et_kernel::tensor::{
 use et_kernel::{hart_id, kernel_entry, shire_id, timestamp};
 use et_llm::abi::{
     ATTENTION_BLOCK, ATTENTION_V_ROW_MAJOR, ATTENTION_V_TRANSPOSED, AttentionArgs,
-    AttentionPartition, AttentionPiece, attention_workspace_bytes_per_minion,
+    AttentionSchedule, AttentionSegment, AttentionSegmentEnd, attention_workspace_bytes_per_minion,
 };
 
 kernel_entry!();
@@ -158,13 +170,13 @@ const STATUS_BAD_ARGUMENTS: i64 = 1;
 /// Return code when a published partial result did not arrive in time.
 const STATUS_COMBINE_TIMEOUT: i64 = 2;
 
-/// Cycles for which a worker polls the flag of an earlier worker before
-/// abandoning the combination: about 3.6 s at 600 MHz. The earlier worker
-/// computes its published piece first, so the wait is ordinarily short; the
-/// bound guards against a worker that never runs.
+/// Cycles for which a task polls the flag of its partner before abandoning
+/// the combination: about 3.6 s at 600 MHz. The partner publishes after at
+/// most as many key blocks as the waiting task has visited, so the wait is
+/// ordinarily short; the bound guards against a Minion that never runs.
 const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 
-/// Addresses of one worker's workspace regions.
+/// Addresses of one Minion's workspace regions.
 ///
 /// `output_transposed`, `row_maximum` and `row_sum` are where the online
 /// softmax keeps its state; [`Workspace::publishing`] redirects them to the
@@ -253,30 +265,24 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
 
     // Repeats the launcher's checks that protect the kernel itself: a zero
     // or misaligned dimension would divide by zero or run the tensor unit off
-    // the end of a buffer, and a worker count beyond the Minions or the work
-    // units would leave work unassigned.
+    // the end of a buffer, and a split-pairs schedule with more tasks than
+    // Minions would make a task wait on one queued behind it.
     let block = ATTENTION_BLOCK;
-    let dimensions_valid = args.batch_heads != 0
-        && [args.seq_q, args.seq_kv, args.head_dim]
-            .iter()
-            .all(|&value| value != 0 && value % block == 0)
-        && (args.causal == 0 || args.seq_q == args.seq_kv)
+    let dimensions_valid = args.head_dim != 0
+        && args.head_dim.is_multiple_of(block)
         && (args.v_layout == ATTENTION_V_ROW_MAJOR || args.v_layout == ATTENTION_V_TRANSPOSED)
-        && u64::from(args.workers) <= u64::from(args.n_shires) * u64::from(MINIONS_PER_SHIRE)
         && args.epoch != 0;
-    let partition = AttentionPartition::new(
+    let schedule = AttentionSchedule::new(
         args.batch_heads,
         args.seq_q,
         args.seq_kv,
         args.causal != 0,
-        args.workers,
+        args.schedule,
+        args.n_shires,
     );
-    let partition = match partition {
-        Some(partition) if dimensions_valid => partition,
+    let schedule = match schedule {
+        Some(schedule) if dimensions_valid => schedule,
         _ => return STATUS_BAD_ARGUMENTS,
-    };
-    let Some(worker) = partition.worker_of_minion(shire, minion_in_shire, args.n_shires) else {
-        return 0;
     };
 
     let dimensions = Dimensions {
@@ -286,67 +292,61 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
         causal: args.causal != 0,
         v_transposed: args.v_layout == ATTENTION_V_TRANSPOSED,
     };
-    let workspace = worker_workspace(args, &dimensions, worker);
+    let minion = u64::from(shire) * u64::from(MINIONS_PER_SHIRE) + u64::from(minion_in_shire);
+    let workspace = minion_workspace(args, &dimensions, minion);
+    let mut tasks = schedule.minion_tasks(shire, minion_in_shire).peekable();
+    if tasks.peek().is_none() {
+        return 0;
+    }
     if dimensions.causal {
-        // SAFETY: the mask tile lies within this worker's workspace.
+        // SAFETY: the mask tile lies within this Minion's workspace.
         unsafe { build_causal_mask(workspace.mask) };
     }
 
-    // See the module documentation for the order of the pieces.
-    let plan = partition.plan(worker);
-    let query_blocks = partition.query_blocks();
-    let split = |item: u64| {
-        (
-            (item / query_blocks) as usize,
-            (item % query_blocks) as usize,
-        )
-    };
     let mut status = 0;
-    // SAFETY (all three steps): the launcher validated the buffers for these
-    // dimensions; the workspace region of this worker is written by this
-    // hart only, and those of other workers are only read.
-    unsafe {
-        if let Some(piece) = plan.published {
-            let (head, query_block) = split(piece.item);
-            let publishing = workspace.publishing();
-            attend_range(args, &dimensions, &publishing, head, query_block, &piece);
-            publish(&workspace, dimensions.head_dim, args.epoch);
-        }
-        for item in plan.first_whole_item..plan.end_whole_item {
-            let (head, query_block) = split(item);
-            let whole = AttentionPiece {
-                item,
-                key_begin: 0,
-                key_end: partition.item_key_blocks(item),
-            };
-            attend_range(args, &dimensions, &workspace, head, query_block, &whole);
-            finish(args, &dimensions, &workspace, head, query_block);
-        }
-        if let Some(piece) = plan.completed {
-            let (head, query_block) = split(piece.item);
-            attend_range(args, &dimensions, &workspace, head, query_block, &piece);
-            for contributor in plan.first_contributor..worker {
-                let published = worker_workspace(args, &dimensions, contributor);
-                if !combine(&workspace, &published, dimensions.head_dim, args.epoch) {
-                    // l = NaN makes every output row of the item NaN.
-                    broadcast_ps_bits(QUIET_NAN_BITS, 0);
-                    store_ps(0, workspace.row_sum);
-                    store_ps(0, workspace.row_sum + HIGH_HALF);
-                    status = STATUS_COMBINE_TIMEOUT;
-                    break;
+    for task in tasks {
+        for segment in schedule.task(task).segments.into_iter().flatten() {
+            let head = segment.head as usize;
+            let query_block = segment.query_block as usize;
+            // SAFETY: the launcher validated the buffers for these
+            // dimensions; the workspace region of this Minion is written by
+            // this hart only, and those of other Minions are only read.
+            unsafe {
+                match segment.end {
+                    AttentionSegmentEnd::Finish => {
+                        attend_range(args, &dimensions, &workspace, &segment);
+                        finish(args, &dimensions, &workspace, head, query_block);
+                    }
+                    AttentionSegmentEnd::Publish => {
+                        attend_range(args, &dimensions, &workspace.publishing(), &segment);
+                        publish(&workspace, dimensions.head_dim, args.epoch);
+                    }
+                    AttentionSegmentEnd::CombineAndFinish { partner } => {
+                        attend_range(args, &dimensions, &workspace, &segment);
+                        let published =
+                            minion_workspace(args, &dimensions, schedule.minion_of_task(partner));
+                        if !combine(&workspace, &published, dimensions.head_dim, args.epoch) {
+                            // l = NaN makes every output row of the query
+                            // block NaN.
+                            broadcast_ps_bits(QUIET_NAN_BITS, 0);
+                            store_ps(0, workspace.row_sum);
+                            store_ps(0, workspace.row_sum + HIGH_HALF);
+                            status = STATUS_COMBINE_TIMEOUT;
+                        }
+                        finish(args, &dimensions, &workspace, head, query_block);
+                    }
                 }
             }
-            finish(args, &dimensions, &workspace, head, query_block);
         }
     }
     status
 }
 
-/// The workspace region of `worker`.
-fn worker_workspace(args: &AttentionArgs, dimensions: &Dimensions, worker: u64) -> Workspace {
+/// The workspace region of global Minion `minion` (`32 s + m`).
+fn minion_workspace(args: &AttentionArgs, dimensions: &Dimensions, minion: u64) -> Workspace {
     let region_bytes = attention_workspace_bytes_per_minion(args.head_dim) as usize;
     Workspace::new(
-        args.workspace as usize + worker as usize * region_bytes,
+        args.workspace as usize + minion as usize * region_bytes,
         dimensions.head_dim,
     )
 }
@@ -371,9 +371,9 @@ unsafe fn build_causal_mask(mask: usize) {
     }
 }
 
-/// Runs the online softmax of the queries `16 * query_block ..` of `head`
-/// over key blocks `piece.key_begin .. piece.key_end`, leaving the
-/// unnormalised `OT` and the statistics `m` and `l` in `workspace`.
+/// Runs the online softmax of the queries of `segment` over its key blocks,
+/// in the segment's order and from a fresh state, leaving the unnormalised
+/// `OT` and the statistics `m` and `l` in `workspace`.
 ///
 /// # Safety
 /// The arguments must describe valid device buffers, and `workspace` must be
@@ -382,10 +382,10 @@ unsafe fn attend_range(
     args: &AttentionArgs,
     dimensions: &Dimensions,
     workspace: &Workspace,
-    head: usize,
-    query_block: usize,
-    piece: &AttentionPiece,
+    segment: &AttentionSegment,
 ) {
+    let head = segment.head as usize;
+    let query_block = segment.query_block as usize;
     let head_dim = dimensions.head_dim;
     let row_bytes = head_dim * 4;
     let block_rows_bytes = BLOCK * row_bytes;
@@ -430,14 +430,14 @@ unsafe fn attend_range(
         store_ps(0, workspace.row_sum);
         store_ps(0, workspace.row_sum + HIGH_HALF);
 
-        for key_block in piece.key_begin as usize..piece.key_end as usize {
+        for index in 0..segment.key_blocks() {
+            let key_block = segment.key_block(index) as usize;
             compute_scores(args, dimensions, workspace, head, key_block);
             if dimensions.causal && key_block == query_block {
                 apply_mask(workspace);
             }
             update_softmax(workspace);
-            let first = key_block == piece.key_begin as usize;
-            accumulate_output(args, dimensions, workspace, head, key_block, first);
+            accumulate_output(args, dimensions, workspace, head, key_block, index == 0);
         }
     }
 }
@@ -508,7 +508,7 @@ unsafe fn publish(workspace: &Workspace, head_dim: usize, epoch: u32) {
     }
 }
 
-/// Waits for the flag of `published` (another worker's workspace) to hold
+/// Waits for the flag of `published` (another Minion's workspace) to hold
 /// `epoch`, then merges its published partial result into the state of
 /// `workspace` (see the module documentation). Returns `false`, leaving
 /// `workspace` unchanged, if the flag does not arrive within
@@ -519,7 +519,7 @@ unsafe fn publish(workspace: &Workspace, head_dim: usize, epoch: u32) {
 ///
 /// # Safety
 /// `workspace` must be private to this hart, and `published` the workspace
-/// of another worker of the same launch.
+/// of another Minion of the same launch.
 unsafe fn combine(
     workspace: &Workspace,
     published: &Workspace,
@@ -729,7 +729,7 @@ unsafe fn update_softmax(workspace: &Workspace) {
 }
 
 /// `OT = OT * alpha + V_kb^T PT`, one 16-element tile of the head dimension
-/// at a time. On the first key block of a piece (`first`) `OT` is stored
+/// at a time. On the first key block of a segment (`first`) `OT` is stored
 /// without rescaling, since its previous contents are undefined (and
 /// `0 * NaN` would be NaN).
 ///

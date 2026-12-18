@@ -15,13 +15,14 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   block, updates the running row maximum and row sum and rescales the output
   accumulator with PS vector instructions (`FMAX.PS`, `FSUB.PS`, `FEXP.PS`,
   `FADD.PS`, `FMADD.PS`), and accumulates `V^T P^T` with a second TensorFMA32.
-  Row-major V is transposed on load by TensorLoadTranspose32. The work, one
-  unit per (query block, key block) pair, is divided into balanced
-  contiguous ranges, one per worker (`et_llm::abi::AttentionPartition`), so
-  that causal launches are not bounded by their longest query block. An item
-  divided between workers is computed in pieces, whose partial results are
-  published through L3 and combined by the worker holding the item's last key
-  block. The host launcher is `et_llm::attention::attention`.
+  Row-major V is transposed on load by TensorLoadTranspose32. The work is
+  divided into tasks by `et_llm::abi::AttentionSchedule`, which keeps the
+  Minions of a shire reading the same key blocks together (at step `t`, key
+  block `t` or `n - t`), so that the shire's L2 cache shares K and V between
+  them. Causal launches pair query blocks `p` and `n - 1 - p` in one task,
+  the second visited in descending key order, and, when every Minion can
+  take one, divide each pair between two Minions whose partial results are
+  combined through L3. The host launcher is `et_llm::attention::attention`.
 
 | Operation | Implementation |
 |---|---|

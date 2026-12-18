@@ -109,8 +109,9 @@ for each key block kb (up to the diagonal when causal):
 O_block = (OT / l)^T
 ```
 
-Each item, or each piece of an item (see [Distribution](#distribution)), sets
-`m` to -inf and `l` to 0 before its first block, so `alpha` is
+Each segment, a run of key blocks of one item visited in ascending or
+descending order (see [Distribution](#distribution)), sets `m` to -inf and
+`l` to 0 before its first block, so `alpha` is
 `2^(-inf) = 0` on that block. `OT` is not initialised: the first `P V`
 product is stored rather than accumulated, since a NaN left in the workspace
 by an earlier item or launch would survive multiplication by zero. In the
@@ -127,64 +128,95 @@ implementation (single tile, several key blocks, causal, both V layouts,
 As in `sgemm-rs`, only the even hart of each Minion issues tensor and PS
 instructions; the odd hart returns immediately.
 
-### Work units
+### Causal imbalance
 
 Version 0.1.0 assigned whole items (a head and 16 queries) to Minions. Under a
 causal mask the items of a head differ in cost: query block `q` visits `q + 1`
 key blocks, so the last query block of a 512-token head visits 32 against a
 mean of 16.5, and with one item per Minion the launch lasted as long as the
-longest item (see [Measured performance](#measured-performance)). Pairing long
-and short items on one Minion cannot help when there are no more items than
-Minions, so 0.2.0 divides the work by key range as well.
+longest item (see [Measured performance](#measured-performance)).
 
-The unit of work is one (query block, key block) pair of one head: one 16 x 16
-score tile and its share of the output. Units are numbered head-major, then by
-query block, then by ascending key block, so that the units of an item are
-consecutive and, when causal, end with its diagonal block. With `T` units and
-`W` workers, worker `w` takes units `[floor(w T / W), floor((w + 1) T / W))`.
-`et_llm::abi::AttentionPartition` implements this arithmetic once, in `no_std`
-code that the kernel and the host share.
+### K and V sharing
 
-`AttentionShape::workers(n_shires)` chooses `W`: at most one worker per
-Minion, and at most one per `min_block_pairs_per_worker` units (default 4),
-so that a small problem is not split into pieces whose fixed costs exceed
-their work. Without causal masking all items cost the same, so when the items
-fit within that bound each worker takes exactly one item and none is split;
-the non-causal 32-head 512 x 512 case is partitioned exactly as in 0.1.0.
+A first 0.2.0 design divided the (query block, key block) pairs of the launch
+into contiguous ranges of equal size, one per Minion, splitting items where
+the ranges required and combining the parts through L3. On aifoundry3 it was
+correct in every case but no faster: the causal 32-head 512 x 512 case took
+1,349,272 and 1,352,766 cycles, against 1,227,663 and 1,287,691 under 0.1.0.
 
-The workers are dealt to the shires in contiguous groups: shire `s` takes the
-workers from `ceil(s W / n_shires)`. Consecutive workers mostly share the K
-and V of one head, which therefore stay in one shire's L2 cache, and a launch
-with fewer workers than Minions still spreads across every shire.
+A diagnostic case located the cause. With 1,024 heads of one query block
+each (16 x 512, `head_dim` 64), every Minion performs the same work as in the
+non-causal 32-head 512 x 512 case, but streams K and V that no other Minion
+reads. It took 7,009,486 cycles, against 1,293,375: 5.4 times longer, at an
+aggregate K and V rate of about 23 GB/s. The kernel is bound by its K and V
+loads, and in the throughput cases the shire L2 cache serves the 32 Minions
+of a shire with one fetch per line, because they read the same key block of
+the same head at about the same time. The equal ranges started Minions at
+different key blocks of different items, and that sharing was lost.
 
-### Pieces and their combination
+### Lockstep schedules
 
-A range may begin or end part-way through an item. Each worker resolves its
-range into at most three kinds of piece and performs them in this order:
+The schedules of 0.2.0 therefore keep the Minions of a shire in step: at step
+`t` of a task the key block read is `t` or `n - t` (`n = seq_q / 16`). The
+online softmax is indifferent to the order in which a query block visits its
+key blocks, which the pair schedules exploit by walking the second query
+block of a task in descending order. With `c = n / 2 + 1`:
 
-1. its *published* piece, if the range ends part-way through an item: the
-   online softmax over its key blocks of that item, with `m`, `l` and the
-   unnormalised `OT` kept in the published region of its workspace. The
-   region is written back to L3, and then a flag line holding the launch
-   epoch is written and written back to L3.
-2. its whole items, computed and written as in 0.1.0.
-3. its *completed* piece, if the range begins part-way through an item. The
-   worker holding the last unit of an item owns the item. It computes its
-   own key blocks, which include the diagonal block when causal. Then, for
-   each earlier worker that shares the item, it polls that worker's flag,
-   invalidating the line to L3 before each read. When the flag holds the
-   epoch, it invalidates the published lines and merges them:
+| Schedule | `AttentionArgs::schedule` | A task of a head |
+|---|---|---|
+| items | 0 | query block `p` over key blocks `0 .. p + 1` (causal) or `0 .. n` |
+| pairs (causal) | 1 | query block `p` over `0 ..= p`, then query block `n - 1 - p` over `n - 1 - p` down to 0; a singleton middle task when `n` is odd |
+| split pairs (causal) | 2 | task `j >= c`: query block `j` over `0 .. c`, then combine; task `j < c`: query block `j` whole, then query block `n - 1 - j` over `n - 1 - j` down to `c`, published |
+
+Tasks are numbered head-major. Shire `s` takes tasks `[s k, (s + 1) k)` with
+`k = ceil(tasks / n_shires)`, so that the tasks of a head stay together in
+one shire and a small launch still uses every shire, and Minion `m` of the
+shire takes its tasks `m, m + 32, ..`. Items are dealt exactly as in 0.1.0.
+`et_llm::abi::AttentionSchedule` implements the schedules once, in `no_std`
+code that the kernel and the host share, and reports the critical path (the
+most key blocks visited by one Minion):
+
+| Causal 32 heads, 512 x 512 | items | pairs | split pairs |
+|---|---|---|---|
+| 32 shires | 32 | 33 | 17 |
+| 16 shires | 64 | 33 | not applicable |
+
+Pairs equalise the tasks but halve their number, so on 32 shires they leave
+half the Minions idle and gain nothing; they help when there are more items
+than Minions. Split pairs give every query block a Minion and shorten the
+critical path to about `n / 2 + 1` key blocks, at the cost of one combination
+per divided query block. From the 0.1.0 cost model (about 36,000 cycles per
+key block at `head_dim` 64, 80,000 fixed, and about 30,000 for a combination
+through L3) the causal throughput case should take about 0.72 million cycles
+under split pairs, against 1.23 million; the hardware measurement is pending.
+
+Unless `AttentionShape::schedule` fixes one,
+`AttentionShape::resolved_schedule` chooses: items without causal masking;
+split pairs with causal masking when `batch_heads * seq_q / 16 <= 32 n_shires`;
+pairs otherwise.
+
+### Combination under split pairs
+
+Task `j < c` performs its second segment with `m`, `l` and the unnormalised
+`OT` held in the published region of its workspace. It writes the region back
+to L3, then writes a flag line holding the launch epoch and writes that back
+to L3. Task `j >= c`, after its own `c` key blocks, polls the flag of task
+`n - 1 - j`, invalidating the line to L3 before each read. When the flag holds
+the epoch, it invalidates the published lines and merges them:
 
 ```text
 m' = max(m, m_c);   a = 2^(m - m'),   b = 2^(m_c - m')
 l  = l a + l_c b;   OT = OT a + OT_c b;   m = m'
 ```
 
-The owner then normalises the result and writes it as for a whole item.
+It then normalises the result and writes the output rows.
 
-Published pieces never contain the diagonal block, so every query has a
-finite `m` in every partial result. A worker computes its published piece
-before anything that waits, so no chain of waits can close on itself.
+Both parts hold a finite `m` for every query: the combining part contains no
+masked entry, and the published part contains the diagonal block, in which
+every query sees at least its own key. A publishing task waits for nothing,
+and split pairs is valid only when every task has a Minion of its own, so no
+chain of waits can close on itself. The publisher reaches its flag after
+`n + 1 - c` key blocks, no later than the combining task reaches its wait.
 
 The protocol is that of the `channel-bench-rs` kernel
 ([Coherence model](coherence-model.md)): write-backs to L3 complete before the
@@ -196,29 +228,23 @@ left in a reused workspace. `attention` takes one from
 other epoch issued in the process.
 
 A flag that does not arrive within 2^31 cycles (about 3.6 s) sets `l` to NaN,
-so every output row of the item reads as NaN. The kernel then returns status
-2. Whether the firmware reports a kernel's return value to the host is not
-established, hence the NaN.
+so every output row of the query block reads as NaN. The kernel then returns
+status 2. Whether the firmware reports a kernel's return value to the host is
+not established, hence the NaN.
 
-The host unit tests run the schedule in an f64 model for causal and
-non-causal shapes. They cover every worker count from one worker (no
-splitting) to one unit per worker. They check that each unit is computed
-once, each item is written once, each owner combines only partial results of
-its own item, and every output matches the exact softmax to 1e-12.
-
-### Expected effect
-
-The causal 32-head 512 x 512 case has `T = 32 * 528 = 16,896` units, or 16.5
-per worker on 1,024 Minions, against the 32 of the longest item in 0.1.0. A
-worker with split pieces prepares its query block once more per piece and
-combines up to one partial result for each worker that shares its completed
-item.
+The host unit tests check, for every schedule over even and odd block counts
+and several shire counts, that each (query block, key block) pair is visited
+exactly once, that step `t` of every task reads key block `t` or `n - t`, that
+every publishing task's partner combines it and no publisher waits, and that
+the Minions take every task exactly once. They also run each schedule in an
+f64 model of the online softmax and its combination, and compare every output
+with the exact softmax to 1e-12.
 
 ## Workspace and coherence
 
-Worker `w` owns a workspace region of
+Minion `m` of shire `s` owns a workspace region of
 `attention_workspace_bytes_per_minion(head_dim)` bytes at
-`workspace + w * size`, laid out in 64-byte lines:
+`workspace + (32 s + m) * size`, laid out in 64-byte lines:
 
 | Lines | Contents |
 |---|---|
@@ -233,12 +259,11 @@ Worker `w` owns a workspace region of
 | `3d+54` | flag: the epoch, once the published lines are in L3 |
 
 `alloc_workspace` allocates `attention_workspace_bytes(head_dim, n_shires)`
-bytes, one region per Minion of the launched shires (the number of workers
-never exceeds the number of Minions). The workspace may be reused by later
+bytes, one region per Minion of the launched shires. The workspace may be reused by later
 launches with the same `head_dim` and shire count, provided they do not run
 concurrently; its contents need not be initialised. The published lines and
-the flag of a region are written only by the worker that owns the region, so
-the invalidations of other workers discard no dirty data.
+the flag of a region are written only by the Minion that owns the region, so
+the invalidations of other Minions discard no dirty data.
 
 TensorLoad, TensorLoadTranspose32 and TensorLoadB read memory past the L1 data
 cache (see [Tensor extension](tensor-extension.md) and
@@ -298,18 +323,19 @@ fn main() -> Result<()> {
 which `attention` calls, rejects before launch any shape that the kernel cannot
 run: a dimension that is zero or not a multiple of 16, a scale that is zero or
 not finite (also after multiplication by log2(e)), `causal` with
-`seq_q != seq_kv`, a shire count outside 1 to 63, a zero
-`min_block_pairs_per_worker` or epoch, and any buffer that is misaligned or
-too small for the shape. `attention` also rejects a launch whose shires
+`seq_q != seq_kv`, a shire count outside 1 to 63, a zero epoch, a schedule
+that does not apply (pairs or split pairs without causal masking, or split
+pairs with more than `32 n_shires` tasks), and any buffer that is misaligned
+or too small for the shape. `attention` also rejects a launch whose shires
 `0..n_shires` are not all present. The kernel repeats the checks that protect
 itself and returns a non-zero status if they fail.
 
 ## Measured performance
 
 The figures below are those of 0.1.0, on aifoundry3 (600 MHz, 32 shires,
-2026-12-18); every case of the example passed. The 0.2.0 distribution changes
-only the causal throughput case among those listed; its measurement on the
-hardware is pending.
+2026-12-18); every case of the example passed. Under 0.2.0 the non-causal
+cases run as before, and the causal cases move to the split-pairs schedule;
+their measurement on the hardware is pending.
 FLOP counts are those executed: `4 * seq_q * seq_kv * head_dim` per head, and
 for the causal cases only the key blocks visited. Device rates are derived from
 the kernel's cycle count; wall rates include the launch.
@@ -334,8 +360,8 @@ The two throughput cases take almost the same time although the causal case
 executes about half the operations. Both have 32 x 32 = 1,024 items, so each
 shire receives one head and each Minion one block of 16 queries; under the
 causal mask the Minion holding query block 31 still visits all 32 key blocks,
-and the launch lasts as long as that Minion. Version 0.2.0 divides the work
-by key range as well (see [Distribution](#distribution)).
+and the launch lasts as long as that Minion. Version 0.2.0 schedules causal
+launches by pairs of query blocks (see [Distribution](#distribution)).
 
 ## Running the example
 
@@ -346,9 +372,10 @@ cargo run --release -p et-llm-rs --example attention -- $L/attention-rs [n_shire
 ```
 
 The example runs single-tile, multi-block, causal, sharp-softmax and
-`head_dim = 128` cases in both V layouts. It adds a causal case with one unit
-per worker, in which an item of `k` key blocks is computed by `k` workers and
-combined by the last, and a non-causal case with 32 more items than Minions,
-whose items are split. It compares every output element with an f64 reference
-(absolute tolerance 1e-4), and reports the worker count, cycles and GFLOP/s,
-including for two throughput cases of 32 heads at 512 x 512.
+`head_dim = 128` cases in both V layouts. It runs causal cases under each
+schedule, with an even and an odd number of query blocks, a non-causal case
+with 32 more items than Minions, and the diagnostic case without K and V
+sharing. It compares every output element with an f64 reference (absolute
+tolerance 1e-4), and reports the schedule, its critical path in key blocks,
+cycles and GFLOP/s, including for throughput cases of 32 heads at 512 x 512:
+non-causal, and causal under each of the three schedules.

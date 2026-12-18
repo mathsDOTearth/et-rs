@@ -12,8 +12,8 @@ run without it.
 
 | Module | Feature | Contents |
 |--------|---------|----------|
-| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionPartition`, the work partition shared by host and kernel. |
-| `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
+| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel. |
+| `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
@@ -44,7 +44,7 @@ its mapping onto the Minion.
 | `causal` | requires `seq_q == seq_kv`; query `i` attends to keys `0..=i` |
 | `v_layout` | `RowMajor` (`[batch_heads][seq_kv][head_dim]`) or `Transposed` (`[batch_heads][head_dim][seq_kv]`) |
 | `n_shires` | 1 to 63, every launched shire present |
-| `min_block_pairs_per_worker` | at least 1 (default 4); bounds the number of workers for small problems |
+| `schedule` | `None` (chosen by `resolved_schedule`), `Items`, or with `causal` `Pairs` or `SplitPairs`; `SplitPairs` requires `batch_heads * seq_q / 16 <= 32 n_shires` |
 
 Q and O are `[batch_heads][seq_q][head_dim]` and K is
 `[batch_heads][seq_kv][head_dim]`, all row-major `f32` at 64-byte-aligned
@@ -55,11 +55,19 @@ and shire count that do not run concurrently. `attention_args` checks every
 constraint, including buffer extents and alignment, before anything is
 launched.
 
-The work is divided by (query block, key block) pair rather than by query
-block, so a causal launch is balanced across the Minions: an item whose key
-range straddles two workers is computed in parts and combined on the device
-(see the [guide chapter](../docs/src/developer-guide/fused-attention.md#distribution)).
-`AttentionShape::workers` reports the number of workers a launch will use.
+The kernel is bound by its K and V loads, and is fast only while the Minions
+of a shire read the same key block of a head at about the same time, so that
+the shire's L2 cache serves them all from one fetch. Every schedule preserves
+that: at step `t` of a task the key block read is `t` or `n - t`
+(`n = seq_q / 16`). Without causal masking each task is one query block
+(`Items`). With it, `Pairs` joins query blocks `p` and `n - 1 - p` in one task,
+the second visited in descending key order, and `SplitPairs` divides each such
+pair between two Minions at key block `n / 2 + 1`, combining the two partial
+results through L3; on 32 shires this shortens the critical path of a
+512-token head from 32 key blocks to 17 (see the
+[guide chapter](../docs/src/developer-guide/fused-attention.md#distribution)).
+`AttentionShape::attention_schedule(n_shires).critical_key_blocks()` reports
+the critical path of a launch.
 
 ```rust,no_run
 use et_llm::attention::{AttentionBuffers, AttentionShape, alloc_workspace, attention};
@@ -94,10 +102,11 @@ fn main() -> Result<()> {
 ## Example
 
 `examples/attention.rs` runs single-tile, multi-block, causal, sharp-softmax
-and `head_dim` 128 cases in both V layouts, and cases whose items are split
-between workers, checks every output element against an f64 reference
-(absolute tolerance 1e-4), and reports the worker count, cycles and GFLOP/s,
-including for two 32-head, 512 x 512 throughput cases. On aifoundry3 the
+and `head_dim` 128 cases in both V layouts, and causal cases under each
+schedule, checks every output element against an f64 reference (absolute
+tolerance 1e-4), and reports the schedule, its critical path, cycles and
+GFLOP/s, including for 32-head, 512 x 512 throughput cases (non-causal, and
+causal under each schedule). On aifoundry3 the
 non-causal case runs at about 1,040 GFLOP/s on 32 shires (see the
 [guide chapter](../docs/src/developer-guide/fused-attention.md) for all
 figures). From the repository root, on hardware:

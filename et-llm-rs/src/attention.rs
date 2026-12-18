@@ -50,12 +50,10 @@ use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
 use crate::abi::{
-    ATTENTION_BLOCK, ATTENTION_V_ROW_MAJOR, ATTENTION_V_TRANSPOSED, AttentionArgs,
-    AttentionPartition, attention_workspace_bytes,
+    ATTENTION_BLOCK, ATTENTION_SCHEDULE_ITEMS, ATTENTION_SCHEDULE_PAIRS,
+    ATTENTION_SCHEDULE_SPLIT_PAIRS, ATTENTION_V_ROW_MAJOR, ATTENTION_V_TRANSPOSED, AttentionArgs,
+    AttentionSchedule, attention_workspace_bytes,
 };
-
-/// Default of [`AttentionShape::min_block_pairs_per_worker`].
-pub const DEFAULT_MIN_BLOCK_PAIRS_PER_WORKER: u32 = 4;
 
 /// Memory layout of V.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +71,41 @@ impl VLayout {
         match self {
             VLayout::RowMajor => ATTENTION_V_ROW_MAJOR,
             VLayout::Transposed => ATTENTION_V_TRANSPOSED,
+        }
+    }
+}
+
+/// Division of the work of a launch into tasks (see [`AttentionSchedule`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    /// One task per item (a head and 16 queries), as in et-llm 0.1.0:
+    /// [`ATTENTION_SCHEDULE_ITEMS`].
+    Items,
+    /// Causal only: one task per pair of query blocks `p` and `n - 1 - p` of
+    /// a head, [`ATTENTION_SCHEDULE_PAIRS`].
+    Pairs,
+    /// Causal only, at most one task per Minion: each pair of
+    /// [`Schedule::Pairs`] is shared by two tasks whose partial results are
+    /// combined through L3, [`ATTENTION_SCHEDULE_SPLIT_PAIRS`].
+    SplitPairs,
+}
+
+impl Schedule {
+    /// The [`AttentionArgs::schedule`] code of this schedule.
+    pub const fn code(self) -> u32 {
+        match self {
+            Schedule::Items => ATTENTION_SCHEDULE_ITEMS,
+            Schedule::Pairs => ATTENTION_SCHEDULE_PAIRS,
+            Schedule::SplitPairs => ATTENTION_SCHEDULE_SPLIT_PAIRS,
+        }
+    }
+
+    /// A short lower-case name, for reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Schedule::Items => "items",
+            Schedule::Pairs => "pairs",
+            Schedule::SplitPairs => "split pairs",
         }
     }
 }
@@ -95,12 +128,9 @@ pub struct AttentionShape {
     pub causal: bool,
     /// Memory layout of V.
     pub v_layout: VLayout,
-    /// Scheduling parameter: the least mean number of (query block, key
-    /// block) pairs per worker, which bounds the number of workers when the
-    /// work is too small to occupy every Minion profitably. A smaller value
-    /// spreads small problems more widely, at the cost of more partial
-    /// results to combine. Nonzero; see [`AttentionShape::workers`].
-    pub min_block_pairs_per_worker: u32,
+    /// Work schedule; `None` selects one by
+    /// [`resolved_schedule`](Self::resolved_schedule).
+    pub schedule: Option<Schedule>,
 }
 
 impl AttentionShape {
@@ -115,7 +145,7 @@ impl AttentionShape {
             scale: 1.0 / (head_dim as f32).sqrt(),
             causal: false,
             v_layout: VLayout::RowMajor,
-            min_block_pairs_per_worker: DEFAULT_MIN_BLOCK_PAIRS_PER_WORKER,
+            schedule: None,
         }
     }
 
@@ -139,8 +169,7 @@ impl AttentionShape {
         4 * u64::from(self.head_dim) * block * block * self.block_pairs()
     }
 
-    /// Number of (query block, key block) pairs visited over all heads: the
-    /// work units of [`AttentionPartition`].
+    /// Number of (query block, key block) pairs visited over all heads.
     pub fn block_pairs(&self) -> u64 {
         let query_blocks = u64::from(self.seq_q / ATTENTION_BLOCK);
         let key_blocks = u64::from(self.seq_kv / ATTENTION_BLOCK);
@@ -152,28 +181,45 @@ impl AttentionShape {
         per_head.saturating_mul(u64::from(self.batch_heads))
     }
 
-    /// Number of workers among which a launch on `n_shires` shires divides
-    /// the work.
+    /// The schedule of a launch on `n_shires` shires: [`schedule`](Self::schedule)
+    /// if set, otherwise [`Schedule::Items`] without causal masking,
+    /// [`Schedule::SplitPairs`] with causal masking when it has a Minion for
+    /// every task (`batch_heads * seq_q / 16 <= 32 n_shires`), and
+    /// [`Schedule::Pairs`] otherwise.
     ///
-    /// At most one per Minion, and at most one per
-    /// [`min_block_pairs_per_worker`](Self::min_block_pairs_per_worker)
-    /// pairs. Without causal masking every item (a head and 16 queries) has
-    /// the same cost, so when the items fit within that bound there is one
-    /// worker per item, and no item is split. Otherwise the pairs are divided
-    /// evenly, and items that straddle two ranges are computed in parts and
-    /// combined.
-    pub fn workers(&self, n_shires: u32) -> u32 {
+    /// On 32 shires the causal choice shortens the critical path of a
+    /// 512-query head from 32 key blocks (items) to 17 (split pairs) when
+    /// there are at most 32 heads, and leaves it at about `seq_q / 16 + 1`
+    /// (pairs) for larger batches, where the shorter tasks of
+    /// [`Schedule::Items`] would leave Minions idle in proportion.
+    pub fn resolved_schedule(&self, n_shires: u32) -> Schedule {
+        if let Some(schedule) = self.schedule {
+            return schedule;
+        }
+        if !self.causal {
+            return Schedule::Items;
+        }
         let minions = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
-        let items = u64::from(self.batch_heads) * u64::from(self.seq_q / ATTENTION_BLOCK);
-        let per_worker = u64::from(self.min_block_pairs_per_worker.max(1));
-        let bounded = minions.min((self.block_pairs() / per_worker).max(1));
-        let workers = if !self.causal && items <= bounded {
-            items
+        let tasks = u64::from(self.batch_heads) * u64::from(self.seq_q / ATTENTION_BLOCK);
+        if tasks <= minions {
+            Schedule::SplitPairs
         } else {
-            bounded
-        };
-        // At most 63 * 32 Minions.
-        u32::try_from(workers).unwrap_or(u32::MAX)
+            Schedule::Pairs
+        }
+    }
+
+    /// The task schedule of a launch on `n_shires` shires, or `None` if the
+    /// shape, the [`resolved_schedule`](Self::resolved_schedule) and
+    /// `n_shires` are incompatible (see [`AttentionSchedule::new`]).
+    pub fn attention_schedule(&self, n_shires: u32) -> Option<AttentionSchedule> {
+        AttentionSchedule::new(
+            self.batch_heads,
+            self.seq_q,
+            self.seq_kv,
+            self.causal,
+            self.resolved_schedule(n_shires).code(),
+            n_shires,
+        )
     }
 }
 
@@ -244,8 +290,9 @@ fn limit(message: String) -> Error {
 /// - `causal` is set and `seq_q != seq_kv`;
 /// - `scale` is zero or not finite;
 /// - `n_shires` is outside `1..=63`;
-/// - `min_block_pairs_per_worker` or `epoch` is zero;
-/// - the number of block pairs times the number of workers overflows `u64`;
+/// - `epoch` is zero;
+/// - the schedule requires causal masking and `causal` is not set, or is
+///   [`Schedule::SplitPairs`] with more than `32 n_shires` tasks;
 /// - an address is not [`TENSOR_ALIGN`]-byte aligned, or a buffer extent
 ///   overflows the address space;
 /// - the workspace is smaller than [`attention_workspace_bytes`].
@@ -287,28 +334,19 @@ pub fn attention_args(
     if !(1..=63).contains(&n_shires) {
         return Err(limit(format!("n_shires ({n_shires}) must be in 1..=63")));
     }
-    if shape.min_block_pairs_per_worker == 0 {
-        return Err(limit(
-            "min_block_pairs_per_worker must be at least 1".into(),
-        ));
-    }
     // A flag of a freshly allocated workspace may read as zero.
     if epoch == 0 {
         return Err(limit("epoch must be nonzero".into()));
     }
-    let workers = shape.workers(n_shires);
-    if AttentionPartition::new(
-        shape.batch_heads,
-        shape.seq_q,
-        shape.seq_kv,
-        shape.causal,
-        workers,
-    )
-    .is_none()
-    {
+    let schedule = shape.resolved_schedule(n_shires);
+    if shape.attention_schedule(n_shires).is_none() {
         return Err(limit(format!(
-            "{} block pairs on {workers} workers overflow the partition arithmetic",
-            shape.block_pairs()
+            "the {} schedule does not apply to {} heads of {} queries{} on {n_shires} \
+             shires",
+            schedule.name(),
+            shape.batch_heads,
+            shape.seq_q,
+            if shape.causal { ", causal" } else { "" }
         )));
     }
 
@@ -359,21 +397,21 @@ pub fn attention_args(
         causal: u32::from(shape.causal),
         v_layout: shape.v_layout.code(),
         n_shires,
-        workers,
+        schedule: schedule.code(),
         epoch,
     })
 }
 
 /// Launches `attention-rs` on shires `0..n_shires` and waits for completion.
 ///
-/// The work, one unit per (query block, key block) pair of each head, is
-/// divided into [`AttentionShape::workers`] contiguous ranges of nearly equal
-/// size (see [`AttentionPartition`]), dealt to the shires in contiguous
-/// groups, so that the Minions of a shire mostly share the K and V of one
-/// head in the shire's L2 cache. With causal masking, where the items of a
-/// head differ in cost by a factor of up to `seq_q / 16`, this balances the
-/// load by splitting long items between workers; the parts are combined by
-/// the owner of the item through L3. Each launch uses a fresh
+/// The work is divided into tasks by the schedule of
+/// [`AttentionShape::resolved_schedule`] and dealt to the shires in
+/// contiguous groups, so that the Minions of a shire share the K and V of
+/// one head in the shire's L2 cache, reading the same key block at about the
+/// same time (see [`AttentionSchedule`]). With causal masking, where the
+/// items of a head differ in cost by a factor of up to `seq_q / 16`, the
+/// pair schedules balance the load; under [`Schedule::SplitPairs`] partial
+/// results are combined through L3. Each launch uses a fresh
 /// [`next_launch_epoch`].
 ///
 /// # Errors
@@ -434,8 +472,8 @@ mod tests {
         assert_eq!(args.causal, 1);
         assert_eq!(args.v_layout, ATTENTION_V_TRANSPOSED);
         assert_eq!(args.n_shires, 2);
-        // 4 heads x 10 pairs, at least 4 pairs per worker.
-        assert_eq!(args.workers, 10);
+        // 4 heads x 4 query blocks fit on 64 Minions.
+        assert_eq!(args.schedule, ATTENTION_SCHEDULE_SPLIT_PAIRS);
         assert_eq!(args.epoch, 1);
         let expected = 0.125_f32 * core::f32::consts::LOG2_E;
         assert_eq!(f32::from_bits(args.scale_log2_bits), expected);
@@ -491,38 +529,59 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_epoch_and_zero_pairs_per_worker() {
+    fn rejects_zero_epoch_and_inapplicable_schedules() {
         let mut shape = AttentionShape::new(1, 16, 16, 16);
         let valid = buffers(&shape, 1);
         assert!(is_limit(attention_args(&shape, &valid, 1, 0)));
-        shape.min_block_pairs_per_worker = 0;
-        assert!(is_limit(attention_args(&shape, &valid, 1, 1)));
+        // The pair schedules require causal masking.
+        for schedule in [Schedule::Pairs, Schedule::SplitPairs] {
+            shape.schedule = Some(schedule);
+            assert!(
+                is_limit(attention_args(&shape, &valid, 1, 1)),
+                "{schedule:?}"
+            );
+        }
+        // 3 heads of 16 query blocks are 48 tasks, more than one shire has
+        // Minions for.
+        let mut causal = AttentionShape::new(3, 256, 256, 16);
+        causal.causal = true;
+        causal.schedule = Some(Schedule::SplitPairs);
+        assert!(is_limit(attention_args(
+            &causal,
+            &buffers(&causal, 1),
+            1,
+            1
+        )));
+        assert!(attention_args(&causal, &buffers(&causal, 2), 2, 1).is_ok());
     }
 
     #[test]
-    fn worker_count_policy() {
-        // Non-causal, 1,024 items of 32 pairs on 1,024 Minions: one each.
+    fn schedule_policy() {
         let mut shape = AttentionShape::new(32, 512, 512, 64);
-        assert_eq!(shape.workers(32), 1024);
-        // 1,056 items on 1,024 Minions: the pairs are divided evenly.
-        shape.batch_heads = 33;
-        assert_eq!(shape.workers(32), 1024);
-        // 16 items of 8 pairs: one worker per item, however small the bound.
-        let mut small = AttentionShape::new(4, 64, 128, 64);
-        small.min_block_pairs_per_worker = 1;
-        assert_eq!(small.workers(32), 16);
-        // Causal, 8 heads of 36 pairs: 288 / 4 = 72 workers, or one per
-        // pair, or bounded by the Minions of one shire.
-        let mut causal = AttentionShape::new(8, 128, 128, 64);
-        causal.causal = true;
-        assert_eq!(causal.workers(32), 72);
-        causal.min_block_pairs_per_worker = 1;
-        assert_eq!(causal.workers(32), 288);
-        assert_eq!(causal.workers(1), 32);
-        // A single pair still has one worker.
-        let mut tiny = AttentionShape::new(1, 16, 16, 16);
-        tiny.min_block_pairs_per_worker = 64;
-        assert_eq!(tiny.workers(32), 1);
+        assert_eq!(shape.resolved_schedule(32), Schedule::Items);
+        shape.causal = true;
+        // 32 heads x 32 query blocks on 1,024 Minions.
+        assert_eq!(shape.resolved_schedule(32), Schedule::SplitPairs);
+        assert_eq!(
+            shape.attention_schedule(32).unwrap().critical_key_blocks(),
+            17
+        );
+        // On 16 shires the split tasks no longer fit.
+        assert_eq!(shape.resolved_schedule(16), Schedule::Pairs);
+        assert_eq!(
+            shape.attention_schedule(16).unwrap().critical_key_blocks(),
+            33
+        );
+        // The 0.1.0 schedule, for comparison.
+        shape.schedule = Some(Schedule::Items);
+        assert_eq!(
+            shape.attention_schedule(32).unwrap().critical_key_blocks(),
+            32
+        );
+        assert_eq!(
+            shape.attention_schedule(16).unwrap().critical_key_blocks(),
+            64
+        );
     }
 
     #[test]
