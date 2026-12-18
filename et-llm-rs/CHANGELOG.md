@@ -8,7 +8,9 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-First release, 0.1.0, requiring the SDK crates at 0.7.0.
+## [0.1.0] - 2026-12-18
+
+First release, requiring the SDK crates at 0.7.0.
 
 ### Added
 
@@ -37,3 +39,6 @@ First release, 0.1.0, requiring the SDK crates at 0.7.0.
   1,039 GFLOP/s. The causal case took the same time, because with one
   16-query item per Minion the last query block still visits every key
   block.
+
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...HEAD
+[0.1.0]: https://github.com/mathsDOTearth/et-rs/releases/tag/et-llm-v0.1.0
