@@ -8,9 +8,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 Version 0.3.0, requiring the SDK crates at 0.7.0: the operators of a
-single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI and
-`attention-rs` are unchanged.
+single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI is
+unchanged, and `attention-rs` changes only its status codes.
 
 ### Changed
 
@@ -57,7 +59,11 @@ single-token decode step (milestone 2 of `et-llama-rs`). The attention ABI and
   the Qwen2-0.5B shapes with and without addends, eviction of stale weights,
   RMS normalisation and SwiGLU in and out of place, RoPE with cache append in
   both styles bit for bit, decode attention over several GQA shapes and
-  context lengths, and the rejection of an unknown operator.
+  context lengths, and the rejection of an unknown operator. On aifoundry3
+  (32 shires) every check passed: `FCVT.PS.F16` converts the low half of each
+  word and flushes f16 subnormals to zero, and the 9728 x 896 product reached
+  50 GB/s. Products with 896 rows reached 7 to 9 GB/s, since their 56 groups
+  of 16 rows occupy 56 of the 1024 workers.
 
 ## [0.2.0] - 2026-12-18
 
@@ -153,6 +159,7 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...HEAD
+[0.3.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...et-llm-v0.3.0
 [0.2.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...et-llm-v0.2.0
 [0.1.0]: https://github.com/mathsDOTearth/et-rs/releases/tag/et-llm-v0.1.0
