@@ -18,12 +18,25 @@
 //!   `launch_async`, the oldest being collected by `wait_launch` before the
 //!   next is pushed. Reported are the wall time per launch, the median
 //!   `execute_dur`, and the median device gap between the completion of one
-//!   launch and the dispatch of the next (from `start_ts`). Depth 1 is the
-//!   synchronous chain; a gap that falls with depth is host latency that
-//!   queuing hides, and the gap that remains is the firmware's turnaround.
-//! - **Timestamp clock**: the advance of `start_ts` over a queued chain
-//!   divided by its wall time, to confirm that `start_ts` and `execute_dur`
-//!   count cycles of the stated clock.
+//!   launch and the dispatch of the next. Depth 1 is the synchronous chain;
+//!   a gap that falls with depth is host latency that queuing hides, and the
+//!   gap that remains is the firmware's turnaround.
+//! - **Timestamp clock**: the advance of the dispatch time over a queued
+//!   chain divided by its wall time, to confirm that the timing fields count
+//!   cycles of the stated clock.
+//!
+//! # Timing fields
+//!
+//! In the device firmware (`MasterMinion`, `sqw.c`, `host_cmd_hdlr.c` and
+//! `kw.c`), `start_ts` is read once when the submission-queue worker
+//! prefetches a batch of commands, so that commands of one batch share it;
+//! `wait_dur` runs from then until the kernel has been dispatched to the
+//! compute shires, and so includes the `BARRIER` wait, in which the worker
+//! spins until every earlier command of its queue has completed;
+//! `execute_dur` runs from dispatch until the kernel worker has gathered the
+//! completion of every shire and builds the response. The dispatch of a
+//! launch is therefore at `start_ts + wait_dur` and its completion at
+//! `start_ts + wait_dur + execute_dur`.
 //!
 //! # Usage
 //! ```text
@@ -150,16 +163,18 @@ fn run() -> et_soc1::Result<()> {
         let (elapsed, timings) = queued_chain(&device, &kernel, &opts, chain_length, depth)?;
         let per_launch_us = elapsed.as_secs_f64() * 1e6 / chain_length as f64;
         let mut executes: Vec<u64> = timings.iter().map(|t| t.execute_dur).collect();
+        let dispatch = |timing: &LaunchTiming| timing.start_ts.wrapping_add(timing.wait_dur);
         let mut gaps: Vec<i64> = timings
             .windows(2)
             .map(|pair| {
-                pair[1].start_ts as i64 - pair[0].start_ts as i64 - pair[0].execute_dur as i64
+                let completion = dispatch(&pair[0]).wrapping_add(pair[0].execute_dur);
+                dispatch(&pair[1]).wrapping_sub(completion) as i64
             })
             .collect();
-        let first = timings.first().map_or(0, |t| t.start_ts);
-        let last = timings.last().map_or(0, |t| t.start_ts);
-        // The chain's wall time spans one launch more than the advance of
-        // `start_ts` from the first dispatch to the last; the bias is about
+        let first = timings.first().map_or(0, dispatch);
+        let last = timings.last().map_or(0, dispatch);
+        // The chain's wall time spans one launch more than the advance of the
+        // dispatch time from the first launch to the last; the bias is about
         // one part in the chain length.
         let clock = last.wrapping_sub(first) as f64 / (elapsed.as_secs_f64() * 1e6);
         let gap = median(&mut gaps);
@@ -173,7 +188,7 @@ fn run() -> et_soc1::Result<()> {
 
     println!(
         "\nhost us = synchronous wall time - execute time; gap = dispatch of a launch \
-         - completion of its predecessor (device clock)."
+         (start_ts + wait_dur) - completion of its predecessor (device clock)."
     );
     Ok(())
 }

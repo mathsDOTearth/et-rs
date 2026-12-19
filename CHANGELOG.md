@@ -17,6 +17,12 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
   launches (`launch_async` with `BARRIER`) at depths 1 to 32: the wall time
   per launch and the device gap between consecutive launches.
 
+### Fixed
+
+- **`et-rs`**: the documentation of `LaunchTiming`. `start_ts` is the time at
+  which the firmware fetched the batch of commands containing the launch, not
+  its dispatch; the kernel is dispatched at `start_ts + wait_dur`.
+
 ## [0.7.0] - 2026-12-18
 
 This release is 0.7.0 rather than 0.6.4 because it changes public items in a

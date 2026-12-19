@@ -250,13 +250,21 @@ impl LaunchOptions {
 }
 
 /// Timing counters reported alongside a kernel-launch response, in device cycles.
+///
+/// The kernel is dispatched to the compute shires at `start_ts + wait_dur` and
+/// has completed at `start_ts + wait_dur + execute_dur`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LaunchTiming {
-    /// Timestamp at which the command was dispatched.
+    /// Timestamp at which the firmware's submission-queue worker fetched the
+    /// batch of commands containing the launch. Commands fetched together
+    /// share it, so it does not order launches queued in one batch.
     pub start_ts: u64,
-    /// Cycles between dispatch and completion.
+    /// Cycles from dispatch until the firmware has gathered the completion
+    /// of every shire. For an empty kernel on aifoundry3 about 34 k to 36 k,
+    /// almost independent of the number of shires.
     pub execute_dur: u64,
-    /// Cycles between arrival and dispatch.
+    /// Cycles from `start_ts` until dispatch, including any `BARRIER` wait for
+    /// the earlier commands of the queue to complete.
     pub wait_dur: u64,
 }
 
