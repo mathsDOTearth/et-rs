@@ -20,11 +20,11 @@
 //! MATVEC_F16      g -> x    (+ x)              down projection, residual
 //! ```
 //!
-//! A matrix-vector product with fewer row groups of 16 than there are
-//! workers would leave most Minions idle; [`DecodeLauncher::matvec_f16`]
-//! therefore divides its columns into splits ([`matvec_split_columns`]),
-//! whose partial sums are combined in a workspace that the launcher
-//! allocates (see [`MatvecF16Args`]).
+//! A matrix-vector product with too few row groups of 16 to occupy the
+//! workers, or to saturate the DRAM bandwidth, would leave most Minions
+//! idle; [`DecodeLauncher::matvec_f16`] therefore divides its columns into
+//! splits ([`matvec_split_columns`]), whose partial sums are combined in a
+//! workspace that the launcher allocates (see [`MatvecF16Args`]).
 //!
 //! # Example
 //!
@@ -541,12 +541,34 @@ pub fn split_matvec_f16_args(args: MatvecF16Args, split: MatvecSplit) -> Result<
 /// Estimated cost, in units of the time to stream one 16-column block of a
 /// row group, of combining one published partial sum: a flag read and a
 /// line read from L3, each a few hundred cycles. A policy constant of
-/// [`matvec_split_columns`], to be refined by measurement.
+/// [`matvec_split_columns`]; with it the policy chose the fastest measured
+/// split width, or one within 5% of it, of each Qwen2.5 0.5B product of
+/// fewer row groups than [`MATVEC_SATURATION_GROUPS`] on aifoundry3
+/// (2026-12-18).
 const MATVEC_COMBINE_COST_BLOCKS: u64 = 1;
+
+/// Number of row groups from which [`matvec_split_columns`] leaves a
+/// matrix-vector product unsplit because, streamed by one worker each, they
+/// already draw close to the DRAM bandwidth of the device; splitting such a
+/// product then adds the combining of partial sums but shortens the launch
+/// little or not at all.
+///
+/// Measured on aifoundry3 (32 shires, 600 MHz, 2026-12-18), the aggregate
+/// weight rate, excluding a fixed launch cost of about 40 k cycles, grows
+/// with the number of concurrent streams and saturates gradually: about 63
+/// bytes per cycle with 224 streams, 94 with 448, 104 with 728 and 110 to
+/// 113 with 896 (896 x 4864 in 4, 8, 13 and 16 splits), and 105 with 608
+/// (9728 x 896 unsplit). The 608 row groups of 9728 x 896 took 205.7 k
+/// cycles unsplit and 210.1 k to 223.4 k cycles in 2 to 4 splits. The
+/// threshold lies between 448 and 608 streams, at about 90% of the
+/// saturated rate.
+pub const MATVEC_SATURATION_GROUPS: u32 = 512;
 
 /// Upper bound on the items (row groups times splits) of a split product,
 /// per worker; it bounds the launcher's workspace
-/// ([`matvec_split_workspace_capacity`]).
+/// ([`matvec_split_workspace_capacity`]). [`matvec_split_columns`] chooses
+/// at most one item per worker; [`MatvecSplitPolicy::Columns`] may choose
+/// up to this bound.
 pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 
 /// Columns of each split of a `rows x cols` matrix-vector product on
@@ -555,41 +577,40 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 ///
 /// A product of `G = rows / 16` row groups and `B = cols / 16` column blocks,
 /// divided into `S` splits of `c = ceil(B / S)` blocks, runs on `W = 32
-/// n_shires` workers in `ceil(G S / W)` rounds of one item each, and the
-/// worker of split 0 of each group then combines `S - 1` partial sums. The
-/// policy chooses the `c` that minimises the estimated critical path
+/// n_shires` workers, and the worker of split 0 of each group then combines
+/// `S - 1` partial sums. The policy chooses the `c` that minimises the
+/// estimated critical path
 ///
 /// ```text
-/// ceil(G S / W) c + (S - 1) k      k = MATVEC_COMBINE_COST_BLOCKS
+/// c + (S - 1) k      k = MATVEC_COMBINE_COST_BLOCKS
 /// ```
 ///
-/// subject to `G S <= MATVEC_SPLIT_ITEMS_PER_WORKER W`, preferring fewer
-/// splits on a tie. Products with at least `W` row groups are not split.
-/// `rows` and `cols` must be multiples of 16 and `n_shires` nonzero, as the
-/// argument builders require; other values return `cols`.
+/// subject to `G S <= W`, so that the items run in one round, preferring
+/// fewer splits on a tie. Every split measured in more than one round was
+/// slower than one in a single round (896 x 4864 in 19 splits of 256
+/// columns: 216.7 k cycles, against 119.2 k in 16 splits of 304). Products
+/// with at least `min(W, MATVEC_SATURATION_GROUPS)` row groups are not
+/// split: they occupy every worker or already draw close to the DRAM
+/// bandwidth. `rows` and `cols` must be multiples of 16 and `n_shires`
+/// nonzero, as the argument builders require; other values return `cols`.
 pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
     let block = DECODE_BLOCK;
     let groups = u64::from(rows / block);
     let blocks = cols / block;
     let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
-    if groups == 0 || blocks == 0 || workers == 0 || groups >= workers {
+    let unsplit_groups = workers.min(u64::from(MATVEC_SATURATION_GROUPS));
+    if groups == 0 || blocks == 0 || workers == 0 || groups >= unsplit_groups {
         return cols;
     }
-    let item_limit = u64::from(MATVEC_SPLIT_ITEMS_PER_WORKER) * workers;
-    let cost = |blocks_per_split: u32| {
-        let splits = u64::from(blocks.div_ceil(blocks_per_split));
-        let rounds = (groups * splits).div_ceil(workers);
-        rounds * u64::from(blocks_per_split) + (splits - 1) * MATVEC_COMBINE_COST_BLOCKS
-    };
-    let mut best = (cost(blocks), blocks);
+    let mut best = (u64::from(blocks), blocks);
     for blocks_per_split in (1..blocks).rev() {
         let splits = u64::from(blocks.div_ceil(blocks_per_split));
-        if groups * splits > item_limit {
+        if groups * splits > workers {
             break;
         }
-        let candidate = cost(blocks_per_split);
-        if candidate < best.0 {
-            best = (candidate, blocks_per_split);
+        let cost = u64::from(blocks_per_split) + (splits - 1) * MATVEC_COMBINE_COST_BLOCKS;
+        if cost < best.0 {
+            best = (cost, blocks_per_split);
         }
     }
     best.1 * block
@@ -1187,7 +1208,12 @@ mod tests {
         assert_eq!(matvec_split_columns(896, 4864, 32), 304);
         assert_eq!(matvec_split_columns(896, 896, 32), 128);
         assert_eq!(matvec_split_columns(1152, 896, 32), 128);
-        assert_eq!(matvec_split_columns(9728, 896, 32), 304);
+        // Bandwidth-saturating (608 row groups): unsplit.
+        assert_eq!(matvec_split_columns(9728, 896, 32), 896);
+        assert_eq!(matvec_split_columns(16 * 512, 896, 32), 896);
+        // Below the threshold: as many splits as fit one round.
+        assert_eq!(matvec_split_columns(16 * 511, 896, 32), 448);
+        assert_eq!(matvec_split_columns(16 * 300, 896, 32), 304);
         // At least one row group per worker: unsplit.
         assert_eq!(matvec_split_columns(151_936, 896, 32), 896);
         assert_eq!(matvec_split_columns(512, 896, 1), 896);
@@ -1207,8 +1233,8 @@ mod tests {
                     assert!(columns.is_multiple_of(16) && columns > 0 && columns <= cols);
                     let splits = matvec_splits(cols, columns);
                     if splits > 1 {
-                        assert!(rows / 16 < workers);
-                        assert!((rows / 16) * splits <= MATVEC_SPLIT_ITEMS_PER_WORKER * workers);
+                        assert!(rows / 16 < workers.min(MATVEC_SATURATION_GROUPS));
+                        assert!((rows / 16) * splits <= workers);
                     }
                     assert!(
                         matvec_workspace_bytes(rows, splits)

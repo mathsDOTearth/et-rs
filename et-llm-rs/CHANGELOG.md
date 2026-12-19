@@ -11,8 +11,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 ## [0.4.0] - Unreleased
 
 Version 0.4.0, requiring the SDK crates at 0.7.0: split-K matrix-vector
-products, so that products with fewer row groups of 16 than there are workers
-occupy every Minion. The `MatvecF16Args` ABI changes, so `decode-rs` and the
+products, so that products with too few row groups of 16 to occupy the
+workers or saturate the DRAM bandwidth occupy every Minion. The `MatvecF16Args` ABI changes, so `decode-rs` and the
 host crate must be of the same version; the other operators are unchanged.
 
 ### Changed
@@ -37,9 +37,11 @@ host crate must be of the same version; the other operators are unchanged.
 
 - **`et-llm-rs`**: `MatvecSplit`, `split_matvec_f16_args`,
   `matvec_split_columns` (the policy: the split width that minimises an
-  estimate of the critical path, rounds of items times the split width plus
-  the combining of the partial sums, for products of fewer row groups than
-  workers), `MatvecSplitPolicy` (`Auto`, `Unsplit`, `Columns`),
+  estimate of the critical path, the split width plus the combining of the
+  partial sums, with at most one item per worker, for products of fewer row
+  groups than both the workers and `MATVEC_SATURATION_GROUPS`),
+  `MatvecSplitPolicy` (`Auto`, `Unsplit`, `Columns`),
+  `MATVEC_SATURATION_GROUPS` (512, measured),
   `MATVEC_SPLIT_ITEMS_PER_WORKER` and `matvec_split_workspace_capacity`; in
   `abi`, `matvec_splits`, `matvec_workspace_bytes`, `matvec_partial_offset`
   and `MATVEC_SLOT_BYTES`.
@@ -47,6 +49,25 @@ host crate must be of the same version; the other operators are unchanged.
   with two items per worker, and sweeps the split width over the products of
   Qwen2.5 0.5B (896 x 4864, 896 x 896, 1152 x 896, 9728 x 896), checking
   each product and reporting its cycles.
+
+### Performance
+
+Launch cycles on aifoundry3 (32 shires, 600 MHz), each including the fixed
+launch cost of about 40 k cycles:
+
+| Product | Row groups | Unsplit | Policy | Speed-up |
+|---|---|---|---|---|
+| down, 896 x 4864 | 56 | 559.9 k | 16 splits of 304: 117.2 k (44.6 GB/s) | 4.8 |
+| Wo, 896 x 896 | 56 | 136.4 k | 7 splits of 128: 61.6 k to 64.5 k | 2.1 |
+| QKV, 1152 x 896 | 72 | 138.5 k | 7 splits of 128: 64.2 k to 66.0 k | 2.1 |
+| gate and up, 9728 x 896 | 608 | 205.7 k (50.8 GB/s) | unsplit | 1.0 |
+
+In each of the first three the policy chose the fastest width of the sweep
+or one within 5% of it. Splitting the bandwidth-bound gate and up product
+into 2 to 4 splits took 210.1 k to 223.4 k cycles, hence
+`MATVEC_SATURATION_GROUPS`; every split measured in more than one round of
+items was slower than its single-round neighbours, hence the limit of one
+item per worker.
 
 ## [0.3.0] - 2026-12-18
 
