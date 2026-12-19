@@ -8,7 +8,7 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-19
 
 Version 0.4.0, requiring the SDK crates at 0.7.0: split-K matrix-vector
 products, so that products with too few row groups of 16 to occupy the
@@ -68,6 +68,12 @@ into 2 to 4 splits took 210.1 k to 223.4 k cycles, hence
 `MATVEC_SATURATION_GROUPS`; every split measured in more than one round of
 items was slower than its single-round neighbours, hence the limit of one
 item per worker.
+
+End to end, Qwen2.5 0.5B in `et-llama-rs` on aifoundry3 (f16 weights, 217
+launches per token) fell from 39.1 M to 22.5 M device cycles per token, the
+matrix-vector products from 28.8 M to 12.6 M (300 k to 131 k cycles per
+launch, 20.6 to 47 GB/s on average), and generation rose from 13.8 to 20.3
+tokens per second, with unchanged agreement with the host reference.
 
 ## [0.3.0] - 2026-12-18
 
