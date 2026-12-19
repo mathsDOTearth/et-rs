@@ -8,6 +8,22 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Added
+
+- **`et-llm-rs`**: module `decoder`, one decoding step of a Llama-family
+  transformer, moved from `et-llama-rs` so that the launch sequence is
+  defined beside its operators. `DecoderShape` (dimensions, rotary
+  parameters, epsilon and attention scale), `DecoderLayer` and
+  `DecoderWeights` (device addresses of the weights and caches, placed by
+  the caller), `DecoderActivations` (the shared activation buffers) and
+  `Decoder`, whose `layers` runs every layer for the token at a position
+  and whose `logits` applies the final normalisation and output
+  projection.
+- **`et-llm-rs`**: `DecodeOperator`, `OperatorTotal` and `LaunchProfile`:
+  `DecodeLauncher` records the launches and execution cycles of each
+  operator (`profile`, `clear_profile`). Also moved from `et-llama-rs`.
+- **`et-llm-rs`**: `DecodeLauncher::device`.
+
 ## [0.4.0] - 2026-12-19
 
 Version 0.4.0, requiring the SDK crates at 0.7.0: split-K matrix-vector

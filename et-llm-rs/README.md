@@ -14,7 +14,8 @@ run without it.
 |--------|---------|----------|
 | `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants and the f16 weight and KV cache layouts. |
 | `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
-| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix` and f16 conversions. |
+| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix` and f16 conversions; `LaunchProfile`, the launches and cycles of each operator. |
+| `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer launch sequence of a Llama-family decoding step over weights placed by the caller. |
 
 A kernel crate uses only the ABI, without `et-rs`:
 

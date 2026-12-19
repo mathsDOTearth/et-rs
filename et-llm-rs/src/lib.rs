@@ -16,7 +16,10 @@
 //!   validating launcher of the single-token decoding operators of the
 //!   kernel image `decode-rs` (matrix-vector product, RMS normalisation,
 //!   rotary embedding with key/value cache append, SwiGLU and attention
-//!   over the cache).
+//!   over the cache), with a per-operator profile of device cycles.
+//! - `decoder` (feature `host`): one decoding step of a Llama-family
+//!   transformer, the per-layer launch sequence of the `decode` operators
+//!   over weights that the caller has placed on the device.
 //!
 //! # Use from a kernel crate
 //!
@@ -36,3 +39,6 @@ pub mod attention;
 
 #[cfg(feature = "host")]
 pub mod decode;
+
+#[cfg(feature = "host")]
+pub mod decoder;

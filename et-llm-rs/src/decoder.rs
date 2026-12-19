@@ -1,0 +1,436 @@
+//! One decoding step of a decoder-only transformer of the Llama family,
+//! issued as the operator launches of [`crate::decode`].
+//!
+//! For each token, the caller writes the embedding to
+//! [`DecoderActivations::residual`] and calls [`Decoder::layers`] at the
+//! token's position, which runs every layer of the model:
+//!
+//! ```text
+//! RMS_NORM     x -> h               attention norm
+//! MATVEC_F16   h -> qkv  (+ bias)   concatenated Q, K, V rows
+//! ROPE_APPEND  qkv -> caches        rotates q in place, appends k and v
+//! ATTENTION    q, caches -> a       grouped-query, positions 0 ..= t
+//! MATVEC_F16   a -> x    (+ x)      output projection and residual
+//! RMS_NORM     x -> h               feed-forward norm
+//! MATVEC_F16   h -> gate_up         concatenated gate and up rows
+//! SWIGLU       gate_up -> g
+//! MATVEC_F16   g -> x    (+ x)      down projection and residual
+//! ```
+//!
+//! [`Decoder::logits`] then applies the final normalisation and the output
+//! projection, leaving the logits in [`DecoderActivations::logits`].
+//!
+//! The placement of the weights is the caller's: [`DecoderWeights`] holds
+//! their device addresses, in the f16 layout of [`pack_f16_matrix`] for the
+//! matrices and in f32 for the norm weights and biases. The weights are to
+//! be evicted from the device caches once after upload
+//! ([`DecodeLauncher::evict`]), since the operators read them without
+//! invalidating them.
+//!
+//! [`pack_f16_matrix`]: crate::decode::pack_f16_matrix
+
+use et_soc1::transport::Transport;
+use et_soc1::{DeviceBuffer, DeviceRegion, Result};
+
+use crate::decode::{
+    DecodeAttentionBuffers, DecodeLauncher, HeadShape, LaunchProfile, RopeAppendBuffers, RopeStyle,
+    check_whole_lines, limit,
+};
+
+/// Dimensions and constants of a model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecoderShape {
+    /// Head counts, head dimension and cache capacity.
+    pub heads: HeadShape,
+    /// Length of the residual stream; a nonzero multiple of
+    /// [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    pub embedding_length: u32,
+    /// Length of the gate, of the up projection and of the SwiGLU output; a
+    /// nonzero multiple of [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    pub feed_forward_length: u32,
+    /// Number of logits; a nonzero multiple of
+    /// [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    pub vocabulary_size: u32,
+    /// Pairing of the rotated dimensions.
+    pub rope_style: RopeStyle,
+    /// Leading dimensions of each head that are rotated.
+    pub rotated_dimensions: u32,
+    /// Epsilon of the RMS normalisations.
+    pub rms_norm_epsilon: f32,
+    /// Scale of the attention scores, conventionally `1 / sqrt(head_dim)`.
+    pub attention_scale: f32,
+}
+
+impl DecoderShape {
+    /// f32 elements of the concatenated query, key and value projections.
+    pub fn qkv_length(&self) -> u32 {
+        self.heads.qkv_elements() as u32
+    }
+
+    /// f32 elements of the attention output, one row of `head_dim` per
+    /// query head.
+    pub fn attention_length(&self) -> u32 {
+        self.heads.query_elements() as u32
+    }
+
+    /// Validates the dimensions. The rotary parameters, epsilon and scale
+    /// are validated by the argument builders at each launch.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when `heads` is invalid, a length is not a
+    /// nonzero multiple of [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK), or a
+    /// projection length exceeds `u32`.
+    pub fn validate(&self) -> Result<()> {
+        self.heads.validate()?;
+        check_whole_lines("embedding_length", self.embedding_length)?;
+        check_whole_lines("feed_forward_length", self.feed_forward_length)?;
+        check_whole_lines("vocabulary_size", self.vocabulary_size)?;
+        if self.heads.qkv_elements() > u64::from(u32::MAX)
+            || self.feed_forward_length > u32::MAX / 2
+        {
+            return Err(limit(
+                "the QKV or gate/up projection length exceeds u32".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Device addresses of the weights and the key/value cache of one layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderLayer {
+    /// Attention norm weight, `embedding_length` f32.
+    pub attention_norm: u64,
+    /// Packed f16 rows of Q, K and V, in that order:
+    /// [`DecoderShape::qkv_length`] rows of `embedding_length` columns.
+    pub qkv: u64,
+    /// Concatenated Q, K and V biases, [`DecoderShape::qkv_length`] f32,
+    /// zero where a bias is absent; `None` when the model has none.
+    pub qkv_bias: Option<u64>,
+    /// Packed f16 output projection: `embedding_length` rows of
+    /// [`DecoderShape::attention_length`] columns.
+    pub attention_output: u64,
+    /// Feed-forward norm weight, `embedding_length` f32.
+    pub feed_forward_norm: u64,
+    /// Packed f16 rows of the gate and then the up projection:
+    /// `2 feed_forward_length` rows of `embedding_length` columns.
+    pub gate_up: u64,
+    /// Packed f16 down projection: `embedding_length` rows of
+    /// `feed_forward_length` columns.
+    pub down: u64,
+    /// Key cache, [`HeadShape::cache_bytes`] bytes.
+    pub key_cache: u64,
+    /// Value cache, [`HeadShape::cache_bytes`] bytes.
+    pub value_cache: u64,
+}
+
+/// Device addresses of the weights of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecoderWeights {
+    /// Rotation table of [`rope_table`](crate::decode::rope_table) for
+    /// `heads.context` positions.
+    pub rope_table: DeviceRegion,
+    /// The layers, in order of evaluation.
+    pub layers: Vec<DecoderLayer>,
+    /// Final norm weight, `embedding_length` f32.
+    pub output_norm: u64,
+    /// Packed f16 output projection: `vocabulary_size` rows of
+    /// `embedding_length` columns.
+    pub output: u64,
+}
+
+/// Activation buffers shared by every layer.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderActivations {
+    /// The residual stream `x`, into which the caller writes the embedding.
+    pub residual: DeviceBuffer<f32>,
+    /// The normalised residual `h`.
+    pub normalised: DeviceBuffer<f32>,
+    /// Query, key and value projections.
+    pub qkv: DeviceBuffer<f32>,
+    /// Attention output `a`, one row of `head_dim` per query head.
+    pub attention: DeviceBuffer<f32>,
+    /// Gate and up projections.
+    pub gate_up: DeviceBuffer<f32>,
+    /// SwiGLU output `g`.
+    pub gated: DeviceBuffer<f32>,
+    /// Logits, written by [`Decoder::logits`].
+    pub logits: DeviceBuffer<f32>,
+    /// Workspace of the attention operator.
+    pub workspace: DeviceRegion,
+}
+
+impl DecoderActivations {
+    /// Allocates the buffers of `shape` on the device of `launcher`.
+    ///
+    /// # Errors
+    /// Allocation errors.
+    pub fn alloc<Tr: Transport>(
+        launcher: &DecodeLauncher<'_, Tr>,
+        shape: &DecoderShape,
+    ) -> Result<Self> {
+        let dev = launcher.device();
+        let embedding_length = shape.embedding_length as usize;
+        let feed_forward_length = shape.feed_forward_length as usize;
+        Ok(Self {
+            residual: dev.alloc_array(embedding_length)?,
+            normalised: dev.alloc_array(embedding_length)?,
+            qkv: dev.alloc_array(shape.qkv_length() as usize)?,
+            attention: dev.alloc_array(shape.attention_length() as usize)?,
+            gate_up: dev.alloc_array(2 * feed_forward_length)?,
+            gated: dev.alloc_array(feed_forward_length)?,
+            logits: dev.alloc_array(shape.vocabulary_size as usize)?,
+            workspace: dev.alloc(shape.heads.attention_workspace_bytes())?,
+        })
+    }
+}
+
+/// A model on the device, evaluated one token at a time through a
+/// [`DecodeLauncher`].
+///
+/// The decoder holds no sequence state: the caller supplies the position
+/// of each token, and attention reads the cache positions `0 ..= position`.
+pub struct Decoder<'a, Tr: Transport> {
+    launcher: DecodeLauncher<'a, Tr>,
+    shape: DecoderShape,
+    weights: DecoderWeights,
+    activations: DecoderActivations,
+}
+
+impl<'a, Tr: Transport> Decoder<'a, Tr> {
+    /// A decoder of the model `shape` whose weights are at `weights`, with
+    /// activation buffers allocated on the device of `launcher`.
+    ///
+    /// # Errors
+    /// As [`DecoderShape::validate`]; [`et_soc1::Error::Limit`] when
+    /// `weights` has no layers; allocation errors.
+    pub fn new(
+        launcher: DecodeLauncher<'a, Tr>,
+        shape: DecoderShape,
+        weights: DecoderWeights,
+    ) -> Result<Self> {
+        shape.validate()?;
+        if weights.layers.is_empty() {
+            return Err(limit("a model without layers".to_owned()));
+        }
+        let activations = DecoderActivations::alloc(&launcher, &shape)?;
+        Ok(Self {
+            launcher,
+            shape,
+            weights,
+            activations,
+        })
+    }
+
+    /// The launcher of the operators.
+    pub fn launcher(&self) -> &DecodeLauncher<'a, Tr> {
+        &self.launcher
+    }
+
+    /// The dimensions of the model.
+    pub fn shape(&self) -> &DecoderShape {
+        &self.shape
+    }
+
+    /// The device addresses of the weights.
+    pub fn weights(&self) -> &DecoderWeights {
+        &self.weights
+    }
+
+    /// The activation buffers.
+    pub fn activations(&self) -> &DecoderActivations {
+        &self.activations
+    }
+
+    /// Launches and execution cycles of each operator; see
+    /// [`DecodeLauncher::profile`].
+    pub fn profile(&self) -> LaunchProfile {
+        self.launcher.profile()
+    }
+
+    /// Clears the launch profile.
+    pub fn clear_profile(&self) {
+        self.launcher.clear_profile();
+    }
+
+    /// Runs every layer on the residual stream for the token at `position`,
+    /// appending its keys and values to the caches.
+    ///
+    /// # Errors
+    /// As the argument builders of [`crate::decode`], in particular when
+    /// `position` is not below the cache capacity; launch and transport
+    /// errors.
+    pub fn layers(&self, position: u32) -> Result<()> {
+        (0..self.weights.layers.len()).try_for_each(|index| self.layer(index, position))
+    }
+
+    /// Runs layer `index` on the residual stream for the token at
+    /// `position`.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when `index` is out of range; as
+    /// [`layers`](Self::layers).
+    pub fn layer(&self, index: usize, position: u32) -> Result<()> {
+        let layer = self.weights.layers.get(index).ok_or_else(|| {
+            limit(format!(
+                "layer {index} of a model of {} layers",
+                self.weights.layers.len()
+            ))
+        })?;
+        let launcher = &self.launcher;
+        let shape = &self.shape;
+        let activations = &self.activations;
+        let residual = activations.residual.addr();
+        let normalised = activations.normalised.addr();
+        let qkv = activations.qkv.addr();
+        let attention = activations.attention.addr();
+        let gate_up = activations.gate_up.addr();
+        let gated = activations.gated.addr();
+
+        launcher.rms_norm(
+            residual,
+            layer.attention_norm,
+            normalised,
+            shape.embedding_length,
+            shape.rms_norm_epsilon,
+        )?;
+        launcher.matvec_f16(
+            layer.qkv,
+            normalised,
+            layer.qkv_bias,
+            qkv,
+            shape.qkv_length(),
+            shape.embedding_length,
+        )?;
+        launcher.rope_append(
+            &shape.heads,
+            shape.rope_style,
+            shape.rotated_dimensions,
+            &RopeAppendBuffers {
+                qkv,
+                rope_table: self.weights.rope_table,
+                key_cache: layer.key_cache,
+                value_cache: layer.value_cache,
+            },
+            position,
+        )?;
+        launcher.attention(
+            &shape.heads,
+            position + 1,
+            shape.attention_scale,
+            &DecodeAttentionBuffers {
+                query: qkv,
+                key_cache: layer.key_cache,
+                value_cache: layer.value_cache,
+                output: attention,
+                workspace: activations.workspace,
+            },
+        )?;
+        launcher.matvec_f16(
+            layer.attention_output,
+            attention,
+            Some(residual),
+            residual,
+            shape.embedding_length,
+            shape.attention_length(),
+        )?;
+        launcher.rms_norm(
+            residual,
+            layer.feed_forward_norm,
+            normalised,
+            shape.embedding_length,
+            shape.rms_norm_epsilon,
+        )?;
+        launcher.matvec_f16(
+            layer.gate_up,
+            normalised,
+            None,
+            gate_up,
+            2 * shape.feed_forward_length,
+            shape.embedding_length,
+        )?;
+        launcher.swiglu(gate_up, gated, shape.feed_forward_length)?;
+        launcher.matvec_f16(
+            layer.down,
+            gated,
+            Some(residual),
+            residual,
+            shape.embedding_length,
+            shape.feed_forward_length,
+        )?;
+        Ok(())
+    }
+
+    /// Applies the final normalisation and the output projection to the
+    /// residual stream, writing [`DecoderActivations::logits`].
+    ///
+    /// # Errors
+    /// As the argument builders of [`crate::decode`]; launch and transport
+    /// errors.
+    pub fn logits(&self) -> Result<()> {
+        let shape = &self.shape;
+        let activations = &self.activations;
+        self.launcher.rms_norm(
+            activations.residual.addr(),
+            self.weights.output_norm,
+            activations.normalised.addr(),
+            shape.embedding_length,
+            shape.rms_norm_epsilon,
+        )?;
+        self.launcher.matvec_f16(
+            self.weights.output,
+            activations.normalised.addr(),
+            None,
+            activations.logits.addr(),
+            shape.vocabulary_size,
+            shape.embedding_length,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use et_soc1::Error;
+
+    fn qwen2_shape() -> DecoderShape {
+        DecoderShape {
+            heads: HeadShape {
+                query_heads: 14,
+                kv_heads: 2,
+                head_dim: 64,
+                context: 1024,
+            },
+            embedding_length: 896,
+            feed_forward_length: 4864,
+            vocabulary_size: 151_936,
+            rope_style: RopeStyle::Halves,
+            rotated_dimensions: 64,
+            rms_norm_epsilon: 1e-6,
+            attention_scale: 0.125,
+        }
+    }
+
+    #[test]
+    fn projection_lengths() {
+        let shape = qwen2_shape();
+        assert_eq!(shape.qkv_length(), 1152);
+        assert_eq!(shape.attention_length(), 896);
+        assert!(shape.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_partial_blocks() {
+        for change in [
+            |shape: &mut DecoderShape| shape.embedding_length = 900,
+            |shape: &mut DecoderShape| shape.feed_forward_length = 0,
+            |shape: &mut DecoderShape| shape.vocabulary_size = 151_937,
+            |shape: &mut DecoderShape| shape.heads.kv_heads = 3,
+        ] {
+            let mut shape = qwen2_shape();
+            change(&mut shape);
+            assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+}

@@ -20,6 +20,10 @@
 //! MATVEC_F16      g -> x    (+ x)              down projection, residual
 //! ```
 //!
+//! [`crate::decoder::Decoder`] issues this sequence for every layer of a
+//! model. [`DecodeLauncher`] records the launches and execution cycles of
+//! each operator in a [`LaunchProfile`].
+//!
 //! A matrix-vector product with too few row groups of 16 to occupy the
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
 //! idle; [`DecodeLauncher::matvec_f16`] therefore divides its columns into
@@ -284,7 +288,7 @@ impl HeadShape {
         decode_attention_workspace_bytes(self.query_heads, self.head_dim, self.context)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.kv_heads == 0
             || self.query_heads == 0
             || !self.query_heads.is_multiple_of(self.kv_heads)
@@ -299,11 +303,11 @@ impl HeadShape {
     }
 }
 
-fn limit(message: String) -> Error {
+pub(crate) fn limit(message: String) -> Error {
     Error::Limit(format!("decode: {message}"))
 }
 
-fn check_whole_lines(name: &str, value: u32) -> Result<()> {
+pub(crate) fn check_whole_lines(name: &str, value: u32) -> Result<()> {
     if value == 0 || !value.is_multiple_of(DECODE_BLOCK) {
         return Err(limit(format!(
             "{name} ({value}) must be a nonzero multiple of {DECODE_BLOCK}"
@@ -891,6 +895,108 @@ pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> 
 }
 
 // ---------------------------------------------------------------------------
+// Launch profile
+// ---------------------------------------------------------------------------
+
+/// The operators of the `decode-rs` image, for the accounting of device
+/// cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeOperator {
+    ConvertF16,
+    MatvecF16,
+    RmsNorm,
+    RopeAppend,
+    Swiglu,
+    Attention,
+    Evict,
+}
+
+impl DecodeOperator {
+    /// Every operator, in the order of its code and of
+    /// [`LaunchProfile::totals`].
+    pub const ALL: [DecodeOperator; 7] = [
+        DecodeOperator::ConvertF16,
+        DecodeOperator::MatvecF16,
+        DecodeOperator::RmsNorm,
+        DecodeOperator::RopeAppend,
+        DecodeOperator::Swiglu,
+        DecodeOperator::Attention,
+        DecodeOperator::Evict,
+    ];
+
+    /// The `DECODE_OPERATOR_*` code of the operator.
+    pub const fn code(self) -> u32 {
+        match self {
+            DecodeOperator::ConvertF16 => DECODE_OPERATOR_CONVERT_F16,
+            DecodeOperator::MatvecF16 => DECODE_OPERATOR_MATVEC_F16,
+            DecodeOperator::RmsNorm => DECODE_OPERATOR_RMS_NORM,
+            DecodeOperator::RopeAppend => DECODE_OPERATOR_ROPE_APPEND,
+            DecodeOperator::Swiglu => DECODE_OPERATOR_SWIGLU,
+            DecodeOperator::Attention => DECODE_OPERATOR_ATTENTION,
+            DecodeOperator::Evict => DECODE_OPERATOR_EVICT,
+        }
+    }
+
+    /// Name of the operator as the kernel image documents it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            DecodeOperator::ConvertF16 => "CONVERT_F16",
+            DecodeOperator::MatvecF16 => "MATVEC_F16",
+            DecodeOperator::RmsNorm => "RMS_NORM",
+            DecodeOperator::RopeAppend => "ROPE_APPEND",
+            DecodeOperator::Swiglu => "SWIGLU",
+            DecodeOperator::Attention => "ATTENTION",
+            DecodeOperator::Evict => "EVICT",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Launches and device execution cycles of one operator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OperatorTotal {
+    /// Number of launches.
+    pub launches: u64,
+    /// Sum of the execution cycles ([`et_soc1::LaunchTiming::execute_dur`])
+    /// reported by the device for each launch.
+    pub cycles: u64,
+}
+
+/// Launches and device execution cycles of each operator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchProfile {
+    /// Totals indexed as [`DecodeOperator::ALL`].
+    pub totals: [OperatorTotal; DecodeOperator::ALL.len()],
+}
+
+impl LaunchProfile {
+    /// Totals of `operator`.
+    pub fn total(&self, operator: DecodeOperator) -> OperatorTotal {
+        self.totals[operator.index()]
+    }
+
+    /// Launches of every operator.
+    pub fn launches(&self) -> u64 {
+        self.totals.iter().map(|total| total.launches).sum()
+    }
+
+    /// Execution cycles of every operator.
+    pub fn cycles(&self) -> u64 {
+        self.totals.iter().map(|total| total.cycles).sum()
+    }
+
+    /// Adds one launch of `operator` that executed for `cycles` cycles.
+    pub fn record(&mut self, operator: DecodeOperator, cycles: u64) {
+        let total = &mut self.totals[operator.index()];
+        total.launches += 1;
+        total.cycles += cycles;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Launcher
 // ---------------------------------------------------------------------------
 
@@ -905,12 +1011,16 @@ pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> 
 /// [`matvec_split_workspace_capacity`] bytes for the partial sums of split
 /// matrix-vector products. Launches through one launcher are sequential, so
 /// they share it.
+///
+/// The launcher adds the execution cycles of each successful launch to a
+/// [`LaunchProfile`] ([`profile`](Self::profile)).
 pub struct DecodeLauncher<'a, Tr: Transport> {
     dev: &'a Device<Tr>,
     kernel: &'a LoadedKernel,
     n_shires: u32,
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
+    profile: Cell<LaunchProfile>,
 }
 
 impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
@@ -939,12 +1049,29 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             n_shires,
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
+            profile: Cell::new(LaunchProfile::default()),
         })
+    }
+
+    /// The device on which the operators run.
+    pub fn device(&self) -> &'a Device<Tr> {
+        self.dev
     }
 
     /// The number of shires of each launch.
     pub fn n_shires(&self) -> u32 {
         self.n_shires
+    }
+
+    /// Launches and execution cycles of each operator since the launcher
+    /// was created or its profile was last cleared.
+    pub fn profile(&self) -> LaunchProfile {
+        self.profile.get()
+    }
+
+    /// Clears the launch profile.
+    pub fn clear_profile(&self) {
+        self.profile.set(LaunchProfile::default());
     }
 
     /// The column split of subsequent matrix-vector products.
@@ -967,9 +1094,14 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         }
     }
 
-    fn launch<A: DeviceArgs>(&self, args: &A) -> Result<LaunchResult> {
-        self.dev
-            .launch_spmd(self.kernel, (1_u64 << self.n_shires) - 1, args)
+    fn launch<A: DeviceArgs>(&self, operator: DecodeOperator, args: &A) -> Result<LaunchResult> {
+        let result = self
+            .dev
+            .launch_spmd(self.kernel, (1_u64 << self.n_shires) - 1, args)?;
+        let mut profile = self.profile.get();
+        profile.record(operator, result.timing.execute_dur);
+        self.profile.set(profile);
+        Ok(result)
     }
 
     /// [`DECODE_OPERATOR_CONVERT_F16`]; see [`convert_f16_args`].
@@ -984,14 +1116,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         high: u64,
         words: u32,
     ) -> Result<LaunchResult> {
-        self.launch(&convert_f16_args(
-            self.n_shires,
-            input,
-            direct,
-            low,
-            high,
-            words,
-        )?)
+        self.launch(
+            DecodeOperator::ConvertF16,
+            &convert_f16_args(self.n_shires, input, direct, low, high, words)?,
+        )
     }
 
     /// [`DECODE_OPERATOR_MATVEC_F16`], split as
@@ -1019,7 +1147,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             epoch: next_launch_epoch(),
             workspace: self.matvec_workspace,
         };
-        self.launch(&split_matvec_f16_args(args, split)?)
+        self.launch(
+            DecodeOperator::MatvecF16,
+            &split_matvec_f16_args(args, split)?,
+        )
     }
 
     /// [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
@@ -1034,14 +1165,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         length: u32,
         epsilon: f32,
     ) -> Result<LaunchResult> {
-        self.launch(&rms_norm_args(
-            self.n_shires,
-            input,
-            weight,
-            output,
-            length,
-            epsilon,
-        )?)
+        self.launch(
+            DecodeOperator::RmsNorm,
+            &rms_norm_args(self.n_shires, input, weight, output, length, epsilon)?,
+        )
     }
 
     /// [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
@@ -1056,14 +1183,17 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         buffers: &RopeAppendBuffers,
         position: u32,
     ) -> Result<LaunchResult> {
-        self.launch(&rope_append_args(
-            self.n_shires,
-            shape,
-            style,
-            rotated_dimensions,
-            buffers,
-            position,
-        )?)
+        self.launch(
+            DecodeOperator::RopeAppend,
+            &rope_append_args(
+                self.n_shires,
+                shape,
+                style,
+                rotated_dimensions,
+                buffers,
+                position,
+            )?,
+        )
     }
 
     /// [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
@@ -1071,7 +1201,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// As [`swiglu_args`]; launch and transport errors.
     pub fn swiglu(&self, gate_up: u64, output: u64, length: u32) -> Result<LaunchResult> {
-        self.launch(&swiglu_args(self.n_shires, gate_up, output, length)?)
+        self.launch(
+            DecodeOperator::Swiglu,
+            &swiglu_args(self.n_shires, gate_up, output, length)?,
+        )
     }
 
     /// [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
@@ -1085,13 +1218,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         scale: f32,
         buffers: &DecodeAttentionBuffers,
     ) -> Result<LaunchResult> {
-        self.launch(&decode_attention_args(
-            self.n_shires,
-            shape,
-            positions,
-            scale,
-            buffers,
-        )?)
+        self.launch(
+            DecodeOperator::Attention,
+            &decode_attention_args(self.n_shires, shape, positions, scale, buffers)?,
+        )
     }
 
     /// [`DECODE_OPERATOR_EVICT`]; see [`evict_args`]. Run once over every
@@ -1101,7 +1231,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// As [`evict_args`]; launch and transport errors.
     pub fn evict(&self, address: u64, bytes: u64) -> Result<LaunchResult> {
-        self.launch(&evict_args(self.n_shires, address, bytes)?)
+        self.launch(
+            DecodeOperator::Evict,
+            &evict_args(self.n_shires, address, bytes)?,
+        )
     }
 }
 
@@ -1113,6 +1246,25 @@ mod tests {
 
     fn is_limit<T>(result: Result<T>) -> bool {
         matches!(result, Err(Error::Limit(_)))
+    }
+
+    #[test]
+    fn profile_follows_operator_codes() {
+        for (index, operator) in DecodeOperator::ALL.into_iter().enumerate() {
+            assert_eq!(operator.code() as usize, index);
+        }
+        let mut profile = LaunchProfile::default();
+        profile.record(DecodeOperator::MatvecF16, 100);
+        profile.record(DecodeOperator::MatvecF16, 50);
+        profile.record(DecodeOperator::Evict, 7);
+        assert_eq!(
+            profile.total(DecodeOperator::MatvecF16),
+            OperatorTotal {
+                launches: 2,
+                cycles: 150
+            }
+        );
+        assert_eq!((profile.launches(), profile.cycles()), (3, 157));
     }
 
     #[test]
