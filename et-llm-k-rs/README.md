@@ -41,7 +41,10 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   decode attention over an f32 KV cache (one Minion per query head, the heads
   of a GQA group in one shire), cache eviction of uploaded weights, an
   `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
-  rates under several loading schemes. The host launcher is
+  rates under several loading schemes. The `PROGRAM` operator runs a table
+  of these operators in one launch, separated by a device-wide barrier
+  built from global atomics at L3 (`src/bin/decode/barrier.rs`), which
+  `BARRIER_PROBE` checks and times. The host launcher is
   `et_llm::decode::DecodeLauncher`.
 
 ## Build
@@ -70,6 +73,7 @@ L=et-llm-k-rs/target/riscv64imac-unknown-none-elf/release
 cargo run --release -p et-llm-rs --example attention -- $L/attention-rs
 cargo run --release -p et-llm-rs --example decode -- $L/decode-rs
 cargo run --release -p et-llm-rs --example stream_probe -- $L/decode-rs
+cargo run --release -p et-llm-rs --example barrier_probe -- $L/decode-rs
 ```
 
 ## Publishing

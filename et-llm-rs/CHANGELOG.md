@@ -42,12 +42,53 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   number of streams (1 to every hart), one or two streams per Minion, and
   packed or spread placement, checks every product, and reports per-stream
   and aggregate rates.
+- **`et-llm-rs`**: programs, which run many operators in one launch.
+  `DECODE_OPERATOR_PROGRAM` (code 9) with `ProgramArgs`, a header followed
+  by a table of up to `PROGRAM_MAX_PHASES` (2048) phases of
+  `PROGRAM_PHASE_BYTES` (128) bytes, each the arguments of one of the
+  operators 0 to 6 (`program_phase_allowed`), and `program_args_bytes`;
+  `DecodeLauncher::program` returns a `DecodeProgram`, to which the
+  operators are issued as to the launcher and whose `run` launches them.
+  Worker 0 records the phases and cycles of each operator
+  (`program_record_offset`, `PROGRAM_RECORD_BYTES`); `LaunchProfile` reports
+  them as `PhaseTotal` (`phase_total`, `phases`).
+- **`et-llm-rs`**: the device-wide barrier that separates phases:
+  `BARRIER_BLOCK_BYTES`, `BARRIER_MAX_SHIRES` (64), `barrier_word`,
+  `barrier_arrival_offset` and `barrier_release_offset`, which describe a
+  block of per-shire arrival and release words and one global word, each
+  on its own line and updated by global atomics at L3; and
+  `DECODE_OPERATOR_BARRIER_PROBE` (code 8) with `BarrierProbeArgs`, the
+  `BARRIER_PROBE_*` record layout, `barrier_probe_value`,
+  `barrier_probe_exchange_offset`, `barrier_probe_partner` and
+  `barrier_probe_args`. `DecodeLauncher` allocates and zeroes a barrier
+  block and a program record at creation (`barrier_block`) and gives each
+  launch that uses them a new barrier epoch; `DecodeLauncher::barrier_probe`
+  runs the probe. `DecodeOperator::ALL` now has ten entries.
+- **`et-llm-rs`**: `DecodeSchedule` and `Decoder::step`, which runs the
+  layers of a token and, if requested, the logits, either as one launch per
+  operator (`DecodeSchedule::Launches`, the default) or as one program
+  (`DecodeSchedule::Program`); `Decoder::schedule`, `Decoder::set_schedule`.
+- **`et-llm-k-rs`**: `decode-rs` `BARRIER_PROBE`, which passes a number of
+  barriers, exchanging values between workers of different shires through
+  memory at each, and records the cycles per barrier and any stale value
+  read; and `PROGRAM`, which validates every phase, then runs the phases in
+  order with a barrier after each. Every worker passes every barrier, even
+  after an operator has failed, so that the workers do not diverge; the
+  first negative status is returned. A barrier not passed within 2^31
+  cycles fails the launch with status -4.
+- **`et-llm-rs`**: example `barrier_probe`, which checks the barrier on 1,
+  2, 4, .. shires for several barrier counts, with and without the
+  exchange, reports the cycles per barrier, and compares the cost of a
+  program phase with that of a launch.
 
 ### Changed
 
 - **`et-llm-k-rs`**: `decode-rs` reads the argument header on every hart.
   Odd harts return at once for every operator except `STREAM_PROBE`, as
   before; the other operators are unchanged.
+- **`et-llm-rs`**: `DecodeLauncher::profile` and `clear_profile`, and the
+  same methods of `Decoder`, return `Result`, since they read and clear the
+  program record on the device.
 - **`et-llm-k-rs`**: the matrix-vector inner loop is divided into a load
   step and an arithmetic step (`load_four_columns`,
   `accumulate_loaded_columns`), with accumulator initialisation and

@@ -14,8 +14,8 @@ run without it.
 |--------|---------|----------|
 | `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants and the f16 weight and KV cache layouts. |
 | `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
-| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix` and f16 conversions; `LaunchProfile`, the launches and cycles of each operator. |
-| `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer launch sequence of a Llama-family decoding step over weights placed by the caller. |
+| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix` and f16 conversions; `DecodeProgram`, which runs many operators in one launch with a device-wide barrier between them; `LaunchProfile`, the launches and cycles of each operator, and the phases and cycles of each within programs. |
+| `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer operator sequence of a Llama-family decoding step over weights placed by the caller, issued as one launch per operator or as one program (`DecodeSchedule`). |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
@@ -136,6 +136,16 @@ comma-separated subset of `load`, `matvec`, `pipelined`, `touch`,
 
 ```bash
 cargo run --release -p et-llm-rs --example stream_probe -- $L/decode-rs [n_shires] [cols] [modes]
+```
+
+`examples/barrier_probe.rs` checks the device-wide barrier of programs on
+1, 2, 4, .. shires: every worker must pass every barrier and, at each, read
+the value that a worker of another shire wrote before it. It reports the
+cycles per barrier and compares a program of EVICT phases with as many
+EVICT launches:
+
+```bash
+cargo run --release -p et-llm-rs --example barrier_probe -- $L/decode-rs [n_shires]
 ```
 
 The host-only unit tests run with `cargo test -p et-llm-rs`.

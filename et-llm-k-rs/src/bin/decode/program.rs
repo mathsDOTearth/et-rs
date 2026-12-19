@@ -1,0 +1,108 @@
+//! `DECODE_OPERATOR_PROGRAM`: a sequence of operators in one launch,
+//! separated by device-wide barriers ([`crate::barrier`]).
+//!
+//! A launch costs about 100 us of host and firmware time, against a few
+//! tens of microseconds of work for most operators of a decoding step; a
+//! program replaces the launches of a step by one, and the boundaries
+//! between its operators by barriers of a few thousand cycles.
+//!
+//! Every worker validates the whole table before the first phase, so that
+//! all workers reach the same decision and none waits at a barrier that the
+//! others will not reach.
+
+use core::ptr::{read_volatile, write_volatile};
+
+use et_abi::DeviceArgs;
+use et_kernel::cache::{cache_invalidate, cache_writeback};
+use et_kernel::timestamp;
+use et_llm::abi::{
+    DecodeHeader, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, program_phase_allowed, program_record_offset,
+};
+
+use crate::barrier::{Barrier, barrier_arguments_valid};
+use crate::{STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned, run_operator};
+
+/// Header of phase `phase` of the program whose arguments begin at
+/// `arguments`.
+///
+/// # Safety
+/// `phase` must be below the program's `phases`, all of whose slots the
+/// host staged with the header.
+unsafe fn phase_arguments(arguments: *const u8, phase: u32) -> *const u8 {
+    // SAFETY: forwarded from the caller.
+    unsafe { arguments.add(PROGRAM_TABLE_OFFSET + phase as usize * PROGRAM_PHASE_BYTES) }
+}
+
+/// Runs the program whose header `args` begins the arguments at
+/// `arguments`.
+///
+/// # Safety
+/// `arguments` must address the program's arguments as staged by the host
+/// launcher: the header and `args.phases` phase slots.
+pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) -> i64 {
+    if !barrier_arguments_valid(args.n_shires, args.barrier_epoch, args.barrier)
+        || args.phases == 0
+        || args.phases > PROGRAM_MAX_PHASES
+        || (args.record != 0 && !line_aligned(args.record))
+    {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    for phase in 0..args.phases {
+        // SAFETY: phase < phases; the host staged every slot.
+        let header = unsafe { DecodeHeader::from_ptr(phase_arguments(arguments, phase)) };
+        if !program_phase_allowed(header.operator) || header.n_shires != args.n_shires {
+            return STATUS_BAD_ARGUMENTS;
+        }
+    }
+
+    let recording = args.record != 0 && worker.index == 0;
+    let record = args.record as usize;
+    if recording {
+        // SAFETY: the host allocated PROGRAM_RECORD_BYTES at the record,
+        // which only worker 0 accesses.
+        unsafe { cache_invalidate(record, PROGRAM_RECORD_BYTES as usize) };
+    }
+    let mut barrier = Barrier::new(args.barrier, args.barrier_epoch, args.n_shires, worker);
+    let mut status = 0;
+    for phase in 0..args.phases {
+        // SAFETY: as in the validation above.
+        let pointer = unsafe { phase_arguments(arguments, phase) };
+        let operator = unsafe { DecodeHeader::from_ptr(pointer) }.operator;
+        let start = if recording { timestamp() } else { 0 };
+        if status == 0 {
+            // SAFETY: the slot holds the arguments of `operator`, which
+            // the validation above admitted.
+            let phase_status = unsafe { run_operator(operator, pointer, worker) };
+            if phase_status < 0 {
+                status = phase_status;
+            }
+        }
+        // A barrier separates consecutive phases; when recording, one also
+        // closes the last phase, so that its cycles span every worker.
+        if phase + 1 < args.phases || args.record != 0 {
+            // SAFETY: the block is the host's (ProgramArgs), and every worker
+            // passes the same number of barriers, failed phases included.
+            if !unsafe { barrier.wait() } {
+                return STATUS_BARRIER_TIMEOUT;
+            }
+        }
+        if recording {
+            let cycles = timestamp().saturating_sub(start);
+            let entry = record + program_record_offset(operator) as usize;
+            // SAFETY: the entry lies within the record (operator codes are
+            // below DECODE_OPERATORS), which only worker 0 accesses.
+            unsafe {
+                let count = entry as *mut u64;
+                let total = (entry + 8) as *mut u64;
+                write_volatile(count, read_volatile(count) + 1);
+                write_volatile(total, read_volatile(total) + cycles);
+            }
+        }
+    }
+    if recording {
+        // SAFETY: as for the invalidation above.
+        unsafe { cache_writeback(record, PROGRAM_RECORD_BYTES as usize) };
+    }
+    status
+}

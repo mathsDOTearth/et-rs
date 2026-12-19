@@ -20,6 +20,12 @@
 //! [`Decoder::logits`] then applies the final normalisation and the output
 //! projection, leaving the logits in [`DecoderActivations::logits`].
 //!
+//! [`Decoder::step`] issues the same operators according to the decoder's
+//! [`DecodeSchedule`]: as one launch each, or as the phases of a single
+//! [`DecodeProgram`](crate::decode::DecodeProgram) per token, which replaces
+//! some 200 launches of about 100 us by one launch and as many device-wide
+//! barriers.
+//!
 //! The placement of the weights is the caller's: [`DecoderWeights`] holds
 //! their device addresses, in the f16 layout of [`pack_f16_matrix`] for the
 //! matrices and in f32 for the norm weights and biases. The weights are to
@@ -33,9 +39,20 @@ use et_soc1::transport::Transport;
 use et_soc1::{DeviceBuffer, DeviceRegion, Result};
 
 use crate::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, LaunchProfile, RopeAppendBuffers, RopeStyle,
-    check_whole_lines, limit,
+    DecodeAttentionBuffers, DecodeLauncher, HeadShape, LaunchProfile, OperatorQueue,
+    RopeAppendBuffers, RopeStyle, check_whole_lines, limit,
 };
+
+/// How [`Decoder::step`] issues the operators of a token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeSchedule {
+    /// One launch per operator.
+    #[default]
+    Launches,
+    /// One program per token, its operators separated by device-wide
+    /// barriers ([`crate::abi::DECODE_OPERATOR_PROGRAM`]).
+    Program,
+}
 
 /// Dimensions and constants of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +212,7 @@ pub struct Decoder<'a, Tr: Transport> {
     shape: DecoderShape,
     weights: DecoderWeights,
     activations: DecoderActivations,
+    schedule: DecodeSchedule,
 }
 
 impl<'a, Tr: Transport> Decoder<'a, Tr> {
@@ -219,7 +237,18 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape,
             weights,
             activations,
+            schedule: DecodeSchedule::default(),
         })
+    }
+
+    /// How [`step`](Self::step) issues the operators.
+    pub fn schedule(&self) -> DecodeSchedule {
+        self.schedule
+    }
+
+    /// Sets how [`step`](Self::step) issues the operators.
+    pub fn set_schedule(&mut self, schedule: DecodeSchedule) {
+        self.schedule = schedule;
     }
 
     /// The launcher of the operators.
@@ -242,15 +271,60 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         &self.activations
     }
 
-    /// Launches and execution cycles of each operator; see
-    /// [`DecodeLauncher::profile`].
-    pub fn profile(&self) -> LaunchProfile {
+    /// Launches and execution cycles of each operator, and the phases and
+    /// cycles of each within programs; see [`DecodeLauncher::profile`].
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::profile`].
+    pub fn profile(&self) -> Result<LaunchProfile> {
         self.launcher.profile()
     }
 
     /// Clears the launch profile.
-    pub fn clear_profile(&self) {
-        self.launcher.clear_profile();
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::clear_profile`].
+    pub fn clear_profile(&self) -> Result<()> {
+        self.launcher.clear_profile()
+    }
+
+    /// Runs every layer on the residual stream for the token at `position`,
+    /// appending its keys and values to the caches, and then, if `logits`,
+    /// the final normalisation and output projection; the operators are
+    /// issued as [`schedule`](Self::schedule) gives.
+    ///
+    /// # Errors
+    /// As [`layers`](Self::layers) and [`logits`](Self::logits); with
+    /// [`DecodeSchedule::Program`], as
+    /// [`DecodeProgram::run`](crate::decode::DecodeProgram::run).
+    pub fn step(&self, position: u32, logits: bool) -> Result<()> {
+        match self.schedule {
+            DecodeSchedule::Launches => {
+                let mut queue = &self.launcher;
+                self.issue_step(&mut queue, position, logits)
+            }
+            DecodeSchedule::Program => {
+                let mut program = self.launcher.program();
+                self.issue_step(&mut program, position, logits)?;
+                program.run().map(drop)
+            }
+        }
+    }
+
+    /// Issues the operators of [`step`](Self::step) to `queue`.
+    fn issue_step<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        position: u32,
+        logits: bool,
+    ) -> Result<()> {
+        for index in 0..self.weights.layers.len() {
+            self.issue_layer(queue, index, position)?;
+        }
+        if logits {
+            self.issue_logits(queue)?;
+        }
+        Ok(())
     }
 
     /// Runs every layer on the residual stream for the token at `position`,
@@ -261,7 +335,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// `position` is not below the cache capacity; launch and transport
     /// errors.
     pub fn layers(&self, position: u32) -> Result<()> {
-        (0..self.weights.layers.len()).try_for_each(|index| self.layer(index, position))
+        self.issue_step(&mut &self.launcher, position, false)
     }
 
     /// Runs layer `index` on the residual stream for the token at
@@ -271,13 +345,22 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`et_soc1::Error::Limit`] when `index` is out of range; as
     /// [`layers`](Self::layers).
     pub fn layer(&self, index: usize, position: u32) -> Result<()> {
+        self.issue_layer(&mut &self.launcher, index, position)
+    }
+
+    /// Issues the operators of layer `index` to `queue`.
+    fn issue_layer<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        index: usize,
+        position: u32,
+    ) -> Result<()> {
         let layer = self.weights.layers.get(index).ok_or_else(|| {
             limit(format!(
                 "layer {index} of a model of {} layers",
                 self.weights.layers.len()
             ))
         })?;
-        let launcher = &self.launcher;
         let shape = &self.shape;
         let activations = &self.activations;
         let residual = activations.residual.addr();
@@ -287,14 +370,14 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         let gate_up = activations.gate_up.addr();
         let gated = activations.gated.addr();
 
-        launcher.rms_norm(
+        queue.rms_norm(
             residual,
             layer.attention_norm,
             normalised,
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        launcher.matvec_f16(
+        queue.matvec_f16(
             layer.qkv,
             normalised,
             layer.qkv_bias,
@@ -302,7 +385,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.qkv_length(),
             shape.embedding_length,
         )?;
-        launcher.rope_append(
+        queue.rope_append(
             &shape.heads,
             shape.rope_style,
             shape.rotated_dimensions,
@@ -314,7 +397,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             },
             position,
         )?;
-        launcher.attention(
+        queue.attention(
             &shape.heads,
             position + 1,
             shape.attention_scale,
@@ -326,7 +409,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                 workspace: activations.workspace,
             },
         )?;
-        launcher.matvec_f16(
+        queue.matvec_f16(
             layer.attention_output,
             attention,
             Some(residual),
@@ -334,14 +417,14 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.embedding_length,
             shape.attention_length(),
         )?;
-        launcher.rms_norm(
+        queue.rms_norm(
             residual,
             layer.feed_forward_norm,
             normalised,
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        launcher.matvec_f16(
+        queue.matvec_f16(
             layer.gate_up,
             normalised,
             None,
@@ -349,8 +432,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             2 * shape.feed_forward_length,
             shape.embedding_length,
         )?;
-        launcher.swiglu(gate_up, gated, shape.feed_forward_length)?;
-        launcher.matvec_f16(
+        queue.swiglu(gate_up, gated, shape.feed_forward_length)?;
+        queue.matvec_f16(
             layer.down,
             gated,
             Some(residual),
@@ -368,16 +451,21 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// As the argument builders of [`crate::decode`]; launch and transport
     /// errors.
     pub fn logits(&self) -> Result<()> {
+        self.issue_logits(&mut &self.launcher)
+    }
+
+    /// Issues the operators of [`logits`](Self::logits) to `queue`.
+    fn issue_logits<Q: OperatorQueue>(&self, queue: &mut Q) -> Result<()> {
         let shape = &self.shape;
         let activations = &self.activations;
-        self.launcher.rms_norm(
+        queue.rms_norm(
             activations.residual.addr(),
             self.weights.output_norm,
             activations.normalised.addr(),
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        self.launcher.matvec_f16(
+        queue.matvec_f16(
             self.weights.output,
             activations.normalised.addr(),
             None,

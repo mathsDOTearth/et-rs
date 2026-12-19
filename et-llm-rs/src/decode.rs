@@ -24,6 +24,17 @@
 //! model. [`DecodeLauncher`] records the launches and execution cycles of
 //! each operator in a [`LaunchProfile`].
 //!
+//! # Programs
+//!
+//! A launch costs about 100 us of host and firmware time, more than most of
+//! these operators take to run. A [`DecodeProgram`] collects a sequence of
+//! operators and runs it as one launch of [`DECODE_OPERATOR_PROGRAM`], whose
+//! workers pass a device-wide barrier between consecutive operators (see
+//! [`ProgramArgs`] and [`BARRIER_BLOCK_BYTES`]). The launcher owns the
+//! barrier block and the barrier epochs, and a device record in which the
+//! program accumulates the cycles of each kind of phase
+//! ([`LaunchProfile::phase_totals`]).
+//!
 //! A matrix-vector product with too few row groups of 16 to occupy the
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
 //! idle; [`DecodeLauncher::matvec_f16`] therefore divides its columns into
@@ -58,19 +69,24 @@
 
 use et_abi::{CACHE_LINE, DeviceArgs};
 use et_soc1::transport::Transport;
-use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+use et_soc1::{Device, DeviceRegion, Error, LaunchOptions, LaunchResult, LoadedKernel, Result};
 
 use std::cell::Cell;
 
 use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
-    ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16,
-    DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM,
+    BARRIER_BLOCK_BYTES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES,
+    BarrierProbeArgs, ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION,
+    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
     DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
     DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
-    MatvecF16Args, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
+    MatvecF16Args, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, RmsNormArgs, RopeAppendArgs, SwigluArgs,
+    decode_attention_workspace_bytes, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
+    matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
+    program_record_offset,
 };
 use crate::attention::next_launch_epoch;
 
@@ -894,6 +910,64 @@ pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> 
     })
 }
 
+/// Arguments of [`DECODE_OPERATOR_BARRIER_PROBE`]: `barriers` timed
+/// barriers with epoch `barrier_epoch` over the block at `barrier`, the
+/// records of the `32 n_shires` workers at `record`, and the exchange lines
+/// at `exchange` if given.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `barriers` is zero
+/// or not below [`PROGRAM_MAX_PHASES`], `barrier_epoch` is zero, a buffer is
+/// zero, unaligned or overflows, or two buffers overlap.
+pub fn barrier_probe_args(
+    n_shires: u32,
+    barriers: u32,
+    barrier_epoch: u32,
+    barrier: u64,
+    record: u64,
+    exchange: Option<u64>,
+) -> Result<BarrierProbeArgs> {
+    check_shires(n_shires)?;
+    if barriers == 0 || barriers >= PROGRAM_MAX_PHASES {
+        return Err(limit(format!(
+            "barriers ({barriers}) must be in 1..{PROGRAM_MAX_PHASES}"
+        )));
+    }
+    if barrier_epoch == 0 {
+        return Err(limit("the barrier epoch must be nonzero".to_owned()));
+    }
+    let workers = u64::from(n_shires * MINIONS_PER_SHIRE);
+    let block = Extent::new("barrier block", barrier, BARRIER_BLOCK_BYTES).check()?;
+    let records = Extent::new("record", record, workers * BARRIER_PROBE_RECORD_BYTES).check()?;
+    block.check_disjoint(records)?;
+    if let Some(exchange) = exchange {
+        let lines =
+            Extent::new("exchange", exchange, workers * BARRIER_PROBE_EXCHANGE_BYTES).check()?;
+        lines.check_disjoint(block)?;
+        lines.check_disjoint(records)?;
+    }
+    Ok(BarrierProbeArgs {
+        operator: DECODE_OPERATOR_BARRIER_PROBE,
+        n_shires,
+        barriers,
+        barrier_epoch,
+        barrier,
+        record,
+        exchange: exchange.unwrap_or(0),
+    })
+}
+
+/// The launch arguments of a program: `header` followed by the phase table.
+fn program_args(header: &ProgramArgs, phases: &[[u8; PROGRAM_PHASE_BYTES]]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(program_args_bytes(phases.len() as u32));
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.resize(PROGRAM_TABLE_OFFSET, 0);
+    for phase in phases {
+        bytes.extend_from_slice(phase);
+    }
+    bytes
+}
+
 // ---------------------------------------------------------------------------
 // Launch profile
 // ---------------------------------------------------------------------------
@@ -910,12 +984,14 @@ pub enum DecodeOperator {
     Attention,
     Evict,
     StreamProbe,
+    BarrierProbe,
+    Program,
 }
 
 impl DecodeOperator {
     /// Every operator, in the order of its code and of
     /// [`LaunchProfile::totals`].
-    pub const ALL: [DecodeOperator; 8] = [
+    pub const ALL: [DecodeOperator; 10] = [
         DecodeOperator::ConvertF16,
         DecodeOperator::MatvecF16,
         DecodeOperator::RmsNorm,
@@ -924,6 +1000,8 @@ impl DecodeOperator {
         DecodeOperator::Attention,
         DecodeOperator::Evict,
         DecodeOperator::StreamProbe,
+        DecodeOperator::BarrierProbe,
+        DecodeOperator::Program,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -937,6 +1015,8 @@ impl DecodeOperator {
             DecodeOperator::Attention => DECODE_OPERATOR_ATTENTION,
             DecodeOperator::Evict => DECODE_OPERATOR_EVICT,
             DecodeOperator::StreamProbe => DECODE_OPERATOR_STREAM_PROBE,
+            DecodeOperator::BarrierProbe => DECODE_OPERATOR_BARRIER_PROBE,
+            DecodeOperator::Program => DECODE_OPERATOR_PROGRAM,
         }
     }
 
@@ -951,6 +1031,8 @@ impl DecodeOperator {
             DecodeOperator::Attention => "ATTENTION",
             DecodeOperator::Evict => "EVICT",
             DecodeOperator::StreamProbe => "STREAM_PROBE",
+            DecodeOperator::BarrierProbe => "BARRIER_PROBE",
+            DecodeOperator::Program => "PROGRAM",
         }
     }
 
@@ -969,17 +1051,43 @@ pub struct OperatorTotal {
     pub cycles: u64,
 }
 
-/// Launches and device execution cycles of each operator.
+/// Phases and device cycles of one operator within programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseTotal {
+    /// Number of phases.
+    pub phases: u64,
+    /// Sum of the cycles of each phase, from its start on worker 0 to worker
+    /// 0's exit from the barrier that follows it (see
+    /// [`ProgramArgs`]).
+    pub cycles: u64,
+}
+
+/// Launches and device execution cycles of each operator, and the phases
+/// and cycles of each operator within programs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaunchProfile {
-    /// Totals indexed as [`DecodeOperator::ALL`].
+    /// Totals of the launches of each operator, indexed as
+    /// [`DecodeOperator::ALL`]; the launches of programs are those of
+    /// [`DecodeOperator::Program`].
     pub totals: [OperatorTotal; DecodeOperator::ALL.len()],
+    /// Totals of the phases of programs, indexed as [`DecodeOperator::ALL`].
+    pub phase_totals: [PhaseTotal; DecodeOperator::ALL.len()],
 }
 
 impl LaunchProfile {
-    /// Totals of `operator`.
+    /// Totals of the launches of `operator`.
     pub fn total(&self, operator: DecodeOperator) -> OperatorTotal {
         self.totals[operator.index()]
+    }
+
+    /// Totals of the phases of `operator` within programs.
+    pub fn phase_total(&self, operator: DecodeOperator) -> PhaseTotal {
+        self.phase_totals[operator.index()]
+    }
+
+    /// Phases of every operator within programs.
+    pub fn phases(&self) -> u64 {
+        self.phase_totals.iter().map(|total| total.phases).sum()
     }
 
     /// Launches of every operator.
@@ -1018,6 +1126,11 @@ impl LaunchProfile {
 ///
 /// The launcher adds the execution cycles of each successful launch to a
 /// [`LaunchProfile`] ([`profile`](Self::profile)).
+///
+/// For programs ([`program`](Self::program)) and the barrier probe it also
+/// allocates a barrier block ([`BARRIER_BLOCK_BYTES`]), which it evicts and
+/// zeroes once, and a program record ([`PROGRAM_RECORD_BYTES`]); it issues
+/// the barrier epochs, one per launch that uses the block, from 1 upwards.
 pub struct DecodeLauncher<'a, Tr: Transport> {
     dev: &'a Device<Tr>,
     kernel: &'a LoadedKernel,
@@ -1025,6 +1138,10 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
     profile: Cell<LaunchProfile>,
+    /// The barrier block followed by the program record.
+    program_state: DeviceRegion,
+    /// Barrier epoch of the latest launch that used the block.
+    barrier_epoch: Cell<u32>,
 }
 
 impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
@@ -1034,7 +1151,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
     /// `0..n_shires` are not all present; transport errors reading the
-    /// topology; allocation errors for the matrix-vector workspace.
+    /// topology; allocation errors for the matrix-vector workspace, the
+    /// barrier block and the program record; launch and transport errors
+    /// evicting and zeroing the latter two.
     pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
         check_shires(n_shires)?;
         // The kernel assigns work by physical shire index.
@@ -1047,6 +1166,17 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             )));
         }
         let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
+        // The barrier words and the record must read zero at their first use.
+        // Lines left at these addresses by an earlier process are evicted
+        // first, so that none is written back over the zeroes or read in
+        // their place.
+        let program_state = dev.alloc(BARRIER_BLOCK_BYTES + PROGRAM_RECORD_BYTES)?;
+        dev.launch_spmd(
+            kernel,
+            shire_mask,
+            &evict_args(n_shires, program_state.addr, program_state.size)?,
+        )?;
+        dev.fill(program_state, 0)?;
         Ok(Self {
             dev,
             kernel,
@@ -1054,6 +1184,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             profile: Cell::new(LaunchProfile::default()),
+            program_state,
+            barrier_epoch: Cell::new(0),
         })
     }
 
@@ -1067,15 +1199,66 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.n_shires
     }
 
-    /// Launches and execution cycles of each operator since the launcher
-    /// was created or its profile was last cleared.
-    pub fn profile(&self) -> LaunchProfile {
-        self.profile.get()
+    /// Launches and execution cycles of each operator, and the phases and
+    /// cycles of each operator within programs, since the launcher was
+    /// created or its profile was last cleared.
+    ///
+    /// # Errors
+    /// Transport errors reading the program record from the device.
+    pub fn profile(&self) -> Result<LaunchProfile> {
+        let mut profile = self.profile.get();
+        let words = self
+            .dev
+            .download_slice::<u64>(self.record_address(), PROGRAM_RECORD_BYTES as usize / 8)?;
+        for operator in DecodeOperator::ALL {
+            let word = program_record_offset(operator.code()) as usize / 8;
+            profile.phase_totals[operator.index()] = PhaseTotal {
+                phases: words[word],
+                cycles: words[word + 1],
+            };
+        }
+        Ok(profile)
     }
 
-    /// Clears the launch profile.
-    pub fn clear_profile(&self) {
+    /// Clears the launch profile and the program record.
+    ///
+    /// # Errors
+    /// Transport errors zeroing the program record.
+    pub fn clear_profile(&self) -> Result<()> {
         self.profile.set(LaunchProfile::default());
+        self.dev.fill(
+            DeviceRegion {
+                addr: self.record_address(),
+                size: PROGRAM_RECORD_BYTES,
+            },
+            0,
+        )
+    }
+
+    /// The barrier block of the launcher's programs and barrier probes.
+    pub fn barrier_block(&self) -> DeviceRegion {
+        DeviceRegion {
+            addr: self.program_state.addr,
+            size: BARRIER_BLOCK_BYTES,
+        }
+    }
+
+    /// Device address of the program record.
+    fn record_address(&self) -> u64 {
+        self.program_state.addr + BARRIER_BLOCK_BYTES
+    }
+
+    /// The barrier epoch of a new launch that uses the barrier block: one
+    /// more than that of the previous such launch, whether or not it
+    /// succeeded.
+    fn next_barrier_epoch(&self) -> Result<u32> {
+        let epoch = self
+            .barrier_epoch
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| limit("the barrier epochs are exhausted".to_owned()))?;
+        self.barrier_epoch.set(epoch);
+        Ok(epoch)
     }
 
     /// The column split of subsequent matrix-vector products.
@@ -1099,13 +1282,92 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     }
 
     fn launch<A: DeviceArgs>(&self, operator: DecodeOperator, args: &A) -> Result<LaunchResult> {
-        let result = self
-            .dev
-            .launch_spmd(self.kernel, (1_u64 << self.n_shires) - 1, args)?;
+        self.launch_bytes(operator, args.as_bytes().to_vec())
+    }
+
+    fn launch_bytes(&self, operator: DecodeOperator, args: Vec<u8>) -> Result<LaunchResult> {
+        let options = LaunchOptions::new((1_u64 << self.n_shires) - 1).with_args(args);
+        let result = self.dev.launch(self.kernel, &options)?;
         let mut profile = self.profile.get();
         profile.record(operator, result.timing.execute_dur);
         self.profile.set(profile);
         Ok(result)
+    }
+
+    /// The arguments of a matrix-vector product, split as
+    /// [`matvec_split_columns`](Self::matvec_split_columns) gives, with a
+    /// fresh epoch.
+    fn split_matvec_args(
+        &self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<MatvecF16Args> {
+        let args = matvec_f16_args(self.n_shires, weights, input, addend, output, rows, cols)?;
+        let split = MatvecSplit {
+            columns: self.matvec_split_columns(rows, cols),
+            epoch: next_launch_epoch(),
+            workspace: self.matvec_workspace,
+        };
+        split_matvec_f16_args(args, split)
+    }
+
+    /// An empty program of operators on the launcher's shires.
+    pub fn program(&self) -> DecodeProgram<'_, 'a, Tr> {
+        DecodeProgram {
+            launcher: self,
+            phases: Vec::new(),
+            operators: Vec::new(),
+        }
+    }
+
+    /// Launches `program`, which must be one of this launcher's.
+    fn run_program(&self, program: &DecodeProgram<'_, 'a, Tr>) -> Result<LaunchResult> {
+        if program.phases.is_empty() {
+            return Err(limit("a program without phases".to_owned()));
+        }
+        let header = ProgramArgs {
+            operator: DECODE_OPERATOR_PROGRAM,
+            n_shires: self.n_shires,
+            phases: program.phases.len() as u32,
+            barrier_epoch: self.next_barrier_epoch()?,
+            barrier: self.program_state.addr,
+            record: self.record_address(),
+        };
+        self.launch_bytes(
+            DecodeOperator::Program,
+            program_args(&header, &program.phases),
+        )
+    }
+
+    /// [`DECODE_OPERATOR_BARRIER_PROBE`] over the launcher's barrier block,
+    /// with the next barrier epoch; see [`barrier_probe_args`]. Returns the
+    /// launch result and the epoch, from which the exchanged values follow
+    /// ([`barrier_probe_value`](crate::abi::barrier_probe_value)).
+    ///
+    /// # Errors
+    /// As [`barrier_probe_args`]; launch and transport errors, including a
+    /// barrier timeout.
+    pub fn barrier_probe(
+        &self,
+        barriers: u32,
+        record: u64,
+        exchange: Option<u64>,
+    ) -> Result<(LaunchResult, u32)> {
+        let epoch = self.next_barrier_epoch()?;
+        let args = barrier_probe_args(
+            self.n_shires,
+            barriers,
+            epoch,
+            self.program_state.addr,
+            record,
+            exchange,
+        )?;
+        let result = self.launch(DecodeOperator::BarrierProbe, &args)?;
+        Ok((result, epoch))
     }
 
     /// [`DECODE_OPERATOR_CONVERT_F16`]; see [`convert_f16_args`].
@@ -1145,16 +1407,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         rows: u32,
         cols: u32,
     ) -> Result<LaunchResult> {
-        let args = matvec_f16_args(self.n_shires, weights, input, addend, output, rows, cols)?;
-        let split = MatvecSplit {
-            columns: self.matvec_split_columns(rows, cols),
-            epoch: next_launch_epoch(),
-            workspace: self.matvec_workspace,
-        };
-        self.launch(
-            DecodeOperator::MatvecF16,
-            &split_matvec_f16_args(args, split)?,
-        )
+        let args = self.split_matvec_args(weights, input, addend, output, rows, cols)?;
+        self.launch(DecodeOperator::MatvecF16, &args)
     }
 
     /// [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
@@ -1242,6 +1496,336 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+/// A sequence of operators to be run as one launch of
+/// [`DECODE_OPERATOR_PROGRAM`] on the shires of a [`DecodeLauncher`]
+/// ([`DecodeLauncher::program`]).
+///
+/// Each method validates its arguments as the launcher method of the same
+/// name does and appends the operator as a phase; [`run`](Self::run)
+/// launches the program. Each matrix-vector product receives an epoch of
+/// its own, so that the products of one program share the launcher's
+/// workspace. A program may be run more than once.
+pub struct DecodeProgram<'l, 'a, Tr: Transport> {
+    launcher: &'l DecodeLauncher<'a, Tr>,
+    phases: Vec<[u8; PROGRAM_PHASE_BYTES]>,
+    operators: Vec<DecodeOperator>,
+}
+
+impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
+    /// Number of phases.
+    pub fn len(&self) -> usize {
+        self.phases.len()
+    }
+
+    /// Whether the program has no phases.
+    pub fn is_empty(&self) -> bool {
+        self.phases.is_empty()
+    }
+
+    /// The operator of each phase, in order.
+    pub fn operators(&self) -> &[DecodeOperator] {
+        &self.operators
+    }
+
+    /// Removes every phase.
+    pub fn clear(&mut self) {
+        self.phases.clear();
+        self.operators.clear();
+    }
+
+    /// Launches the program and waits for its completion.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when the program has no phases or the barrier epochs
+    /// are exhausted; launch and transport errors, including the failure of
+    /// a phase and a barrier timeout.
+    pub fn run(&self) -> Result<LaunchResult> {
+        self.launcher.run_program(self)
+    }
+
+    /// Appends `args` as the next phase.
+    fn push<A: DeviceArgs>(&mut self, operator: DecodeOperator, args: &A) -> Result<()> {
+        if self.phases.len() >= PROGRAM_MAX_PHASES as usize {
+            return Err(limit(format!(
+                "a program holds at most {PROGRAM_MAX_PHASES} phases"
+            )));
+        }
+        let bytes = args.as_bytes();
+        debug_assert!(program_phase_allowed(operator.code()));
+        debug_assert!(bytes.len() <= PROGRAM_PHASE_BYTES);
+        let mut phase = [0_u8; PROGRAM_PHASE_BYTES];
+        phase[..bytes.len()].copy_from_slice(bytes);
+        self.phases.push(phase);
+        self.operators.push(operator);
+        Ok(())
+    }
+
+    /// Appends [`DECODE_OPERATOR_CONVERT_F16`]; see [`convert_f16_args`].
+    ///
+    /// # Errors
+    /// As [`convert_f16_args`]; [`Error::Limit`] when the program is full.
+    pub fn convert_f16(
+        &mut self,
+        input: u64,
+        direct: u64,
+        low: u64,
+        high: u64,
+        words: u32,
+    ) -> Result<()> {
+        let args = convert_f16_args(self.launcher.n_shires, input, direct, low, high, words)?;
+        self.push(DecodeOperator::ConvertF16, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_MATVEC_F16`]; see
+    /// [`DecodeLauncher::matvec_f16`].
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::matvec_f16`], before launch; [`Error::Limit`]
+    /// when the program is full.
+    pub fn matvec_f16(
+        &mut self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let args = self
+            .launcher
+            .split_matvec_args(weights, input, addend, output, rows, cols)?;
+        self.push(DecodeOperator::MatvecF16, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
+    ///
+    /// # Errors
+    /// As [`rms_norm_args`]; [`Error::Limit`] when the program is full.
+    pub fn rms_norm(
+        &mut self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        let args = rms_norm_args(
+            self.launcher.n_shires,
+            input,
+            weight,
+            output,
+            length,
+            epsilon,
+        )?;
+        self.push(DecodeOperator::RmsNorm, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
+    ///
+    /// # Errors
+    /// As [`rope_append_args`]; [`Error::Limit`] when the program is full.
+    pub fn rope_append(
+        &mut self,
+        shape: &HeadShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &RopeAppendBuffers,
+        position: u32,
+    ) -> Result<()> {
+        let args = rope_append_args(
+            self.launcher.n_shires,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            position,
+        )?;
+        self.push(DecodeOperator::RopeAppend, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`swiglu_args`]; [`Error::Limit`] when the program is full.
+    pub fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
+        let args = swiglu_args(self.launcher.n_shires, gate_up, output, length)?;
+        self.push(DecodeOperator::Swiglu, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
+    ///
+    /// # Errors
+    /// As [`decode_attention_args`]; [`Error::Limit`] when the program is
+    /// full.
+    pub fn attention(
+        &mut self,
+        shape: &HeadShape,
+        positions: u32,
+        scale: f32,
+        buffers: &DecodeAttentionBuffers,
+    ) -> Result<()> {
+        let args = decode_attention_args(self.launcher.n_shires, shape, positions, scale, buffers)?;
+        self.push(DecodeOperator::Attention, &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_EVICT`]; see [`evict_args`].
+    ///
+    /// # Errors
+    /// As [`evict_args`]; [`Error::Limit`] when the program is full.
+    pub fn evict(&mut self, address: u64, bytes: u64) -> Result<()> {
+        let args = evict_args(self.launcher.n_shires, address, bytes)?;
+        self.push(DecodeOperator::Evict, &args)
+    }
+}
+
+/// The operators of a decoding step, issued either as launches (through a
+/// [`DecodeLauncher`]) or as the phases of a [`DecodeProgram`], so that
+/// [`crate::decoder::Decoder`] describes the step once.
+pub(crate) trait OperatorQueue {
+    fn rms_norm(
+        &mut self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        epsilon: f32,
+    ) -> Result<()>;
+
+    fn matvec_f16(
+        &mut self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()>;
+
+    fn rope_append(
+        &mut self,
+        shape: &HeadShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &RopeAppendBuffers,
+        position: u32,
+    ) -> Result<()>;
+
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()>;
+
+    fn attention(
+        &mut self,
+        shape: &HeadShape,
+        positions: u32,
+        scale: f32,
+        buffers: &DecodeAttentionBuffers,
+    ) -> Result<()>;
+}
+
+impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
+    fn rms_norm(
+        &mut self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeLauncher::rms_norm(*self, input, weight, output, length, epsilon).map(drop)
+    }
+
+    fn matvec_f16(
+        &mut self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        DecodeLauncher::matvec_f16(*self, weights, input, addend, output, rows, cols).map(drop)
+    }
+
+    fn rope_append(
+        &mut self,
+        shape: &HeadShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &RopeAppendBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::rope_append(*self, shape, style, rotated_dimensions, buffers, position)
+            .map(drop)
+    }
+
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
+        DecodeLauncher::swiglu(*self, gate_up, output, length).map(drop)
+    }
+
+    fn attention(
+        &mut self,
+        shape: &HeadShape,
+        positions: u32,
+        scale: f32,
+        buffers: &DecodeAttentionBuffers,
+    ) -> Result<()> {
+        DecodeLauncher::attention(*self, shape, positions, scale, buffers).map(drop)
+    }
+}
+
+impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
+    fn rms_norm(
+        &mut self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeProgram::rms_norm(self, input, weight, output, length, epsilon)
+    }
+
+    fn matvec_f16(
+        &mut self,
+        weights: u64,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        DecodeProgram::matvec_f16(self, weights, input, addend, output, rows, cols)
+    }
+
+    fn rope_append(
+        &mut self,
+        shape: &HeadShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &RopeAppendBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::rope_append(self, shape, style, rotated_dimensions, buffers, position)
+    }
+
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
+        DecodeProgram::swiglu(self, gate_up, output, length)
+    }
+
+    fn attention(
+        &mut self,
+        shape: &HeadShape,
+        positions: u32,
+        scale: f32,
+        buffers: &DecodeAttentionBuffers,
+    ) -> Result<()> {
+        DecodeProgram::attention(self, shape, positions, scale, buffers)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1853,80 @@ mod tests {
             }
         );
         assert_eq!((profile.launches(), profile.cycles()), (3, 157));
+        profile.phase_totals[DecodeOperator::Swiglu.index()] = PhaseTotal {
+            phases: 4,
+            cycles: 40,
+        };
+        assert_eq!(profile.phases(), 4);
+        assert_eq!(profile.phase_total(DecodeOperator::Swiglu).cycles, 40);
+    }
+
+    #[test]
+    fn program_arguments_place_each_phase_in_its_slot() {
+        let header = ProgramArgs {
+            operator: DECODE_OPERATOR_PROGRAM,
+            n_shires: 2,
+            phases: 2,
+            barrier_epoch: 7,
+            barrier: BASE,
+            record: BASE + BARRIER_BLOCK_BYTES,
+        };
+        let swiglu = swiglu_args(2, BASE + 0x10000, BASE + 0x20000, 32).unwrap();
+        let evict = evict_args(2, BASE + 0x30000, 4096).unwrap();
+        let mut phases = [[0_u8; PROGRAM_PHASE_BYTES]; 2];
+        phases[0][..32].copy_from_slice(swiglu.as_bytes());
+        phases[1][..24].copy_from_slice(evict.as_bytes());
+        let bytes = program_args(&header, &phases);
+        assert_eq!(bytes.len(), program_args_bytes(2));
+        assert_eq!(&bytes[..32], header.as_bytes());
+        assert!(
+            bytes[32..PROGRAM_TABLE_OFFSET]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        let second = PROGRAM_TABLE_OFFSET + PROGRAM_PHASE_BYTES;
+        assert_eq!(
+            &bytes[PROGRAM_TABLE_OFFSET..PROGRAM_TABLE_OFFSET + 32],
+            swiglu.as_bytes()
+        );
+        assert_eq!(&bytes[second..second + 24], evict.as_bytes());
+        assert!(program_phase_allowed(DecodeOperator::Swiglu.code()));
+        assert!(!program_phase_allowed(DecodeOperator::Program.code()));
+    }
+
+    #[test]
+    fn barrier_probe_validates_counts_epoch_and_buffers() {
+        let record = BASE + 0x10000;
+        let exchange = BASE + 0x20000;
+        assert!(barrier_probe_args(2, 10, 1, BASE, record, Some(exchange)).is_ok());
+        assert!(barrier_probe_args(2, 10, 1, BASE, record, None).is_ok());
+        assert!(is_limit(barrier_probe_args(2, 0, 1, BASE, record, None)));
+        assert!(is_limit(barrier_probe_args(
+            2,
+            PROGRAM_MAX_PHASES,
+            1,
+            BASE,
+            record,
+            None
+        )));
+        assert!(is_limit(barrier_probe_args(2, 10, 0, BASE, record, None)));
+        // The records of 64 workers overlap the exchange lines.
+        assert!(is_limit(barrier_probe_args(
+            2,
+            10,
+            1,
+            BASE,
+            record,
+            Some(record + 64 * 63)
+        )));
+        assert!(is_limit(barrier_probe_args(
+            2,
+            10,
+            1,
+            BASE,
+            BASE + 64,
+            None
+        )));
     }
 
     #[test]

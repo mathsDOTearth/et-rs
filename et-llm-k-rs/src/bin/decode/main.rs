@@ -15,6 +15,8 @@
 //! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one per query head |
 //! | `DECODE_OPERATOR_EVICT` | this module | all, on every shire |
 //! | `DECODE_OPERATOR_STREAM_PROBE` | [`probe`] | one hart per stream |
+//! | `DECODE_OPERATOR_BARRIER_PROBE` | [`barrier`] | all |
+//! | `DECODE_OPERATOR_PROGRAM` | [`program`] | all, each phase as its operator |
 //!
 //! # Workers
 //!
@@ -29,7 +31,8 @@
 //! them and writes back every line it writes, so that operators communicate
 //! through memory whatever shires they run on. Weights are read without
 //! invalidation; `DECODE_OPERATOR_EVICT` clears them from every cache once,
-//! after upload.
+//! after upload. The same discipline lets the phases of a program, separated
+//! by barriers rather than by launches, communicate through memory.
 //!
 //! # Floating point and the compiler
 //!
@@ -42,20 +45,24 @@
 #![no_main]
 
 mod attention;
+mod barrier;
 mod elementwise;
 mod isa;
 mod linear;
 mod probe;
+mod program;
 mod rope;
 
 use et_abi::{CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE};
 use et_kernel::cache::cache_invalidate;
 use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
-    ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    BarrierProbeArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
+    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
-    EvictArgs, MatvecF16Args, RmsNormArgs, RopeAppendArgs, StreamProbeArgs, SwigluArgs,
+    EvictArgs, MatvecF16Args, ProgramArgs, RmsNormArgs, RopeAppendArgs, StreamProbeArgs,
+    SwigluArgs,
 };
 
 kernel_entry!();
@@ -73,6 +80,9 @@ pub const STATUS_UNKNOWN_OPERATOR: i64 = -2;
 /// Return code when a partial sum of a split matrix-vector product did not
 /// arrive in time; the affected output lines are NaN.
 pub const STATUS_COMBINE_TIMEOUT: i64 = -3;
+/// Return code when a worker waited too long at a device-wide barrier
+/// (`DECODE_OPERATOR_PROGRAM`, `DECODE_OPERATOR_BARRIER_PROBE`).
+pub const STATUS_BARRIER_TIMEOUT: i64 = -4;
 
 /// Bytes of one cache line: sixteen f32.
 pub const LINE: usize = CACHE_LINE;
@@ -144,10 +154,30 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
         index: (shire * MINIONS_PER_SHIRE + minion) as usize,
         count: (header.n_shires * MINIONS_PER_SHIRE) as usize,
     };
-
-    // SAFETY (each arm): the operator code identifies the struct that the
-    // host launcher staged.
+    // SAFETY (each arm): the operator code identifies the struct, and the
+    // host staged it, with the phase table of a program, at `pointer`.
     match header.operator {
+        DECODE_OPERATOR_PROGRAM => unsafe {
+            program::program(ProgramArgs::from_ptr(pointer), pointer, worker)
+        },
+        DECODE_OPERATOR_BARRIER_PROBE => {
+            barrier::barrier_probe(unsafe { BarrierProbeArgs::from_ptr(pointer) }, worker)
+        }
+        operator => unsafe { run_operator(operator, pointer, worker) },
+    }
+}
+
+/// Runs operator `operator`, whose arguments begin at `pointer`, as
+/// `worker`: the operators that may be launched alone or as a phase of a
+/// program.
+///
+/// # Safety
+/// `pointer` must address the arguments of operator `operator`, as staged
+/// by the host launcher; any other code returns `STATUS_UNKNOWN_OPERATOR`
+/// without reading them.
+pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) -> i64 {
+    // SAFETY (each arm): forwarded from the caller.
+    match operator {
         DECODE_OPERATOR_CONVERT_F16 => {
             linear::convert_f16(unsafe { ConvertF16Args::from_ptr(pointer) }, worker)
         }
