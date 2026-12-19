@@ -1,28 +1,32 @@
-//! Device-wide barrier on the global atomic memory operations of the
-//! ET-SoC-1, and the operator `DECODE_OPERATOR_BARRIER_PROBE` that measures
-//! it.
+//! Device-wide barrier on the synchronisation hardware of the ET-SoC-1,
+//! and the operator `DECODE_OPERATOR_BARRIER_PROBE` that measures it.
 //!
-//! The protocol is that of `et_llm::abi::BARRIER_BLOCK_BYTES`: a two-level
-//! count, first among the 32 workers of a shire and then among the shires,
-//! on u64 words that only global atomic operations touch. Those operations
-//! act at L3, beyond the per-shire caches, so the words need no cache
-//! maintenance.
+//! The protocol is that of `et_llm::abi::BARRIER_MAX_SHIRES`: the workers
+//! of each shire meet at a fast local barrier (FLB) counter; the last of
+//! them sends a credit to a collector Minion of shire 0; the collectors
+//! meet at an FLB counter of shire 0 and, once released, each sends a
+//! release credit to every worker of its shire. Credits travel as writes to
+//! the CREDINC ESRs of the receiving shire and arrive at the fast credit
+//! counters (FCC) of the receiving harts.
 //!
-//! # Encodings
+//! An earlier version counted arrivals with global atomic memory
+//! operations (AMOADDG.D, AMOMAXUG.D, polling with AMOORG.D) on words in
+//! DRAM. On aifoundry3 it passed every configuration on one shire but timed
+//! out intermittently on two or more, with workers released only after
+//! others had abandoned their polls; the firmware and the Esperanto GP SDK
+//! (`hart::barrier<Scope::device>`) use FLB and FCC instead.
 //!
-//! The Esperanto atomic extension uses opcode 0x3b. The global doubleword
-//! forms have funct3 3 and funct7 `funct5 << 2 | 0b01` (bit 25 selects the
-//! global level); the format is `amo rd, rs2, (rs1)`:
+//! # Registers
 //!
-//! | Instruction | funct5 | funct7 |
+//! | Register | Access | Use |
 //! |---|---|---|
-//! | `amoaddg.d` | 00000 | 0x01 |
-//! | `amoorg.d` | 01000 | 0x21 |
-//! | `amomaxug.d` | 11100 | 0x71 |
+//! | FLB, CSR 0x820 | `csrrw` | joins counter `xs[4:0]` with match value `xs[12:5] + 1`; returns 1 to the last participant, which also resets the counter |
+//! | FCC, CSR 0x821 | `csrw` | decrements credit counter `xs[0]`, stalling while it is zero |
+//! | FCCNB, CSR 0xCC0 | `csrr` | credit counter 0 in bits 15:0, counter 1 in bits 31:16 |
+//! | CREDINC0/1, ESR | `sd` | adds one to credit counter 0/1 of thread 0 of each Minion of the shire selected by the mask |
 //!
-//! The atomic operations carry no acquire or release bits (bits 26:25 select
-//! the level), so ordering against ordinary accesses is imposed by explicit
-//! fences.
+//! A worker consumes a credit only after FCCNB shows it, so that the FCC
+//! write never stalls and a wait can time out.
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
@@ -31,11 +35,11 @@ use et_abi::MINIONS_PER_SHIRE;
 use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::{fence, timestamp};
 use et_llm::abi::{
-    BARRIER_GLOBAL_OFFSET, BARRIER_MAX_SHIRES, BARRIER_PROBE_RECORD_BYTES,
-    BARRIER_PROBE_RECORD_END, BARRIER_PROBE_RECORD_MISMATCHES, BARRIER_PROBE_RECORD_PASSED,
-    BARRIER_PROBE_RECORD_START, BARRIER_PROBE_RECORD_STATUS, BarrierProbeArgs, PROGRAM_MAX_PHASES,
-    barrier_arrival_offset, barrier_probe_exchange_offset, barrier_probe_partner,
-    barrier_probe_value, barrier_release_offset, barrier_word,
+    BARRIER_FCC_COLLECT, BARRIER_FCC_RELEASE, BARRIER_FLB_COLLECTORS, BARRIER_FLB_SHIRE,
+    BARRIER_MAX_SHIRES, BARRIER_PROBE_RECORD_BYTES, BARRIER_PROBE_RECORD_END,
+    BARRIER_PROBE_RECORD_MISMATCHES, BARRIER_PROBE_RECORD_PASSED, BARRIER_PROBE_RECORD_START,
+    BARRIER_PROBE_RECORD_STATUS, BarrierProbeArgs, PROGRAM_MAX_PHASES,
+    barrier_probe_exchange_offset, barrier_probe_partner, barrier_probe_value,
 };
 
 use crate::{LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned};
@@ -44,136 +48,119 @@ use crate::{LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_ali
 /// about 3.6 s at 600 MHz.
 const BARRIER_TIMEOUT_CYCLES: u64 = 1 << 31;
 
-/// Cycles between successive polls of a barrier word, to limit the traffic
-/// that waiting workers direct at one L3 line.
-const POLL_INTERVAL_CYCLES: u64 = 64;
+/// Base of the shire ESR subregion at user privilege
+/// (`ESR_SHIRE_REGION`); the shire number occupies bits 29:22.
+const ESR_SHIRE_REGION: usize = 0x1_0034_0000;
+/// Shift of the shire number within an ESR address.
+const ESR_SHIRE_SHIFT: u32 = 22;
+/// Offset of CREDINC0, which adds to credit counter 0 of thread 0 of the
+/// selected Minions; CREDINC1, for counter 1, follows at +8.
+const ESR_CREDINC_THREAD_0: usize = 0xC0;
 
-/// AMOADDG.D: adds `value` to the u64 at `address` at the global level and
-/// returns the previous value.
-///
-/// # Safety
-/// `address` must be 8-byte aligned and lie in device DRAM.
+/// Joins FLB counter `counter` of this shire as one of `participants`;
+/// returns whether this hart is the last to join, in which case the counter
+/// has been reset to zero.
 #[inline(always)]
-unsafe fn add_global(address: usize, value: u64) -> u64 {
-    let previous: u64;
-    // SAFETY: the caller guarantees an aligned DRAM address; the operation
-    // writes only the addressed word and rd.
+fn join_local_barrier(counter: u32, participants: u32) -> bool {
+    let operand = u64::from(participants - 1) << 5 | u64::from(counter);
+    let last: u64;
+    // SAFETY: the FLB CSR is accessible at user privilege and affects only
+    // the selected counter of this shire.
     unsafe {
         asm!(
-            ".insn r 0x3b, 3, 0x01, {previous}, {address}, {value}",
-            previous = lateout(reg) previous,
-            address = in(reg) address,
-            value = in(reg) value,
+            "csrrw {last}, 0x820, {operand}",
+            last = lateout(reg) last,
+            operand = in(reg) operand,
             options(nostack, preserves_flags),
         )
     };
-    previous
+    last == 1
 }
 
-/// AMOMAXUG.D: raises the u64 at `address` to at least `value` (unsigned) at
-/// the global level and returns the previous value.
+/// Adds one credit to credit counter `counter` of thread 0 of each Minion
+/// of shire `shire` selected by `minions`.
 ///
 /// # Safety
-/// As [`add_global`].
+/// `shire` must be a shire of the launch and `counter` 0 or 1.
 #[inline(always)]
-unsafe fn max_global(address: usize, value: u64) -> u64 {
-    let previous: u64;
-    // SAFETY: as add_global.
+unsafe fn send_credits(shire: u32, counter: u32, minions: u32) {
+    let address = ESR_SHIRE_REGION
+        | ((shire as usize) << ESR_SHIRE_SHIFT)
+        | (ESR_CREDINC_THREAD_0 + 8 * counter as usize);
+    // SAFETY: the CREDINC ESRs accept user-mode writes; the caller
+    // guarantees an existing shire.
+    unsafe { write_volatile(address as *mut u64, u64::from(minions)) };
+}
+
+/// Credits held by credit counter `counter` of this hart, read without
+/// consuming them.
+#[inline(always)]
+fn credits(counter: u32) -> u64 {
+    let counters: u64;
+    // SAFETY: FCCNB is a read-only CSR accessible at user privilege.
     unsafe {
         asm!(
-            ".insn r 0x3b, 3, 0x71, {previous}, {address}, {value}",
-            previous = lateout(reg) previous,
-            address = in(reg) address,
-            value = in(reg) value,
+            "csrr {counters}, 0xcc0",
+            counters = lateout(reg) counters,
             options(nostack, preserves_flags),
         )
     };
-    previous
+    (counters >> (16 * counter)) & 0xFFFF
 }
 
-/// AMOORG.D with a zero operand: reads the u64 at `address` at the global
-/// level, where the other atomic operations act, without changing it.
-///
-/// # Safety
-/// As [`add_global`].
+/// Consumes one credit of credit counter `counter` of this hart, stalling
+/// while it holds none.
 #[inline(always)]
-unsafe fn read_global(address: usize) -> u64 {
-    let value: u64;
-    // SAFETY: as add_global; OR with zero leaves the word unchanged.
+fn consume_credit(counter: u32) {
+    // SAFETY: the FCC CSR is accessible at user privilege and affects only
+    // this hart's counter.
     unsafe {
         asm!(
-            ".insn r 0x3b, 3, 0x21, {value}, {address}, zero",
-            value = lateout(reg) value,
-            address = in(reg) address,
+            "csrw 0x821, {counter}",
+            counter = in(reg) u64::from(counter),
             options(nostack, preserves_flags),
         )
     };
-    value
 }
 
-/// Waits until the u64 at `address` is at least `target`, polling every
-/// [`POLL_INTERVAL_CYCLES`]; returns `false` after
-/// [`BARRIER_TIMEOUT_CYCLES`].
-///
-/// # Safety
-/// As [`add_global`].
-unsafe fn wait_at_least(address: usize, target: u64) -> bool {
+/// Waits until credit counter `counter` of this hart holds a credit and
+/// consumes it; returns `false` after [`BARRIER_TIMEOUT_CYCLES`].
+fn wait_credit(counter: u32) -> bool {
     let start = timestamp();
-    let mut poll = start;
     loop {
-        // SAFETY: forwarded from the caller.
-        if unsafe { read_global(address) } >= target {
+        if credits(counter) > 0 {
+            consume_credit(counter);
             return true;
         }
         // timestamp() guards against the late carry of hpmcounter3; the
         // differences saturate nonetheless (see et_kernel::timestamp).
-        let now = loop {
-            let now = timestamp();
-            if now.saturating_sub(poll) >= POLL_INTERVAL_CYCLES {
-                break now;
-            }
-        };
-        if now.saturating_sub(start) > BARRIER_TIMEOUT_CYCLES {
+        if timestamp().saturating_sub(start) > BARRIER_TIMEOUT_CYCLES {
             return false;
         }
-        poll = now;
     }
 }
 
 /// The state of one worker in the barriers of one launch.
 pub struct Barrier {
-    /// Barrier epoch of the launch.
-    epoch: u32,
     /// Participating shires.
     n_shires: u32,
-    /// Address of the global arrival word.
-    global: usize,
-    /// Address of the arrival word of the worker's shire.
-    arrival: usize,
-    /// Address of the release word of the worker's shire.
-    release: usize,
+    /// Shire of the worker.
+    shire: u32,
+    /// Minion of the worker within its shire.
+    minion: u32,
     /// Barriers passed in this launch.
     passed: u32,
-    /// Whether this worker has raised the global arrival word to the
-    /// launch's epoch.
-    global_raised: bool,
 }
 
 impl Barrier {
-    /// The barrier state of `worker` for a launch with epoch `epoch` on
-    /// `n_shires` shires over the barrier block at `block`. The caller has
-    /// checked that `block` is line-aligned, `epoch` nonzero and `n_shires`
-    /// at most `BARRIER_MAX_SHIRES`.
-    pub fn new(block: u64, epoch: u32, n_shires: u32, worker: Worker) -> Self {
-        let block = block as usize;
+    /// The barrier state of `worker` for a launch on `n_shires` shires,
+    /// which the caller has checked against [`barrier_arguments_valid`].
+    pub fn new(n_shires: u32, worker: Worker) -> Self {
         Barrier {
-            epoch,
             n_shires,
-            global: block + BARRIER_GLOBAL_OFFSET as usize,
-            arrival: block + barrier_arrival_offset(worker.shire) as usize,
-            release: block + barrier_release_offset(worker.shire) as usize,
+            shire: worker.shire,
+            minion: worker.minion,
             passed: 0,
-            global_raised: false,
         }
     }
 
@@ -183,61 +170,60 @@ impl Barrier {
     }
 
     /// Waits until every worker of the launch has reached this barrier.
-    /// Returns `false` if the wait timed out, after which the launch must be
+    /// Returns `false` if a wait timed out, after which the launch must be
     /// abandoned.
     ///
     /// # Safety
-    /// The block must satisfy the requirements of
-    /// `et_llm::abi::BARRIER_BLOCK_BYTES`, and every worker of the launch
-    /// must call this method the same number of times.
+    /// Every worker of the launch (thread 0 of each Minion of shires
+    /// `0..n_shires`) must call this method the same number of times, and
+    /// no other code of the launch may use the FLB counters or credit
+    /// counters of `et_llm::abi::BARRIER_MAX_SHIRES`.
     pub unsafe fn wait(&mut self) -> bool {
-        let barrier = self.passed + 1;
-        let epoch = self.epoch;
         // Orders this worker's earlier accesses, including the write-backs
         // of its outputs, before its arrival.
         fence();
-        // SAFETY (block): the caller guarantees the block; the words are
-        // 64-byte aligned.
-        unsafe {
-            if self.passed == 0 {
-                // Discards the count of an earlier launch; arrivals of this
-                // launch already carry `epoch` and are unaffected.
-                max_global(self.arrival, barrier_word(epoch, 0));
-            }
-            let arrived = add_global(self.arrival, 1) + 1;
-            if arrived == barrier_word(epoch, MINIONS_PER_SHIRE * barrier) {
-                // Last arrival of the shire: arrives at the global count.
-                if !self.global_raised {
-                    max_global(self.global, barrier_word(epoch, 0));
-                    self.global_raised = true;
-                }
-                add_global(self.global, 1);
-                if !wait_at_least(self.global, barrier_word(epoch, self.n_shires * barrier)) {
-                    return false;
-                }
-                max_global(self.release, barrier_word(epoch, barrier));
-            } else if !wait_at_least(self.release, barrier_word(epoch, barrier)) {
+        // SAFETY (send_credits): shire 0 and the collector's own shire
+        // `minion < n_shires` take part in the launch.
+        if join_local_barrier(BARRIER_FLB_SHIRE, MINIONS_PER_SHIRE) {
+            // Last arrival of the shire: notifies its collector.
+            unsafe { send_credits(0, BARRIER_FCC_COLLECT, 1 << self.shire) };
+        }
+        if self.shire == 0 && self.minion < self.n_shires {
+            // Collector of shire `minion`: waits for that shire, then for
+            // the other collectors, then releases that shire.
+            if !wait_credit(BARRIER_FCC_COLLECT) {
                 return false;
             }
+            if join_local_barrier(BARRIER_FLB_COLLECTORS, self.n_shires) {
+                let collectors = ((1_u64 << self.n_shires) - 1) as u32;
+                unsafe { send_credits(0, BARRIER_FCC_COLLECT, collectors) };
+            }
+            if !wait_credit(BARRIER_FCC_COLLECT) {
+                return false;
+            }
+            unsafe { send_credits(self.minion, BARRIER_FCC_RELEASE, u32::MAX) };
+        }
+        if !wait_credit(BARRIER_FCC_RELEASE) {
+            return false;
         }
         fence();
-        self.passed = barrier;
+        self.passed += 1;
         true
     }
 }
 
-/// Whether the barrier fields common to the program and the probe are
-/// valid: the epoch nonzero, the block line-aligned and the shires within
-/// the block's capacity.
-pub fn barrier_arguments_valid(n_shires: u32, epoch: u32, block: u64) -> bool {
-    n_shires <= BARRIER_MAX_SHIRES && epoch != 0 && line_aligned(block)
+/// Whether a launch on `n_shires` shires may use the barrier: one collector
+/// Minion of shire 0 per shire.
+pub fn barrier_arguments_valid(n_shires: u32) -> bool {
+    (1..=BARRIER_MAX_SHIRES).contains(&n_shires)
 }
 
 /// `DECODE_OPERATOR_BARRIER_PROBE`: passes `barriers + 1` barriers,
 /// exchanging a line with a partner after each when an exchange region is
 /// given, and records the cycles of the last `barriers`.
 pub fn barrier_probe(args: &BarrierProbeArgs, worker: Worker) -> i64 {
-    if !barrier_arguments_valid(args.n_shires, args.barrier_epoch, args.barrier)
+    if !barrier_arguments_valid(args.n_shires)
+        || args.epoch == 0
         || args.barriers == 0
         || args.barriers >= PROGRAM_MAX_PHASES
         || !line_aligned(args.record)
@@ -247,18 +233,19 @@ pub fn barrier_probe(args: &BarrierProbeArgs, worker: Worker) -> i64 {
     }
     let index = worker.index as u32;
     let exchange = args.exchange as usize;
-    let mut barrier = Barrier::new(args.barrier, args.barrier_epoch, args.n_shires, worker);
+    let mut barrier = Barrier::new(args.n_shires, worker);
     let mut status = 0;
     let mut start = 0;
     let mut mismatches = 0_u64;
-    // SAFETY: the host allocated the block, the records and the exchange
-    // lines (BarrierProbeArgs); each worker writes only its own record and
-    // exchange lines.
+    // SAFETY: the host allocated the records and the exchange lines
+    // (BarrierProbeArgs); each worker writes only its own record and
+    // exchange lines, and every worker passes the same barriers until one
+    // times out.
     unsafe {
         for number in 1..=args.barriers + 1 {
             if exchange != 0 {
                 let line = exchange + barrier_probe_exchange_offset(index, number) as usize;
-                let value = barrier_probe_value(args.barrier_epoch, number);
+                let value = barrier_probe_value(args.epoch, number);
                 for word in 0..LINE / 8 {
                     write_volatile((line + 8 * word) as *mut u64, value);
                 }
@@ -275,7 +262,7 @@ pub fn barrier_probe(args: &BarrierProbeArgs, worker: Worker) -> i64 {
                 let partner =
                     barrier_probe_partner(worker.shire, worker.minion, args.n_shires, number);
                 let line = exchange + barrier_probe_exchange_offset(partner, number) as usize;
-                let expected = barrier_probe_value(args.barrier_epoch, number);
+                let expected = barrier_probe_value(args.epoch, number);
                 cache_invalidate(line, LINE);
                 for word in 0..LINE / 8 {
                     if read_volatile((line + 8 * word) as *const u64) != expected {

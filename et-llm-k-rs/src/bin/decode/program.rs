@@ -4,7 +4,7 @@
 //! A launch costs about 100 us of host and firmware time, against a few
 //! tens of microseconds of work for most operators of a decoding step; a
 //! program replaces the launches of a step by one, and the boundaries
-//! between its operators by barriers of a few thousand cycles.
+//! between its operators by device-wide barriers.
 //!
 //! Every worker validates the whole table before the first phase, so that
 //! all workers reach the same decision and none waits at a barrier that the
@@ -41,7 +41,8 @@ unsafe fn phase_arguments(arguments: *const u8, phase: u32) -> *const u8 {
 /// `arguments` must address the program's arguments as staged by the host
 /// launcher: the header and `args.phases` phase slots.
 pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) -> i64 {
-    if !barrier_arguments_valid(args.n_shires, args.barrier_epoch, args.barrier)
+    if !barrier_arguments_valid(args.n_shires)
+        || args.reserved != 0
         || args.phases == 0
         || args.phases > PROGRAM_MAX_PHASES
         || (args.record != 0 && !line_aligned(args.record))
@@ -63,7 +64,7 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         // which only worker 0 accesses.
         unsafe { cache_invalidate(record, PROGRAM_RECORD_BYTES as usize) };
     }
-    let mut barrier = Barrier::new(args.barrier, args.barrier_epoch, args.n_shires, worker);
+    let mut barrier = Barrier::new(args.n_shires, worker);
     let mut status = 0;
     for phase in 0..args.phases {
         // SAFETY: as in the validation above.
@@ -81,8 +82,9 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         // A barrier separates consecutive phases; when recording, one also
         // closes the last phase, so that its cycles span every worker.
         if phase + 1 < args.phases || args.record != 0 {
-            // SAFETY: the block is the host's (ProgramArgs), and every worker
-            // passes the same number of barriers, failed phases included.
+            // SAFETY: every worker passes the same number of barriers,
+            // failed phases included, and no phase operator uses the FLB or
+            // credit counters.
             if !unsafe { barrier.wait() } {
                 return STATUS_BARRIER_TIMEOUT;
             }

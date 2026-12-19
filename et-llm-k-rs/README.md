@@ -43,7 +43,8 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
   rates under several loading schemes. The `PROGRAM` operator runs a table
   of these operators in one launch, separated by a device-wide barrier
-  built from global atomics at L3 (`src/bin/decode/barrier.rs`), which
+  built from the fast local barriers and credit counters of the shires
+  (`src/bin/decode/barrier.rs`), which
   `BARRIER_PROBE` checks and times. The host launcher is
   `et_llm::decode::DecodeLauncher`.
 

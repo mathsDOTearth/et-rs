@@ -52,18 +52,23 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   Worker 0 records the phases and cycles of each operator
   (`program_record_offset`, `PROGRAM_RECORD_BYTES`); `LaunchProfile` reports
   them as `PhaseTotal` (`phase_total`, `phases`).
-- **`et-llm-rs`**: the device-wide barrier that separates phases:
-  `BARRIER_BLOCK_BYTES`, `BARRIER_MAX_SHIRES` (64), `barrier_word`,
-  `barrier_arrival_offset` and `barrier_release_offset`, which describe a
-  block of per-shire arrival and release words and one global word, each
-  on its own line and updated by global atomics at L3; and
-  `DECODE_OPERATOR_BARRIER_PROBE` (code 8) with `BarrierProbeArgs`, the
-  `BARRIER_PROBE_*` record layout, `barrier_probe_value`,
-  `barrier_probe_exchange_offset`, `barrier_probe_partner` and
-  `barrier_probe_args`. `DecodeLauncher` allocates and zeroes a barrier
-  block and a program record at creation (`barrier_block`) and gives each
-  launch that uses them a new barrier epoch; `DecodeLauncher::barrier_probe`
-  runs the probe. `DecodeOperator::ALL` now has ten entries.
+- **`et-llm-rs`**: the device-wide barrier that separates phases, built
+  from the shire synchronisation hardware rather than memory: each shire
+  gathers its workers on a fast local barrier (`BARRIER_FLB_SHIRE`), whose
+  last arrival sends a credit to a collector Minion of shire 0
+  (`BARRIER_FCC_COLLECT`); the collectors gather on a second local barrier
+  (`BARRIER_FLB_COLLECTORS`) and release every Minion of their shire with
+  a credit (`BARRIER_FCC_RELEASE`). At most `BARRIER_MAX_SHIRES` (32)
+  shires take part. The firmware reinitialises the local barriers and
+  empties the credit counters at every launch, so a failed launch leaves no
+  state behind. Also `DECODE_OPERATOR_BARRIER_PROBE` (code 8) with
+  `BarrierProbeArgs`, the `BARRIER_PROBE_*` record layout,
+  `barrier_probe_value`, `barrier_probe_exchange_offset`,
+  `barrier_probe_partner` and `barrier_probe_args`. `DecodeLauncher`
+  allocates and zeroes a program record at creation and gives each probe
+  launch a new epoch, which distinguishes its exchanged values from those
+  of earlier launches; `DecodeLauncher::barrier_probe` runs the probe.
+  `DecodeOperator::ALL` now has ten entries.
 - **`et-llm-rs`**: `DecodeSchedule` and `Decoder::step`, which runs the
   layers of a token and, if requested, the logits, either as one launch per
   operator (`DecodeSchedule::Launches`, the default) or as one program

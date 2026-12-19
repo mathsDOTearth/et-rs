@@ -622,66 +622,63 @@ pub const fn stream_probe_stream(
 // Programs and barriers
 // ---------------------------------------------------------------------------
 
-/// Largest number of shires that a barrier block serves.
-pub const BARRIER_MAX_SHIRES: u32 = 64;
-/// Bytes of a barrier block: one line for the global arrival word, then one
-/// line for the arrival word of each shire, then one line for the release
-/// word of each shire ([`barrier_arrival_offset`],
-/// [`barrier_release_offset`]).
+/// Largest number of shires that a barrier serves: one collector Minion of
+/// shire 0 per shire (see [`DECODE_OPERATOR_PROGRAM`]).
 ///
 /// # Protocol
-/// The barrier uses the global atomic memory operations of the ET-SoC-1
-/// (AMOADDG.D, AMOMAXUG.D, AMOORG.D), which act at L3, on the u64 words of a
-/// barrier block in DRAM. Each word is [`barrier_word`]`(epoch, count)` and
-/// occupies a line of its own; no word is read or written other than by
-/// these operations.
+/// The device-wide barrier between the phases of a program, and that of
+/// [`DECODE_OPERATOR_BARRIER_PROBE`], uses the synchronisation hardware of
+/// the ET-SoC-1 rather than memory: the fast local barrier counters of each
+/// shire (FLB, CSR 0x820) and the fast credit counters of each hart (FCC,
+/// CSRs 0x821 and 0xCC0), to which any hart adds credits by writing the
+/// CREDINC ESRs of the receiving shire. Only thread 0 of each Minion takes
+/// part, the same worker set as the operators.
 ///
-/// At its first barrier of a launch, each worker raises the arrival word of
-/// its shire to at least `barrier_word(epoch, 0)` with AMOMAXUG.D, which
-/// discards the count left by an earlier launch (whose epoch is lower)
-/// without disturbing arrivals of this one (whose words already carry
-/// `epoch`). At barrier `k` (counted from 1 within the launch) every worker
-/// adds one to the arrival word of its shire. The worker that brings the
-/// count to `32 k`, the last of its shire, raises the global arrival word in
-/// the same way (once per launch), adds one to it, and waits until it reads
-/// `barrier_word(epoch, n_shires k)` or more; it then raises the release
-/// word of its shire to `barrier_word(epoch, k)`. The other workers of the
-/// shire wait until the release word reads at least that value. Every
-/// worker executes a fence before it arrives; the operators themselves
-/// write back their outputs and invalidate their inputs, so that the data
-/// of one phase is visible to the next.
+/// At each barrier every worker executes a fence and joins FLB
+/// [`BARRIER_FLB_SHIRE`] of its shire with 32 participants; the last to
+/// join, for shire `s`, sends one credit to FCC [`BARRIER_FCC_COLLECT`] of
+/// Minion `s` of shire 0, the collector of shire `s`. Each collector
+/// (Minion `m < n_shires` of shire 0) waits for that credit, joins FLB
+/// [`BARRIER_FLB_COLLECTORS`] of shire 0 with `n_shires` participants, and
+/// the last collector to join sends one credit to FCC
+/// [`BARRIER_FCC_COLLECT`] of every collector. Each collector then waits
+/// for that credit and sends one credit to FCC [`BARRIER_FCC_RELEASE`] of
+/// every worker of its shire. Every worker, collectors included, waits for
+/// that credit and executes a fence. The operators themselves write back
+/// their outputs and invalidate their inputs, so that the data of one phase
+/// is visible to the next.
 ///
-/// # Requirements
-/// The block must be 64-byte aligned, evicted from every cache and zeroed
-/// before its first use, and each launch that uses it must carry an epoch
-/// greater than that of every earlier launch, whether or not that launch
-/// completed. A worker that waits more than about 2^31 cycles at a barrier
-/// abandons the launch, which then fails.
-pub const BARRIER_BLOCK_BYTES: u64 = (1 + 2 * BARRIER_MAX_SHIRES as u64) * 64;
-/// Byte offset, within a barrier block, of the global arrival word.
-pub const BARRIER_GLOBAL_OFFSET: u64 = 0;
+/// A worker waits by polling FCCNB rather than blocking on the FCC CSR, so
+/// that a worker that waits more than about 2^31 cycles abandons the launch,
+/// which then fails. The firmware zeroes every FLB counter and empties every
+/// credit counter before each launch, so that no state survives a failed
+/// one.
+pub const BARRIER_MAX_SHIRES: u32 = 32;
+/// FLB counter at which the workers of a shire arrive.
+pub const BARRIER_FLB_SHIRE: u32 = 0;
+/// FLB counter of shire 0 at which the collectors arrive.
+pub const BARRIER_FLB_COLLECTORS: u32 = 1;
+/// Credit counter that carries arrivals to the collectors and the
+/// collectors' own release.
+pub const BARRIER_FCC_COLLECT: u32 = 1;
+/// Credit counter that releases the workers.
+pub const BARRIER_FCC_RELEASE: u32 = 0;
 
-/// Byte offset, within a barrier block, of the arrival word of `shire`.
-pub const fn barrier_arrival_offset(shire: u32) -> u64 {
-    (1 + shire as u64) * 64
-}
-
-/// Byte offset, within a barrier block, of the release word of `shire`.
-pub const fn barrier_release_offset(shire: u32) -> u64 {
-    (1 + BARRIER_MAX_SHIRES as u64 + shire as u64) * 64
-}
-
-/// A word of a barrier block: `epoch` in the high half and `count` in the
-/// low half.
-pub const fn barrier_word(epoch: u32, count: u32) -> u64 {
-    (epoch as u64) << 32 | count as u64
-}
+// One collector Minion of shire 0 per shire; 32 FLB counters per shire, whose
+// eight-bit match field holds the participants less one; two credit counters
+// per hart.
+const _: () = assert!(BARRIER_MAX_SHIRES <= MINIONS_PER_SHIRE);
+const _: () = assert!(MINIONS_PER_SHIRE <= 256);
+const _: () = assert!(BARRIER_FLB_SHIRE < 32 && BARRIER_FLB_COLLECTORS < 32);
+const _: () = assert!(BARRIER_FLB_SHIRE != BARRIER_FLB_COLLECTORS);
+const _: () = assert!(BARRIER_FCC_COLLECT < 2 && BARRIER_FCC_RELEASE < 2);
+const _: () = assert!(BARRIER_FCC_COLLECT != BARRIER_FCC_RELEASE);
 
 /// Arguments of [`DECODE_OPERATOR_BARRIER_PROBE`].
 ///
 /// Every worker passes `barriers + 1` barriers, numbered from 1: the first
 /// aligns the workers and the others are timed. Before barrier `k` it writes
-/// [`barrier_probe_value`]`(barrier_epoch, k)` to every word of its exchange
+/// [`barrier_probe_value`]`(epoch, k)` to every word of its exchange
 /// line `k % 2` ([`barrier_probe_exchange_offset`]) and writes the line
 /// back; after the barrier it invalidates and reads line `k % 2` of its
 /// partner ([`barrier_probe_partner`]), a worker of another shire when there
@@ -699,13 +696,12 @@ pub struct BarrierProbeArgs {
     pub operator: u32,
     /// Participating shires; at most [`BARRIER_MAX_SHIRES`].
     pub n_shires: u32,
-    /// Timed barriers; nonzero, and less than [`PROGRAM_MAX_PHASES`] so that
-    /// the counts of the barrier words cannot overflow.
+    /// Timed barriers; nonzero and less than [`PROGRAM_MAX_PHASES`].
     pub barriers: u32,
-    /// Barrier epoch; see [`BARRIER_BLOCK_BYTES`].
-    pub barrier_epoch: u32,
-    /// Device address of the barrier block, [`BARRIER_BLOCK_BYTES`] bytes.
-    pub barrier: u64,
+    /// Launch epoch; nonzero and distinct from that of the previous launch,
+    /// so that values exchanged by an earlier launch are not mistaken for
+    /// those of this one.
+    pub epoch: u32,
     /// Device address of the records, [`BARRIER_PROBE_RECORD_BYTES`] per
     /// worker.
     pub record: u64,
@@ -715,9 +711,9 @@ pub struct BarrierProbeArgs {
     pub exchange: u64,
 }
 
-// SAFETY: repr(C), four u32 and three u64 fields, no padding.
+// SAFETY: repr(C), four u32 and two u64 fields, no padding.
 unsafe impl DeviceArgs for BarrierProbeArgs {}
-const _: () = assert!(core::mem::size_of::<BarrierProbeArgs>() == 40);
+const _: () = assert!(core::mem::size_of::<BarrierProbeArgs>() == 32);
 
 /// Bytes of the record of one worker of [`DECODE_OPERATOR_BARRIER_PROBE`].
 pub const BARRIER_PROBE_RECORD_BYTES: u64 = 64;
@@ -738,9 +734,10 @@ pub const BARRIER_PROBE_RECORD_PASSED: usize = 4;
 pub const BARRIER_PROBE_EXCHANGE_BYTES: u64 = 128;
 
 /// Value that every worker writes to its exchange line before barrier
-/// `barrier` of [`DECODE_OPERATOR_BARRIER_PROBE`].
-pub const fn barrier_probe_value(barrier_epoch: u32, barrier: u32) -> u64 {
-    barrier_word(barrier_epoch, barrier)
+/// `barrier` of [`DECODE_OPERATOR_BARRIER_PROBE`]: `epoch` in the high half
+/// and `barrier` in the low half.
+pub const fn barrier_probe_value(epoch: u32, barrier: u32) -> u64 {
+    (epoch as u64) << 32 | barrier as u64
 }
 
 /// Byte offset, within the exchange region, of line `barrier % 2` of worker
@@ -776,7 +773,7 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 ///
 /// # Execution
 /// Every worker runs the phases in order, passing a device-wide barrier
-/// ([`BARRIER_BLOCK_BYTES`]) between consecutive phases, so that each phase
+/// ([`BARRIER_MAX_SHIRES`]) between consecutive phases, so that each phase
 /// begins once every worker has finished the one before; when `record` is
 /// nonzero a barrier also follows the last phase. A phase that fails on a
 /// worker ends that worker's execution of phases, but the worker still
@@ -804,18 +801,16 @@ pub struct ProgramArgs {
     pub n_shires: u32,
     /// Phases; nonzero and at most [`PROGRAM_MAX_PHASES`].
     pub phases: u32,
-    /// Barrier epoch; see [`BARRIER_BLOCK_BYTES`].
-    pub barrier_epoch: u32,
-    /// Device address of the barrier block, [`BARRIER_BLOCK_BYTES`] bytes.
-    pub barrier: u64,
+    /// Reserved; zero.
+    pub reserved: u32,
     /// Device address of the record, [`PROGRAM_RECORD_BYTES`] bytes; zero
     /// for none.
     pub record: u64,
 }
 
-// SAFETY: repr(C), four u32 and two u64 fields, no padding.
+// SAFETY: repr(C), four u32 and one u64 fields, no padding.
 unsafe impl DeviceArgs for ProgramArgs {}
-const _: () = assert!(core::mem::size_of::<ProgramArgs>() == 32);
+const _: () = assert!(core::mem::size_of::<ProgramArgs>() == 24);
 
 /// Byte offset of the phase table within the arguments of a program.
 pub const PROGRAM_TABLE_OFFSET: usize = 64;
@@ -992,19 +987,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn barrier_words_occupy_distinct_lines_of_the_block() {
-        let mut offsets = vec![BARRIER_GLOBAL_OFFSET];
-        for shire in 0..BARRIER_MAX_SHIRES {
-            offsets.push(barrier_arrival_offset(shire));
-            offsets.push(barrier_release_offset(shire));
-        }
-        offsets.sort_unstable();
-        offsets.dedup();
-        assert_eq!(offsets.len() as u64 * 64, BARRIER_BLOCK_BYTES);
-        assert!(offsets.iter().all(|offset| offset % 64 == 0));
-        assert_eq!(*offsets.last().unwrap() + 64, BARRIER_BLOCK_BYTES);
-        // A later epoch exceeds every count of an earlier one.
-        assert!(barrier_word(2, 0) > barrier_word(1, u32::MAX));
+    fn barrier_probe_values_of_a_later_epoch_exceed_those_of_an_earlier() {
+        assert!(barrier_probe_value(2, 0) > barrier_probe_value(1, u32::MAX));
     }
 
     #[test]

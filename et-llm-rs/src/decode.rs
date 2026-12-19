@@ -30,10 +30,10 @@
 //! these operators take to run. A [`DecodeProgram`] collects a sequence of
 //! operators and runs it as one launch of [`DECODE_OPERATOR_PROGRAM`], whose
 //! workers pass a device-wide barrier between consecutive operators (see
-//! [`ProgramArgs`] and [`BARRIER_BLOCK_BYTES`]). The launcher owns the
-//! barrier block and the barrier epochs, and a device record in which the
-//! program accumulates the cycles of each kind of phase
-//! ([`LaunchProfile::phase_totals`]).
+//! [`ProgramArgs`] and [`BARRIER_MAX_SHIRES`]). The barrier uses the
+//! synchronisation hardware of each shire, not memory; the launcher owns a
+//! device record in which the program accumulates the cycles of each kind of
+//! phase ([`LaunchProfile::phase_totals`]).
 //!
 //! A matrix-vector product with too few row groups of 16 to occupy the
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
@@ -76,17 +76,16 @@ use std::cell::Cell;
 use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
-    BARRIER_BLOCK_BYTES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES,
-    BarrierProbeArgs, ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION,
-    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
-    MatvecF16Args, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, RmsNormArgs, RopeAppendArgs, SwigluArgs,
-    decode_attention_workspace_bytes, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
-    matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
-    program_record_offset,
+    BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
+    ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
+    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecF16Args,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
+    program_args_bytes, program_phase_allowed, program_record_offset,
 };
 use crate::attention::next_launch_epoch;
 
@@ -910,48 +909,55 @@ pub fn evict_args(n_shires: u32, address: u64, bytes: u64) -> Result<EvictArgs> 
     })
 }
 
+/// Checks that a launch on `n_shires` shires may use the device-wide
+/// barrier ([`BARRIER_MAX_SHIRES`]).
+fn check_barrier_shires(n_shires: u32) -> Result<()> {
+    check_shires(n_shires)?;
+    if n_shires > BARRIER_MAX_SHIRES {
+        return Err(limit(format!(
+            "n_shires ({n_shires}) exceeds the {BARRIER_MAX_SHIRES} shires of a barrier"
+        )));
+    }
+    Ok(())
+}
+
 /// Arguments of [`DECODE_OPERATOR_BARRIER_PROBE`]: `barriers` timed
-/// barriers with epoch `barrier_epoch` over the block at `barrier`, the
-/// records of the `32 n_shires` workers at `record`, and the exchange lines
-/// at `exchange` if given.
+/// barriers in a launch with epoch `epoch`, the records of the
+/// `32 n_shires` workers at `record`, and the exchange lines at `exchange`
+/// if given.
 ///
 /// # Errors
-/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `barriers` is zero
-/// or not below [`PROGRAM_MAX_PHASES`], `barrier_epoch` is zero, a buffer is
-/// zero, unaligned or overflows, or two buffers overlap.
+/// [`Error::Limit`] when `n_shires` is outside `1..=`[`BARRIER_MAX_SHIRES`],
+/// `barriers` is zero or not below [`PROGRAM_MAX_PHASES`], `epoch` is zero,
+/// a buffer is zero, unaligned or overflows, or the buffers overlap.
 pub fn barrier_probe_args(
     n_shires: u32,
     barriers: u32,
-    barrier_epoch: u32,
-    barrier: u64,
+    epoch: u32,
     record: u64,
     exchange: Option<u64>,
 ) -> Result<BarrierProbeArgs> {
-    check_shires(n_shires)?;
+    check_barrier_shires(n_shires)?;
     if barriers == 0 || barriers >= PROGRAM_MAX_PHASES {
         return Err(limit(format!(
             "barriers ({barriers}) must be in 1..{PROGRAM_MAX_PHASES}"
         )));
     }
-    if barrier_epoch == 0 {
-        return Err(limit("the barrier epoch must be nonzero".to_owned()));
+    if epoch == 0 {
+        return Err(limit("the epoch must be nonzero".to_owned()));
     }
     let workers = u64::from(n_shires * MINIONS_PER_SHIRE);
-    let block = Extent::new("barrier block", barrier, BARRIER_BLOCK_BYTES).check()?;
     let records = Extent::new("record", record, workers * BARRIER_PROBE_RECORD_BYTES).check()?;
-    block.check_disjoint(records)?;
     if let Some(exchange) = exchange {
         let lines =
             Extent::new("exchange", exchange, workers * BARRIER_PROBE_EXCHANGE_BYTES).check()?;
-        lines.check_disjoint(block)?;
         lines.check_disjoint(records)?;
     }
     Ok(BarrierProbeArgs {
         operator: DECODE_OPERATOR_BARRIER_PROBE,
         n_shires,
         barriers,
-        barrier_epoch,
-        barrier,
+        epoch,
         record,
         exchange: exchange.unwrap_or(0),
     })
@@ -1127,10 +1133,8 @@ impl LaunchProfile {
 /// The launcher adds the execution cycles of each successful launch to a
 /// [`LaunchProfile`] ([`profile`](Self::profile)).
 ///
-/// For programs ([`program`](Self::program)) and the barrier probe it also
-/// allocates a barrier block ([`BARRIER_BLOCK_BYTES`]), which it evicts and
-/// zeroes once, and a program record ([`PROGRAM_RECORD_BYTES`]); it issues
-/// the barrier epochs, one per launch that uses the block, from 1 upwards.
+/// For programs ([`program`](Self::program)) it also allocates a program
+/// record ([`PROGRAM_RECORD_BYTES`]), which it evicts and zeroes once.
 pub struct DecodeLauncher<'a, Tr: Transport> {
     dev: &'a Device<Tr>,
     kernel: &'a LoadedKernel,
@@ -1138,10 +1142,8 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
     profile: Cell<LaunchProfile>,
-    /// The barrier block followed by the program record.
-    program_state: DeviceRegion,
-    /// Barrier epoch of the latest launch that used the block.
-    barrier_epoch: Cell<u32>,
+    /// The program record.
+    program_record: DeviceRegion,
 }
 
 impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
@@ -1151,9 +1153,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
     /// `0..n_shires` are not all present; transport errors reading the
-    /// topology; allocation errors for the matrix-vector workspace, the
-    /// barrier block and the program record; launch and transport errors
-    /// evicting and zeroing the latter two.
+    /// topology; allocation errors for the matrix-vector workspace and the
+    /// program record; launch and transport errors evicting and zeroing the
+    /// latter.
     pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
         check_shires(n_shires)?;
         // The kernel assigns work by physical shire index.
@@ -1166,17 +1168,16 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             )));
         }
         let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
-        // The barrier words and the record must read zero at their first use.
-        // Lines left at these addresses by an earlier process are evicted
-        // first, so that none is written back over the zeroes or read in
-        // their place.
-        let program_state = dev.alloc(BARRIER_BLOCK_BYTES + PROGRAM_RECORD_BYTES)?;
+        // The record must read zero at its first use. Lines left at these
+        // addresses by an earlier process are evicted first, so that none is
+        // written back over the zeroes or read in their place.
+        let program_record = dev.alloc(PROGRAM_RECORD_BYTES)?;
         dev.launch_spmd(
             kernel,
             shire_mask,
-            &evict_args(n_shires, program_state.addr, program_state.size)?,
+            &evict_args(n_shires, program_record.addr, program_record.size)?,
         )?;
-        dev.fill(program_state, 0)?;
+        dev.fill(program_record, 0)?;
         Ok(Self {
             dev,
             kernel,
@@ -1184,8 +1185,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             profile: Cell::new(LaunchProfile::default()),
-            program_state,
-            barrier_epoch: Cell::new(0),
+            program_record,
         })
     }
 
@@ -1235,30 +1235,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
-    /// The barrier block of the launcher's programs and barrier probes.
-    pub fn barrier_block(&self) -> DeviceRegion {
-        DeviceRegion {
-            addr: self.program_state.addr,
-            size: BARRIER_BLOCK_BYTES,
-        }
-    }
-
     /// Device address of the program record.
     fn record_address(&self) -> u64 {
-        self.program_state.addr + BARRIER_BLOCK_BYTES
-    }
-
-    /// The barrier epoch of a new launch that uses the barrier block: one
-    /// more than that of the previous such launch, whether or not it
-    /// succeeded.
-    fn next_barrier_epoch(&self) -> Result<u32> {
-        let epoch = self
-            .barrier_epoch
-            .get()
-            .checked_add(1)
-            .ok_or_else(|| limit("the barrier epochs are exhausted".to_owned()))?;
-        self.barrier_epoch.set(epoch);
-        Ok(epoch)
+        self.program_record.addr
     }
 
     /// The column split of subsequent matrix-vector products.
@@ -1329,12 +1308,12 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         if program.phases.is_empty() {
             return Err(limit("a program without phases".to_owned()));
         }
+        check_barrier_shires(self.n_shires)?;
         let header = ProgramArgs {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: self.n_shires,
             phases: program.phases.len() as u32,
-            barrier_epoch: self.next_barrier_epoch()?,
-            barrier: self.program_state.addr,
+            reserved: 0,
             record: self.record_address(),
         };
         self.launch_bytes(
@@ -1343,9 +1322,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
-    /// [`DECODE_OPERATOR_BARRIER_PROBE`] over the launcher's barrier block,
-    /// with the next barrier epoch; see [`barrier_probe_args`]. Returns the
-    /// launch result and the epoch, from which the exchanged values follow
+    /// [`DECODE_OPERATOR_BARRIER_PROBE`] with a fresh epoch; see
+    /// [`barrier_probe_args`]. Returns the launch result and the epoch, from
+    /// which the exchanged values follow
     /// ([`barrier_probe_value`](crate::abi::barrier_probe_value)).
     ///
     /// # Errors
@@ -1357,15 +1336,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         record: u64,
         exchange: Option<u64>,
     ) -> Result<(LaunchResult, u32)> {
-        let epoch = self.next_barrier_epoch()?;
-        let args = barrier_probe_args(
-            self.n_shires,
-            barriers,
-            epoch,
-            self.program_state.addr,
-            record,
-            exchange,
-        )?;
+        let epoch = next_launch_epoch();
+        let args = barrier_probe_args(self.n_shires, barriers, epoch, record, exchange)?;
         let result = self.launch(DecodeOperator::BarrierProbe, &args)?;
         Ok((result, epoch))
     }
@@ -1540,9 +1512,9 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     /// Launches the program and waits for its completion.
     ///
     /// # Errors
-    /// [`Error::Limit`] when the program has no phases or the barrier epochs
-    /// are exhausted; launch and transport errors, including the failure of
-    /// a phase and a barrier timeout.
+    /// [`Error::Limit`] when the program has no phases or the launcher has
+    /// more than [`BARRIER_MAX_SHIRES`] shires; launch and transport errors,
+    /// including the failure of a phase and a barrier timeout.
     pub fn run(&self) -> Result<LaunchResult> {
         self.launcher.run_program(self)
     }
@@ -1867,10 +1839,10 @@ mod tests {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 2,
             phases: 2,
-            barrier_epoch: 7,
-            barrier: BASE,
-            record: BASE + BARRIER_BLOCK_BYTES,
+            reserved: 0,
+            record: BASE,
         };
+        let header_bytes = header.as_bytes().len();
         let swiglu = swiglu_args(2, BASE + 0x10000, BASE + 0x20000, 32).unwrap();
         let evict = evict_args(2, BASE + 0x30000, 4096).unwrap();
         let mut phases = [[0_u8; PROGRAM_PHASE_BYTES]; 2];
@@ -1878,9 +1850,9 @@ mod tests {
         phases[1][..24].copy_from_slice(evict.as_bytes());
         let bytes = program_args(&header, &phases);
         assert_eq!(bytes.len(), program_args_bytes(2));
-        assert_eq!(&bytes[..32], header.as_bytes());
+        assert_eq!(&bytes[..header_bytes], header.as_bytes());
         assert!(
-            bytes[32..PROGRAM_TABLE_OFFSET]
+            bytes[header_bytes..PROGRAM_TABLE_OFFSET]
                 .iter()
                 .all(|&byte| byte == 0)
         );
@@ -1895,38 +1867,37 @@ mod tests {
     }
 
     #[test]
-    fn barrier_probe_validates_counts_epoch_and_buffers() {
+    fn barrier_probe_validates_shires_counts_epoch_and_buffers() {
         let record = BASE + 0x10000;
         let exchange = BASE + 0x20000;
-        assert!(barrier_probe_args(2, 10, 1, BASE, record, Some(exchange)).is_ok());
-        assert!(barrier_probe_args(2, 10, 1, BASE, record, None).is_ok());
-        assert!(is_limit(barrier_probe_args(2, 0, 1, BASE, record, None)));
+        assert!(barrier_probe_args(2, 10, 1, record, Some(exchange)).is_ok());
+        assert!(barrier_probe_args(2, 10, 1, record, None).is_ok());
+        assert!(barrier_probe_args(BARRIER_MAX_SHIRES, 10, 1, record, None).is_ok());
+        assert!(is_limit(barrier_probe_args(
+            BARRIER_MAX_SHIRES + 1,
+            10,
+            1,
+            record,
+            None
+        )));
+        assert!(is_limit(barrier_probe_args(2, 0, 1, record, None)));
         assert!(is_limit(barrier_probe_args(
             2,
             PROGRAM_MAX_PHASES,
             1,
-            BASE,
             record,
             None
         )));
-        assert!(is_limit(barrier_probe_args(2, 10, 0, BASE, record, None)));
+        assert!(is_limit(barrier_probe_args(2, 10, 0, record, None)));
         // The records of 64 workers overlap the exchange lines.
         assert!(is_limit(barrier_probe_args(
             2,
             10,
             1,
-            BASE,
             record,
             Some(record + 64 * 63)
         )));
-        assert!(is_limit(barrier_probe_args(
-            2,
-            10,
-            1,
-            BASE,
-            BASE + 64,
-            None
-        )));
+        assert!(is_limit(barrier_probe_args(2, 10, 1, BASE + 32, None)));
     }
 
     #[test]
