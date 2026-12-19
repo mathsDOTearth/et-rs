@@ -9,6 +9,14 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`et-rs`**: the `launch_cost` example separates the cost of a launch of
+  the empty `null-rs` kernel into the device's execution time, by shire
+  count, and the host round trip, and measures chains of dependent queued
+  launches (`launch_async` with `BARRIER`) at depths 1 to 32: the wall time
+  per launch and the device gap between consecutive launches.
+
 ## [0.7.0] - 2026-12-18
 
 This release is 0.7.0 rather than 0.6.4 because it changes public items in a
