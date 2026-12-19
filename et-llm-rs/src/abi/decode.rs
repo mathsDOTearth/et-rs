@@ -81,6 +81,10 @@ pub const DECODE_OPERATOR_ATTENTION: u32 = 5;
 /// Evicts a region from every cache level of every launched shire
 /// ([`EvictArgs`]).
 pub const DECODE_OPERATOR_EVICT: u32 = 6;
+/// Diagnostic: streams f16 weights through one hart per stream in one of
+/// several ways and records the cycles each stream takes, to measure the
+/// rate at which a hart can consume weights ([`StreamProbeArgs`]).
+pub const DECODE_OPERATOR_STREAM_PROBE: u32 = 7;
 
 /// [`RopeAppendArgs::style`]: dimensions `2 i` and `2 i + 1` form pair `i`
 /// (the original Llama arrangement; GGUF `llama` models).
@@ -421,6 +425,191 @@ unsafe impl DeviceArgs for EvictArgs {}
 const _: () = assert!(core::mem::size_of::<EvictArgs>() == 24);
 
 // ---------------------------------------------------------------------------
+// Stream probe
+// ---------------------------------------------------------------------------
+
+/// [`StreamProbeArgs::mode`]: sixteen FLQ2 loads per 512 bytes, alternately
+/// into f8..f15 and f16..f23, with no arithmetic: the rate of the loads
+/// alone. The output line is not meaningful.
+pub const STREAM_PROBE_LOAD: u32 = 0;
+/// [`StreamProbeArgs::mode`]: the inner loop of [`DECODE_OPERATOR_MATVEC_F16`],
+/// four columns (128 bytes) per iteration, each iteration's loads issued
+/// together and consumed at once.
+pub const STREAM_PROBE_MATVEC: u32 = 1;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_MATVEC`], but the loads of
+/// each block of four columns are issued before the arithmetic of the
+/// previous block, so that one block of loads is always in flight. Reads up
+/// to 256 bytes past the end of the stream.
+pub const STREAM_PROBE_MATVEC_PIPELINED: u32 = 2;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_MATVEC`], with each
+/// iteration also issuing integer loads of the two lines `lead_bytes` ahead,
+/// whose values are discarded. Reads up to `lead_bytes` past the end of the
+/// stream.
+pub const STREAM_PROBE_MATVEC_TOUCH: u32 = 3;
+/// [`StreamProbeArgs::mode`]: [`STREAM_PROBE_MATVEC`] on the even hart, which
+/// publishes its progress every 512 bytes, whilst the odd hart of the same
+/// Minion loads one word of each line of the stream, keeping at most
+/// `lead_bytes` ahead of the even hart. Reads up to `lead_bytes` past the end
+/// of the stream.
+pub const STREAM_PROBE_MATVEC_COMPANION: u32 = 4;
+/// [`StreamProbeArgs::mode`]: the weights are copied by TensorLoadL2Scp, 1 KB
+/// at a time with one copy in flight ahead of the arithmetic, into a ring of
+/// buffers in the shire's L2 scratchpad, from which [`STREAM_PROBE_MATVEC`]'s
+/// loop reads them.
+pub const STREAM_PROBE_MATVEC_L2SCP: u32 = 5;
+/// [`StreamProbeArgs::mode`]: TensorFMA16A32 with the input as matrix A (one
+/// row of 32 f16 in the L1 scratchpad) and the weights as matrix B, loaded by
+/// TensorLoadB 1 KB at a time, in the layout of
+/// [`stream_probe_tensor_word_index`]; the hart waits for each FMA before
+/// issuing the next load.
+pub const STREAM_PROBE_TENSOR: u32 = 6;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_TENSOR`], but the TensorLoadB
+/// and TensorFMA16A32 pairs of up to 16 chunks are issued without waiting
+/// for the preceding FMA. Whether the hardware accepts this is part of what
+/// is measured: a wrong result or a nonzero tensor error status refutes it.
+pub const STREAM_PROBE_TENSOR_PIPELINED: u32 = 7;
+/// Number of stream probe modes.
+pub const STREAM_PROBE_MODES: u32 = 8;
+
+/// [`StreamProbeArgs::placement`]: stream position `p` is Minion `p % 32` of
+/// shire `p / 32`, filling one shire before the next.
+pub const STREAM_PROBE_PACKED: u32 = 0;
+/// [`StreamProbeArgs::placement`]: stream position `p` is Minion
+/// `p / n_shires` of shire `p % n_shires`, taking one Minion of every shire
+/// before a second of any.
+pub const STREAM_PROBE_SPREAD: u32 = 1;
+
+/// Granularity of [`StreamProbeArgs::cols`]: one TensorFMA16A32 chunk of
+/// K = 32 columns, 1 KB of weights.
+pub const STREAM_PROBE_COLUMNS: u32 = 32;
+/// Largest [`StreamProbeArgs::lead_bytes`].
+pub const STREAM_PROBE_MAX_LEAD_BYTES: u32 = 32768;
+/// Bytes that must be readable after the weights of the last stream: the
+/// largest overrun of any mode.
+pub const STREAM_PROBE_PADDING_BYTES: u64 = STREAM_PROBE_MAX_LEAD_BYTES as u64 + 256;
+
+/// Bytes of the record of one stream: four lines.
+pub const STREAM_PROBE_RECORD_BYTES: u64 = 256;
+/// Index, among the u64 words of a record, of the cycle counter read by the
+/// hart of the stream before its first weight load.
+pub const STREAM_PROBE_RECORD_START: usize = 0;
+/// Index of the cycle counter read after the output line is written back.
+pub const STREAM_PROBE_RECORD_END: usize = 1;
+/// Index of the tensor error status (`tensor_error` CSR) read after the
+/// stream; zero in modes that issue no tensor instruction.
+pub const STREAM_PROBE_RECORD_TENSOR_ERROR: usize = 2;
+/// Index of the number of lines that the companion hart loaded
+/// ([`STREAM_PROBE_MATVEC_COMPANION`]; second line of the record).
+pub const STREAM_PROBE_RECORD_LINES_TOUCHED: usize = 8;
+/// Index of the number of times the companion hart found itself
+/// `lead_bytes` ahead and waited for the even hart.
+pub const STREAM_PROBE_RECORD_WAITS: usize = 9;
+/// Index of a flag, nonzero if the companion hart abandoned the stream after
+/// observing no progress for about a second.
+pub const STREAM_PROBE_RECORD_TIMED_OUT: usize = 10;
+/// Index of the progress word that the even hart publishes to the companion
+/// hart (third line of the record), `epoch << 32 | bytes consumed`. It is
+/// shared through the L1 cache of the Minion and not written back.
+pub const STREAM_PROBE_RECORD_PROGRESS: usize = 16;
+
+/// Arguments of [`DECODE_OPERATOR_STREAM_PROBE`].
+///
+/// Each of `streams` harts reads one stream: the weights of one row group of
+/// an f16 matrix of `cols` columns, `32 cols` bytes beginning at `weights +
+/// 32 cols s` for stream `s`. In every mode but [`STREAM_PROBE_LOAD`] it
+/// computes the 16 outputs of the group, `W x`, writes them to the line at
+/// `output + 64 s` and writes the line back; the host checks them, so a
+/// mode that loses or reorders data is detected.
+///
+/// # Placement
+/// Stream position `p` is placed on a Minion by `placement`
+/// ([`stream_probe_stream`]). With `harts = 1` stream `p` runs on the even
+/// hart of position `p`; with `harts = 2` streams `2 p` and `2 p + 1` run on
+/// its even and odd harts.
+///
+/// # Records
+/// The hart of stream `s` writes cycle counts to the record at `record +
+/// STREAM_PROBE_RECORD_BYTES s` (words `STREAM_PROBE_RECORD_*`) and writes
+/// it back. Cycle counters of different shires are not known to be
+/// synchronised, so durations are meaningful per stream; the aggregate rate
+/// is best bounded by the total bytes over the longest duration.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamProbeArgs {
+    /// [`DECODE_OPERATOR_STREAM_PROBE`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// One of the `STREAM_PROBE_*` modes, below [`STREAM_PROBE_MODES`].
+    pub mode: u32,
+    /// [`STREAM_PROBE_PACKED`] or [`STREAM_PROBE_SPREAD`].
+    pub placement: u32,
+    /// Number of streams; nonzero, and at most `32 n_shires harts`.
+    pub streams: u32,
+    /// Streams per Minion: 1, or 2 in modes [`STREAM_PROBE_LOAD`],
+    /// [`STREAM_PROBE_MATVEC`], [`STREAM_PROBE_MATVEC_PIPELINED`] and
+    /// [`STREAM_PROBE_MATVEC_TOUCH`].
+    pub harts: u32,
+    /// Columns of each stream; a nonzero multiple of [`STREAM_PROBE_COLUMNS`].
+    pub cols: u32,
+    /// Distance ahead, in bytes, of the loads of [`STREAM_PROBE_MATVEC_TOUCH`]
+    /// and [`STREAM_PROBE_MATVEC_COMPANION`]: a nonzero multiple of 64 no
+    /// greater than [`STREAM_PROBE_MAX_LEAD_BYTES`] in those modes; ignored
+    /// in the others.
+    pub lead_bytes: u32,
+    /// Device address of the weights of stream 0: the layout of
+    /// [`f16_matrix_word_index`], or of [`stream_probe_tensor_word_index`] in
+    /// the tensor modes, followed by [`STREAM_PROBE_PADDING_BYTES`] readable
+    /// bytes.
+    pub weights: u64,
+    /// Device address of the input vector, `cols` f32.
+    pub input: u64,
+    /// Device address of the input vector rounded to f16, `cols` f16; read
+    /// in the tensor modes only.
+    pub input_f16: u64,
+    /// Device address of the outputs, one line per stream.
+    pub output: u64,
+    /// Device address of the records, [`STREAM_PROBE_RECORD_BYTES`] per
+    /// stream.
+    pub record: u64,
+    /// Launch epoch, nonzero and distinct from that of the previous launch;
+    /// it marks the progress published to the companion hart.
+    pub epoch: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), eight u32, five u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for StreamProbeArgs {}
+const _: () = assert!(core::mem::size_of::<StreamProbeArgs>() == 80);
+
+/// Stream of hart `odd` (the odd hart if `true`) of Minion `minion` of shire
+/// `shire` in a [`DECODE_OPERATOR_STREAM_PROBE`] launch on `n_shires` shires
+/// with `harts` streams per Minion; the caller compares it with
+/// [`StreamProbeArgs::streams`]. With `harts = 1` the odd hart is given the
+/// stream of its Minion, which it serves only as the companion of
+/// [`STREAM_PROBE_MATVEC_COMPANION`].
+pub const fn stream_probe_stream(
+    shire: u32,
+    minion: u32,
+    odd: bool,
+    placement: u32,
+    n_shires: u32,
+    harts: u32,
+) -> u32 {
+    let position = if placement == STREAM_PROBE_SPREAD {
+        minion * n_shires + shire
+    } else {
+        shire * MINIONS_PER_SHIRE + minion
+    };
+    if harts == 2 {
+        2 * position + odd as u32
+    } else {
+        position
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Layouts
 // ---------------------------------------------------------------------------
 
@@ -520,9 +709,81 @@ pub const fn decode_attention_worker(
     (shire, slot % MINIONS_PER_SHIRE)
 }
 
+/// Index of the 32-bit word, and the half within it (`false` for the low
+/// half), that holds element `(row, column)` of an f16 matrix of `cols`
+/// columns in the layout of the tensor modes of
+/// [`DECODE_OPERATOR_STREAM_PROBE`].
+///
+/// Row group `g` (rows `16 g .. 16 g + 16`) occupies `32 cols` contiguous
+/// bytes, as in [`f16_matrix_word_index`], divided into 1 KB chunks of 32
+/// columns. Line `l` of chunk `k` is the TensorFMA16A32 B operand for
+/// columns `32 k + 2 l` and `32 k + 2 l + 1`: its word `j` holds element
+/// `(16 g + j, 32 k + 2 l)` in its low half and `(16 g + j, 32 k + 2 l + 1)`
+/// in its high half. `cols` must be a multiple of [`STREAM_PROBE_COLUMNS`].
+pub const fn stream_probe_tensor_word_index(row: u32, column: u32, cols: u32) -> (u64, bool) {
+    let block = DECODE_BLOCK as u64;
+    let group = row as u64 / block;
+    let lane = row as u64 % block;
+    let chunks = (cols / STREAM_PROBE_COLUMNS) as u64;
+    let chunk = (column / STREAM_PROBE_COLUMNS) as u64;
+    let line = (column % STREAM_PROBE_COLUMNS) as u64 / 2;
+    let word = ((group * chunks + chunk) * block + line) * block + lane;
+    (word, column % 2 == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_probe_tensor_layout_is_a_bijection_onto_the_words() {
+        let (rows, cols) = (48_u32, 96_u32);
+        let mut seen = vec![[false; 2]; (rows * cols / 2) as usize];
+        for row in 0..rows {
+            for column in 0..cols {
+                let (word, high) = stream_probe_tensor_word_index(row, column, cols);
+                let slot = &mut seen[word as usize][usize::from(high)];
+                assert!(!*slot, "({row}, {column}) collides");
+                *slot = true;
+            }
+        }
+        assert!(seen.iter().all(|halves| halves[0] && halves[1]));
+        // A row group occupies the same 32 cols bytes in both layouts.
+        let (first, _) = stream_probe_tensor_word_index(16, 0, cols);
+        assert_eq!(first, f16_matrix_word_index(16, 0, cols).0);
+    }
+
+    #[test]
+    fn stream_probe_streams_cover_the_harts_once() {
+        for (n_shires, placement, harts) in [
+            (1, STREAM_PROBE_PACKED, 1),
+            (3, STREAM_PROBE_PACKED, 2),
+            (3, STREAM_PROBE_SPREAD, 1),
+            (32, STREAM_PROBE_SPREAD, 2),
+        ] {
+            let mut seen = vec![false; (n_shires * MINIONS_PER_SHIRE * harts) as usize];
+            for shire in 0..n_shires {
+                for minion in 0..MINIONS_PER_SHIRE {
+                    for odd in [false, true].into_iter().take(harts as usize) {
+                        let stream =
+                            stream_probe_stream(shire, minion, odd, placement, n_shires, harts);
+                        assert!(!seen[stream as usize]);
+                        seen[stream as usize] = true;
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&taken| taken));
+        }
+        // The first streams of the spread placement lie on distinct shires.
+        assert_eq!(
+            stream_probe_stream(2, 0, false, STREAM_PROBE_SPREAD, 4, 1),
+            2
+        );
+        assert_eq!(
+            stream_probe_stream(0, 1, false, STREAM_PROBE_SPREAD, 4, 1),
+            4
+        );
+    }
 
     #[test]
     fn matrix_layout_is_a_bijection_onto_the_words() {

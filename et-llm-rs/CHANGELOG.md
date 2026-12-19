@@ -23,6 +23,36 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `DecodeLauncher` records the launches and execution cycles of each
   operator (`profile`, `clear_profile`). Also moved from `et-llama-rs`.
 - **`et-llm-rs`**: `DecodeLauncher::device`.
+- **`et-llm-rs`**: `DECODE_OPERATOR_STREAM_PROBE` (code 7) with
+  `StreamProbeArgs`, its `STREAM_PROBE_*` modes, placements and record
+  layout, `stream_probe_stream` and `stream_probe_tensor_word_index`; the
+  `DecodeOperator::StreamProbe` variant (`DecodeOperator::ALL` now has eight
+  entries).
+- **`et-llm-k-rs`**: `decode-rs` `STREAM_PROBE`, a diagnostic operator that
+  measures the rate at which one hart, and many, read f16 weights from DRAM
+  under eight loading schemes: FLQ2 loads alone, the matrix-vector inner
+  loop as is, with the next block's loads issued ahead of the arithmetic,
+  with integer loads of lines further ahead, with the odd hart of the Minion
+  loading ahead as a companion, through TensorLoadL2Scp copies into the L2
+  scratchpad, and through TensorLoadB with TensorFMA16A32 (waiting for each
+  FMA, and not). Every mode except the bare loads computes the products of
+  its row group, so the host can check them; each hart records its own
+  start and end cycle counts.
+- **`et-llm-rs`**: example `stream_probe`, which sweeps the modes, the
+  number of streams (1 to every hart), one or two streams per Minion, and
+  packed or spread placement, checks every product, and reports per-stream
+  and aggregate rates.
+
+### Changed
+
+- **`et-llm-k-rs`**: `decode-rs` reads the argument header on every hart.
+  Odd harts return at once for every operator except `STREAM_PROBE`, as
+  before; the other operators are unchanged.
+- **`et-llm-k-rs`**: the matrix-vector inner loop is divided into a load
+  step and an arithmetic step (`load_four_columns`,
+  `accumulate_loaded_columns`), with accumulator initialisation and
+  reduction as separate functions, so that the stream probe can reuse
+  them. The instruction sequence of `MATVEC_F16` is unchanged.
 
 ## [0.4.0] - 2026-12-19
 

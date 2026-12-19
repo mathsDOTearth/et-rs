@@ -45,5 +45,13 @@ name = "decode"
 path = "examples/decode.rs"
 required-features = ["host"]
 
+# Weight-streaming rates on hardware: one hart and many reading f16 weights in
+# each loading scheme of the STREAM_PROBE operator, with every product checked.
+# Run with the `decode-rs` image of et-llm-k-rs.
+[[example]]
+name = "stream_probe"
+path = "examples/stream_probe.rs"
+required-features = ["host"]
+
 [package.metadata.docs.rs]
 all-features = true

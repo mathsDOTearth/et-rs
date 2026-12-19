@@ -57,9 +57,9 @@ use crate::{
 };
 
 /// Columns of one inner block.
-const COLUMNS_PER_BLOCK: usize = 4;
+pub(crate) const COLUMNS_PER_BLOCK: usize = 4;
 /// Bytes of the weights of one column of a row group.
-const COLUMN_BYTES: usize = 32;
+pub(crate) const COLUMN_BYTES: usize = 32;
 /// Cycles for which the worker of split 0 polls the flag of a published
 /// partial sum before abandoning the group: about 3.6 s at 600 MHz. Every
 /// publisher reaches its publication without waiting, so the bound is
@@ -225,20 +225,13 @@ impl Product<'_> {
         // SAFETY: per the caller; the code between the PS instructions uses
         // no floating point.
         unsafe {
-            for register in 0..8 {
-                broadcast_ps_bits(0, register);
-            }
+            zero_accumulators();
             for _ in 0..count / COLUMNS_PER_BLOCK {
                 accumulate_four_columns(weights, input);
                 weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
                 input += COLUMNS_PER_BLOCK * 4;
             }
-            fadd_ps::<0, 0, 2>();
-            fadd_ps::<4, 4, 6>();
-            fadd_ps::<0, 0, 4>();
-            fadd_ps::<1, 1, 3>();
-            fadd_ps::<5, 5, 7>();
-            fadd_ps::<1, 1, 5>();
+            sum_accumulators();
         }
     }
 
@@ -331,34 +324,114 @@ impl Product<'_> {
     }
 }
 
+/// Sets the accumulators f0..f7 to zero.
+///
+/// # Safety
+/// f0..f7 must hold no live value.
+#[inline(always)]
+pub(crate) unsafe fn zero_accumulators() {
+    for register in 0..8 {
+        // SAFETY: per the caller.
+        unsafe { broadcast_ps_bits(0, register) };
+    }
+}
+
+/// Sums the four accumulator pairs, leaving rows `16 g .. 16 g + 8` of the
+/// row group in f0 and rows `16 g + 8 .. 16 g + 16` in f1.
+///
+/// # Safety
+/// f0..f7 must hold the accumulators.
+#[inline(always)]
+pub(crate) unsafe fn sum_accumulators() {
+    // SAFETY: per the caller.
+    unsafe {
+        fadd_ps::<0, 0, 2>();
+        fadd_ps::<4, 4, 6>();
+        fadd_ps::<0, 0, 4>();
+        fadd_ps::<1, 1, 3>();
+        fadd_ps::<5, 5, 7>();
+        fadd_ps::<1, 1, 5>();
+    }
+}
+
 /// Accumulates four columns of one row group into f0..f7 (see the module
-/// documentation for the register assignment). The shift amount of
-/// FSLLI.PI/FSRLI.PI and the rs2 selector of FCVT.PS.F16 are encoded as
-/// `f16` and `f10`.
+/// documentation for the register assignment).
 ///
 /// # Safety
 /// `weights` must address four readable, 32-byte aligned column blocks and
 /// `input` four readable f32; f0..f7 hold the accumulators and f8..f27 no
 /// live values.
 #[inline(always)]
-unsafe fn accumulate_four_columns(weights: usize, input: usize) {
+pub(crate) unsafe fn accumulate_four_columns(weights: usize, input: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        load_four_columns::<8, 13, 18, 23>(weights);
+        accumulate_loaded_columns::<8, 13, 18, 23>(input);
+    }
+}
+
+/// Loads four 32-byte column blocks at `weights` into `f{W0}` .. `f{W3}`
+/// (FLQ2).
+///
+/// # Safety
+/// `weights` must address four readable, 32-byte aligned column blocks, and
+/// the four registers hold no live value.
+#[inline(always)]
+pub(crate) unsafe fn load_four_columns<const W0: u8, const W1: u8, const W2: u8, const W3: u8>(
+    weights: usize,
+) {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(
-            // Weights of columns c .. c + 3, then the broadcast inputs.
-            ".insn i 0x07, 5, f8, 0({weights})",
-            ".insn i 0x07, 5, f13, 32({weights})",
-            ".insn i 0x07, 5, f18, 64({weights})",
-            ".insn i 0x07, 5, f23, 96({weights})",
+            ".insn i 0x07, 5, f{w0}, 0({weights})",
+            ".insn i 0x07, 5, f{w1}, 32({weights})",
+            ".insn i 0x07, 5, f{w2}, 64({weights})",
+            ".insn i 0x07, 5, f{w3}, 96({weights})",
+            w0 = const W0,
+            w1 = const W1,
+            w2 = const W2,
+            w3 = const W3,
+            weights = in(reg) weights,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates into f0..f7 the four columns whose weights
+/// [`load_four_columns`] placed in `f{W0}` .. `f{W3}`, with the inputs of
+/// the four columns at `input`. The arithmetic registers are those of the
+/// module documentation with `k = 0..3`; the shift amount of
+/// FSLLI.PI/FSRLI.PI and the rs2 selector of FCVT.PS.F16 are encoded as
+/// `f16` and `f10`. No other register is written, so registers outside
+/// f0..f27 that are not among the four keep their values, and loads into
+/// them may remain in flight.
+///
+/// # Safety
+/// `input` must address four readable f32; f0..f7 hold the accumulators,
+/// f8..f27 other than the four weight registers no live values, and the
+/// weight registers must be among f8, f13, f18, f23 and f28..f31.
+#[inline(always)]
+pub(crate) unsafe fn accumulate_loaded_columns<
+    const W0: u8,
+    const W1: u8,
+    const W2: u8,
+    const W3: u8,
+>(
+    input: usize,
+) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            // Broadcast inputs of columns c .. c + 3.
             ".insn i 0x0b, 0, f12, 0({input})",
             ".insn i 0x0b, 0, f17, 4({input})",
             ".insn i 0x0b, 0, f22, 8({input})",
             ".insn i 0x0b, 0, f27, 12({input})",
             // Low halves into both halves: t = w << 16; lo = t >> 16 | t.
-            ".insn r 0x7b, 1, 39, f9, f8, f16",
-            ".insn r 0x7b, 1, 39, f14, f13, f16",
-            ".insn r 0x7b, 1, 39, f19, f18, f16",
-            ".insn r 0x7b, 1, 39, f24, f23, f16",
+            ".insn r 0x7b, 1, 39, f9, f{w0}, f16",
+            ".insn r 0x7b, 1, 39, f14, f{w1}, f16",
+            ".insn r 0x7b, 1, 39, f19, f{w2}, f16",
+            ".insn r 0x7b, 1, 39, f24, f{w3}, f16",
             ".insn r 0x7b, 5, 39, f10, f9, f16",
             ".insn r 0x7b, 5, 39, f15, f14, f16",
             ".insn r 0x7b, 5, 39, f20, f19, f16",
@@ -368,10 +441,10 @@ unsafe fn accumulate_four_columns(weights: usize, input: usize) {
             ".insn r 0x7b, 6, 3, f20, f20, f19",
             ".insn r 0x7b, 6, 3, f25, f25, f24",
             // High halves into both halves: hi = w >> 16; hi = hi | hi << 16.
-            ".insn r 0x7b, 5, 39, f11, f8, f16",
-            ".insn r 0x7b, 5, 39, f16, f13, f16",
-            ".insn r 0x7b, 5, 39, f21, f18, f16",
-            ".insn r 0x7b, 5, 39, f26, f23, f16",
+            ".insn r 0x7b, 5, 39, f11, f{w0}, f16",
+            ".insn r 0x7b, 5, 39, f16, f{w1}, f16",
+            ".insn r 0x7b, 5, 39, f21, f{w2}, f16",
+            ".insn r 0x7b, 5, 39, f26, f{w3}, f16",
             ".insn r 0x7b, 1, 39, f9, f11, f16",
             ".insn r 0x7b, 1, 39, f14, f16, f16",
             ".insn r 0x7b, 1, 39, f19, f21, f16",
@@ -398,7 +471,10 @@ unsafe fn accumulate_four_columns(weights: usize, input: usize) {
             ".insn r4 0x5b, 0, 0, f3, f16, f17, f3",
             ".insn r4 0x5b, 0, 0, f5, f21, f22, f5",
             ".insn r4 0x5b, 0, 0, f7, f26, f27, f7",
-            weights = in(reg) weights,
+            w0 = const W0,
+            w1 = const W1,
+            w2 = const W2,
+            w3 = const W3,
             input = in(reg) input,
             options(nostack),
         )

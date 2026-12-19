@@ -39,8 +39,10 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   arguments: f16 matrix-vector product with an optional addend (bias or
   residual), RMS normalisation, RoPE fused with the KV cache append, SwiGLU,
   decode attention over an f32 KV cache (one Minion per query head, the heads
-  of a GQA group in one shire), cache eviction of uploaded weights, and an
-  `FCVT.PS.F16` probe. The host launcher is `et_llm::decode::DecodeLauncher`.
+  of a GQA group in one shire), cache eviction of uploaded weights, an
+  `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
+  rates under several loading schemes. The host launcher is
+  `et_llm::decode::DecodeLauncher`.
 
 ## Build
 
@@ -67,6 +69,7 @@ From the repository root, on hardware:
 L=et-llm-k-rs/target/riscv64imac-unknown-none-elf/release
 cargo run --release -p et-llm-rs --example attention -- $L/attention-rs
 cargo run --release -p et-llm-rs --example decode -- $L/decode-rs
+cargo run --release -p et-llm-rs --example stream_probe -- $L/decode-rs
 ```
 
 ## Publishing

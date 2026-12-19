@@ -67,10 +67,10 @@ use et_abi::MINIONS_PER_SHIRE;
 use crate::abi::{
     ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16,
     DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecF16Args,
-    RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
+    MatvecF16Args, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -909,12 +909,13 @@ pub enum DecodeOperator {
     Swiglu,
     Attention,
     Evict,
+    StreamProbe,
 }
 
 impl DecodeOperator {
     /// Every operator, in the order of its code and of
     /// [`LaunchProfile::totals`].
-    pub const ALL: [DecodeOperator; 7] = [
+    pub const ALL: [DecodeOperator; 8] = [
         DecodeOperator::ConvertF16,
         DecodeOperator::MatvecF16,
         DecodeOperator::RmsNorm,
@@ -922,6 +923,7 @@ impl DecodeOperator {
         DecodeOperator::Swiglu,
         DecodeOperator::Attention,
         DecodeOperator::Evict,
+        DecodeOperator::StreamProbe,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -934,6 +936,7 @@ impl DecodeOperator {
             DecodeOperator::Swiglu => DECODE_OPERATOR_SWIGLU,
             DecodeOperator::Attention => DECODE_OPERATOR_ATTENTION,
             DecodeOperator::Evict => DECODE_OPERATOR_EVICT,
+            DecodeOperator::StreamProbe => DECODE_OPERATOR_STREAM_PROBE,
         }
     }
 
@@ -947,6 +950,7 @@ impl DecodeOperator {
             DecodeOperator::Swiglu => "SWIGLU",
             DecodeOperator::Attention => "ATTENTION",
             DecodeOperator::Evict => "EVICT",
+            DecodeOperator::StreamProbe => "STREAM_PROBE",
         }
     }
 

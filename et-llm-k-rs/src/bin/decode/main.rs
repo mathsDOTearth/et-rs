@@ -14,11 +14,14 @@
 //! | `DECODE_OPERATOR_SWIGLU` | [`elementwise`] | all, one line each in turn |
 //! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one per query head |
 //! | `DECODE_OPERATOR_EVICT` | this module | all, on every shire |
+//! | `DECODE_OPERATOR_STREAM_PROBE` | [`probe`] | one hart per stream |
 //!
 //! # Workers
 //!
 //! Only the even hart of each Minion works. Worker `32 s + m` is Minion `m`
 //! of shire `s`; a launch on `n_shires` shires has `32 n_shires` workers.
+//! The diagnostic `DECODE_OPERATOR_STREAM_PROBE` alone also runs odd harts,
+//! which receive the launch arguments in `a0` as the even harts do.
 //!
 //! # Coherence
 //!
@@ -42,6 +45,7 @@ mod attention;
 mod elementwise;
 mod isa;
 mod linear;
+mod probe;
 mod rope;
 
 use et_abi::{CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE};
@@ -50,8 +54,8 @@ use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
     ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader, EvictArgs, MatvecF16Args,
-    RmsNormArgs, RopeAppendArgs, SwigluArgs,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
+    EvictArgs, MatvecF16Args, RmsNormArgs, RopeAppendArgs, StreamProbeArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -109,12 +113,13 @@ pub fn whole_lines(value: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
     let hart = hart_id();
-    if hart & 1 != 0 {
+    // SAFETY: every decoding argument struct begins with a DecodeHeader, and
+    // the firmware staged one of them at args_ptr for every hart.
+    let header: &DecodeHeader = unsafe { DecodeHeader::from_ptr(args_ptr as *const u8) };
+    let odd = hart & 1 != 0;
+    if odd && header.operator != DECODE_OPERATOR_STREAM_PROBE {
         return 0;
     }
-    // SAFETY: every decoding argument struct begins with a DecodeHeader, and
-    // the firmware staged one of them at args_ptr.
-    let header: &DecodeHeader = unsafe { DecodeHeader::from_ptr(args_ptr as *const u8) };
     let shire = shire_id();
     if header.n_shires == 0 {
         return STATUS_BAD_ARGUMENTS;
@@ -123,13 +128,22 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
         return 0;
     }
     let minion = (hart & 63) >> 1;
+    let pointer = args_ptr as *const u8;
+    if header.operator == DECODE_OPERATOR_STREAM_PROBE {
+        // SAFETY: the operator code identifies the struct.
+        return probe::stream_probe(
+            unsafe { StreamProbeArgs::from_ptr(pointer) },
+            shire,
+            minion,
+            odd,
+        );
+    }
     let worker = Worker {
         shire,
         minion,
         index: (shire * MINIONS_PER_SHIRE + minion) as usize,
         count: (header.n_shires * MINIONS_PER_SHIRE) as usize,
     };
-    let pointer = args_ptr as *const u8;
 
     // SAFETY (each arm): the operator code identifies the struct that the
     // host launcher staged.

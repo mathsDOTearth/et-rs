@@ -127,6 +127,17 @@ tolerance) and reports cycles and bandwidth:
 cargo run --release -p et-llm-rs --example decode -- $L/decode-rs [n_shires]
 ```
 
+`examples/stream_probe.rs` measures the rate at which harts read f16 weights
+from DRAM under each loading scheme of the `STREAM_PROBE` operator, from one
+stream to one per hart, checking every product. `cols` (default 2048) sets
+the bytes per stream (`32 cols`); `modes` restricts the sweep to a
+comma-separated subset of `load`, `matvec`, `pipelined`, `touch`,
+`companion`, `l2scp`, `tensor` and `tensor-pipelined`:
+
+```bash
+cargo run --release -p et-llm-rs --example stream_probe -- $L/decode-rs [n_shires] [cols] [modes]
+```
+
 The host-only unit tests run with `cargo test -p et-llm-rs`.
 
 ## Licence
