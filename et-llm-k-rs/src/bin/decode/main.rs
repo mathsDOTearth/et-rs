@@ -17,6 +17,7 @@
 //! | `DECODE_OPERATOR_STREAM_PROBE` | [`probe`] | one hart per stream |
 //! | `DECODE_OPERATOR_BARRIER_PROBE` | [`barrier`] | all |
 //! | `DECODE_OPERATOR_PROGRAM` | [`program`] | all, each phase as its operator |
+//! | `DECODE_OPERATOR_MATVEC_Q8_0` | [`linear`] | as `DECODE_OPERATOR_MATVEC_F16` |
 //!
 //! # Workers
 //!
@@ -59,10 +60,10 @@ use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
     BarrierProbeArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
-    EvictArgs, MatvecF16Args, ProgramArgs, RmsNormArgs, RopeAppendArgs, StreamProbeArgs,
-    SwigluArgs,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
+    DecodeAttentionArgs, DecodeHeader, EvictArgs, MatvecArgs, ProgramArgs, RmsNormArgs,
+    RopeAppendArgs, StreamProbeArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -181,9 +182,16 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
         DECODE_OPERATOR_CONVERT_F16 => {
             linear::convert_f16(unsafe { ConvertF16Args::from_ptr(pointer) }, worker)
         }
-        DECODE_OPERATOR_MATVEC_F16 => {
-            linear::matvec_f16(unsafe { MatvecF16Args::from_ptr(pointer) }, worker)
-        }
+        DECODE_OPERATOR_MATVEC_F16 => linear::matvec(
+            unsafe { MatvecArgs::from_ptr(pointer) },
+            linear::WeightFormat::F16,
+            worker,
+        ),
+        DECODE_OPERATOR_MATVEC_Q8_0 => linear::matvec(
+            unsafe { MatvecArgs::from_ptr(pointer) },
+            linear::WeightFormat::Q8_0,
+            worker,
+        ),
         DECODE_OPERATOR_RMS_NORM => {
             elementwise::rms_norm(unsafe { RmsNormArgs::from_ptr(pointer) }, worker)
         }

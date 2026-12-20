@@ -8,6 +8,59 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+The Q8_0 matrix-vector product, for GGUF Q8_0 weights uploaded without
+dequantisation (1.0625 bytes per weight, against 2 in f16). `decode-rs`
+gains operator 10, so it and the host crate must be of the same version.
+
+### Added
+
+- **`et-llm-k-rs`**: `DECODE_OPERATOR_MATVEC_Q8_0` (code 10) in
+  `decode-rs`: the matrix-vector product of a Q8_0 matrix, with the
+  addend, column splits and program phases of `MATVEC_F16`. Each scale is
+  converted by FCVT.PS.F16 and each signed byte by FCVT.PS.PW; their
+  product is exact, so the result equals the f32 product of the
+  dequantised weights apart from the order of summation.
+- **`et-llm-rs`**: the Q8_0 device layout (`Q8_0_BLOCK_COLUMNS`,
+  `Q8_0_BLOCK_BYTES`, `Q8_0_GROUP_BLOCK_BYTES`, `Q8_0_SCALE_EXPONENT_BIAS`,
+  `q8_0_matrix_bytes`, `q8_0_scale_byte_offset`, `q8_0_quant_byte_offset`):
+  for each row group and block of 32 columns, 544 bytes holding the 16
+  scales and then the signed bytes, four columns of a row to a word. The
+  matrix has the size of the GGUF tensor.
+- **`et-llm-rs`**: `pack_q8_0_matrix`, which packs the bytes of a GGUF
+  Q8_0 tensor into that layout, storing each scale multiplied by `2^10`.
+  The product is exact and normal for every finite scale below `2^6`, so
+  that subnormal scales, which FCVT.PS.F16 flushes to zero, are honoured;
+  the kernel multiplies each partial sum by `2^-10`. Larger, infinite and
+  NaN scales are rejected. `q8_0_block_value` gives the value of an
+  element of a GGUF block.
+- **`et-llm-rs`**: `MatrixFormat` (`F16`, `Q8_0`) and `DeviceMatrix` (the
+  address and format of a packed matrix); `matvec_args` and
+  `split_matvec_args`, for either format; `DecodeLauncher::matvec` and
+  `DecodeProgram::matvec`, which select the operator from the format;
+  `MatrixFormat::split_columns`, the split policy in units of the format's
+  column block (16 columns in f16, 32 in Q8_0); the
+  `DecodeOperator::MatvecQ8_0` variant (`DecodeOperator::ALL` now has 11
+  entries).
+- **`et-llm-rs`**: Q8_0 cases in the `decode` example: the shapes,
+  splits and split-width sweeps of the f16 cases, from tensors whose rows
+  have only subnormal scales, the largest admitted scale or random normal
+  scales, against an f64 product of the exact weights.
+
+### Changed
+
+- **`et-llm-rs`** (breaking): the matrices of `DecoderLayer` (`qkv`,
+  `attention_output`, `gate_up`, `down`) and `DecoderWeights::output` are
+  `DeviceMatrix` values rather than addresses, so that each may be f16 or
+  Q8_0 (`DeviceMatrix::f16(address)` gives the former behaviour).
+- **`et-llm-rs`** (breaking): `DecodeLauncher::matvec_split_columns` takes
+  the format of the matrix.
+- **`et-llm-rs`**: `MatvecF16Args` is renamed `MatvecArgs`, as the
+  arguments of both products; `MatvecF16Args` remains as an alias, and
+  `matvec_f16_args`, `split_matvec_f16_args`, `DecodeLauncher::matvec_f16`
+  and `DecodeProgram::matvec_f16` remain as f16 forms of the new functions.
+- **`et-llm-rs`**: `DECODE_OPERATORS` is 11; `PROGRAM_RECORD_BYTES`
+  remains 192.
+
 ## [0.5.0] - 2026-12-20
 
 Version 0.5.0, requiring the SDK crates at 0.7.0: programs, which run a whole

@@ -15,6 +15,10 @@
 //!   column split, an uneven split, a split with two items per worker on 32
 //!   shires, and sweeps of the split width over the shapes of that model
 //!   (each product checked; the cycle counts calibrate the split policy);
+//! - the Q8_0 matrix-vector product over the same shapes and splits (the
+//!   split widths multiples of 32), from GGUF Q8_0 tensors whose rows have
+//!   subnormal scales only, the largest admitted scale, or random normal
+//!   scales of either sign, against an f64 product of the exact weights;
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
 //! - RMS normalisation, with more output lines than the workers of one
@@ -44,13 +48,14 @@
 use std::env;
 
 use et_llm::abi::{
-    DECODE_BLOCK, DecodeHeader, f16_matrix_bytes, key_cache_index, matvec_splits,
-    matvec_workspace_bytes, value_cache_index,
+    DECODE_BLOCK, DecodeHeader, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, f16_matrix_bytes,
+    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
 };
 use et_llm::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, MatvecSplitPolicy, RopeAppendBuffers,
-    RopeStyle, f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
-    pack_f16_matrix, rope_table,
+    DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape, MatrixFormat,
+    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, f16_round, f32_from_f16_bits,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q8_0_matrix,
+    q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -140,13 +145,18 @@ impl Check {
 struct XorShift(u64);
 
 impl XorShift {
-    /// Returns the next value in [-1, 1), from the top 24 bits so that every
-    /// output is exactly representable as f32.
-    fn uniform(&mut self) -> f32 {
+    /// Returns the next 64-bit state.
+    fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        ((self.0 >> 40) as f32 / (1_u32 << 23) as f32) - 1.0
+        self.0
+    }
+
+    /// Returns the next value in [-1, 1), from the top 24 bits so that every
+    /// output is exactly representable as f32.
+    fn uniform(&mut self) -> f32 {
+        ((self.next() >> 40) as f32 / (1_u32 << 23) as f32) - 1.0
     }
 
     fn vector(&mut self, length: usize, range: f32) -> Vec<f32> {
@@ -203,12 +213,21 @@ fn main() -> Result<()> {
 
     let mut outcomes = vec![convert_probe(&bench)?];
 
+    use MatrixFormat::{F16, Q8_0};
     use MatvecSplitPolicy::{Auto, Columns, Unsplit};
-    for (name, rows, cols, addend, policy) in [
-        ("matvec 48 x 32", 48, 32, Addend::None, Auto),
-        ("matvec 1152 x 896, bias", 1152, 896, Addend::Separate, Auto),
+    for (name, format, rows, cols, addend, policy) in [
+        ("matvec 48 x 32", F16, 48, 32, Addend::None, Auto),
+        (
+            "matvec 1152 x 896, bias",
+            F16,
+            1152,
+            896,
+            Addend::Separate,
+            Auto,
+        ),
         (
             "matvec 896 x 896, residual in place",
+            F16,
             896,
             896,
             Addend::InPlace,
@@ -216,14 +235,16 @@ fn main() -> Result<()> {
         ),
         (
             "matvec 896 x 4864, residual in place",
+            F16,
             896,
             4864,
             Addend::InPlace,
             Auto,
         ),
-        ("matvec 9728 x 896", 9728, 896, Addend::None, Auto),
+        ("matvec 9728 x 896", F16, 9728, 896, Addend::None, Auto),
         (
             "matvec 48 x 80, uneven splits",
+            F16,
             48,
             80,
             Addend::Separate,
@@ -231,20 +252,70 @@ fn main() -> Result<()> {
         ),
         (
             "matvec 512 x 1024, 2048 items, in place",
+            F16,
             512,
             1024,
             Addend::InPlace,
             Columns(16),
         ),
+        ("matvec 48 x 32", Q8_0, 48, 32, Addend::None, Auto),
+        (
+            "matvec 1152 x 896, bias",
+            Q8_0,
+            1152,
+            896,
+            Addend::Separate,
+            Auto,
+        ),
+        (
+            "matvec 896 x 896, residual in place",
+            Q8_0,
+            896,
+            896,
+            Addend::InPlace,
+            Auto,
+        ),
+        (
+            "matvec 896 x 4864, residual in place",
+            Q8_0,
+            896,
+            4864,
+            Addend::InPlace,
+            Auto,
+        ),
+        ("matvec 9728 x 896", Q8_0, 9728, 896, Addend::None, Auto),
+        (
+            "matvec 48 x 160, uneven splits",
+            Q8_0,
+            48,
+            160,
+            Addend::Separate,
+            Columns(64),
+        ),
+        (
+            "matvec 1024 x 1024, 2048 items, in place",
+            Q8_0,
+            1024,
+            1024,
+            Addend::InPlace,
+            Columns(32),
+        ),
     ] {
-        outcomes.push(matvec_case(&bench, name, rows, cols, addend, policy)?);
+        outcomes.push(matvec_case(
+            &bench, name, format, rows, cols, addend, policy,
+        )?);
     }
-    // Split-width sweeps over the products of a 0.5B-parameter model.
-    for (rows, cols, widths) in [
-        (896, 4864, &[0, 1216, 608, 400, 304, 256, 160][..]),
-        (896, 896, &[0, 224, 128, 64, 32][..]),
-        (1152, 896, &[0, 224, 128, 64][..]),
-        (9728, 896, &[0, 448, 304, 224][..]),
+    // Split-width sweeps over the products of a 0.5B-parameter model; the
+    // Q8_0 widths are multiples of 32.
+    for (format, rows, cols, widths) in [
+        (F16, 896, 4864, &[0, 1216, 608, 400, 304, 256, 160][..]),
+        (F16, 896, 896, &[0, 224, 128, 64, 32][..]),
+        (F16, 1152, 896, &[0, 224, 128, 64][..]),
+        (F16, 9728, 896, &[0, 448, 304, 224][..]),
+        (Q8_0, 896, 4864, &[0, 1216, 608, 416, 320, 256, 160][..]),
+        (Q8_0, 896, 896, &[0, 224, 128, 64, 32][..]),
+        (Q8_0, 1152, 896, &[0, 224, 128, 64][..]),
+        (Q8_0, 9728, 896, &[0, 448, 320, 224][..]),
     ] {
         for &width in widths {
             let policy = if width == 0 { Unsplit } else { Columns(width) };
@@ -252,6 +323,7 @@ fn main() -> Result<()> {
             outcomes.push(matvec_case(
                 &bench,
                 &name,
+                format,
                 rows,
                 cols,
                 Addend::InPlace,
@@ -475,16 +547,63 @@ fn matvec_reference(
         .collect()
 }
 
+/// A row-major `rows x cols` GGUF Q8_0 tensor and the f32 value of each of
+/// its elements (exact: an f16 scale times a signed byte).
+///
+/// The scales of a row are chosen by its index modulo 4: every scale
+/// subnormal (0 included), so that a scale flushed by FCVT.PS.F16 fails the
+/// row; one the largest that [`pack_q8_0_matrix`] admits (`2^6 - 2^-4`)
+/// with the other scales normal; and the others normal and random, of
+/// either sign, between `2^-14` and `2^-7`. Quantised values cover the
+/// whole signed byte range.
+fn q8_0_tensor(generator: &mut XorShift, rows: u32, cols: u32) -> (Vec<u8>, Vec<f32>) {
+    const LARGEST_ADMITTED_SCALE: u16 = 0x53ff;
+    let blocks_per_row = cols / Q8_0_BLOCK_COLUMNS;
+    let mut tensor = Vec::with_capacity(q8_0_matrix_bytes(rows, cols) as usize);
+    let mut values = Vec::with_capacity((rows * cols) as usize);
+    for row in 0..rows {
+        for block in 0..blocks_per_row {
+            let random = generator.next();
+            let sign = ((random >> 63) as u16) << 15;
+            let scale = match row % 4 {
+                0 => sign | (random as u16 & 0x03ff),
+                1 if block == 0 => LARGEST_ADMITTED_SCALE,
+                // Biased exponent 1..=8: magnitudes in [2^-14, 2^-6).
+                _ => sign | ((1 + (random >> 10) as u16 % 8) << 10) | (random as u16 & 0x03ff),
+            };
+            let mut block_bytes = [0_u8; Q8_0_BLOCK_BYTES as usize];
+            block_bytes[..2].copy_from_slice(&scale.to_le_bytes());
+            for quant in &mut block_bytes[2..] {
+                *quant = (generator.next() >> 56) as u8;
+            }
+            values.extend(
+                (0..Q8_0_BLOCK_COLUMNS as usize).map(|i| q8_0_block_value(&block_bytes, i)),
+            );
+            tensor.extend_from_slice(&block_bytes);
+        }
+    }
+    (tensor, values)
+}
+
+/// A matrix-vector product with weights in `format`, against an f64
+/// reference from the exact weights: the f16-rounded values, or the values
+/// of the GGUF Q8_0 tensor given by [`q8_0_tensor`].
 fn matvec_case(
     bench: &Bench,
     name: &str,
+    format: MatrixFormat,
     rows: u32,
     cols: u32,
     addend: Addend,
     policy: MatvecSplitPolicy,
 ) -> Result<bool> {
+    let name = match format {
+        MatrixFormat::F16 => name.to_string(),
+        MatrixFormat::Q8_0 => format!("{name} Q8_0"),
+    };
+    let name = name.as_str();
     bench.launcher.set_matvec_split_policy(policy);
-    let split_columns = bench.launcher.matvec_split_columns(rows, cols);
+    let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
     let splits = matvec_splits(cols, split_columns);
     let split = if splits == 1 {
         "unsplit".to_string()
@@ -498,14 +617,24 @@ fn matvec_case(
     }
     let (row_count, col_count) = (rows as usize, cols as usize);
     let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
-    let weights = generator.vector(row_count * col_count, 0.5);
+    let (packed, exact_weights) = match format {
+        MatrixFormat::F16 => {
+            let weights = generator.vector(row_count * col_count, 0.5);
+            let packed = bench.dev.upload(&pack_f16_matrix(rows, cols, &weights)?)?;
+            let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
+            (packed.addr(), rounded)
+        }
+        MatrixFormat::Q8_0 => {
+            let (tensor, values) = q8_0_tensor(&mut generator, rows, cols);
+            let packed = bench.dev.upload(&pack_q8_0_matrix(rows, cols, &tensor)?)?;
+            (packed.addr(), values)
+        }
+    };
+    let matrix_bytes = format.matrix_bytes(rows, cols);
     let input_host = generator.vector(col_count, 1.0);
     let addend_host = generator.vector(row_count, 1.0);
 
-    let packed = bench.dev.upload(&pack_f16_matrix(rows, cols, &weights)?)?;
-    bench
-        .launcher
-        .evict(packed.addr(), f16_matrix_bytes(rows, cols))?;
+    bench.launcher.evict(packed, matrix_bytes)?;
     let input = bench.dev.upload(&input_host)?;
     let (output, addend_address) = match addend {
         Addend::None => (bench.nan_buffer(row_count)?, None),
@@ -518,8 +647,11 @@ fn matvec_case(
             (output, Some(output.addr()))
         }
     };
-    let result = bench.launcher.matvec_f16(
-        packed.addr(),
+    let result = bench.launcher.matvec(
+        DeviceMatrix {
+            address: packed,
+            format,
+        },
         input.addr(),
         addend_address,
         output.addr(),
@@ -528,9 +660,8 @@ fn matvec_case(
     )?;
     let device = bench.dev.download(&output)?;
 
-    let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
     let reference = matvec_reference(
-        &rounded,
+        &exact_weights,
         &input_host,
         addend_address.map(|_| addend_host.as_slice()),
     );
@@ -540,7 +671,7 @@ fn matvec_case(
     }
     Ok(check.report(&format!(
         "{split}, {}",
-        bench.timing(&result, Some(f16_matrix_bytes(rows, cols)))
+        bench.timing(&result, Some(matrix_bytes))
     )))
 }
 

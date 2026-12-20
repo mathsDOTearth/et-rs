@@ -1,4 +1,4 @@
-//! f16 conversion: the diagnostic probe and the matrix-vector product.
+//! f16 conversion and the matrix-vector products: f16 and Q8_0 weights.
 //!
 //! # Matrix-vector product
 //!
@@ -26,15 +26,39 @@
 //! Registers of one block of four columns, `k = 0..3`: accumulators
 //! `f(2k)`, `f(2k+1)`; weights `f(8+5k)`; temporary `f(9+5k)`; low and high
 //! conversions `f(10+5k)`, `f(11+5k)`; broadcast input `f(12+5k)`.
+//!
+//! # Q8_0 matrix-vector product
+//!
+//! The weights of row group `g` are a stream of `cols / 32` blocks of 544
+//! bytes (see `et_llm::abi`). For each block the kernel converts the scale
+//! block to the scales of rows `16 g .. 16 g + 8` (f30) and `16 g + 8 .. 16 g
+//! + 16` (f31) as the f16 product converts a column; then, for each of its
+//! eight groups of four columns `c + j`, `j = 0..3`,
+//!
+//! ```text
+//! lo, hi = FLQ2 64 bytes                    byte j of lane i: q of column c + j
+//! x_j    = FBC.PS input[c + j]
+//! t      = (w << (24 - 8 j)) >> 24          FSLLI.PI, FSRAI.PI: signed q
+//! t      = f32(t) scale                     FCVT.PS.PW, FMUL.PS: exact
+//! acc_j += t x_j                            FMADD.PS
+//! ```
+//!
+//! for the low and the high rows alike. The accumulators and their sum are
+//! those of the f16 product; the partial sums are then multiplied by
+//! `2^-Q8_0_SCALE_EXPONENT_BIAS`, which is exact.
+//!
+//! Registers of one group of four columns: accumulators f0..f7 as above;
+//! weights f8 (rows `16 g + i`) and f9 (rows `16 g + 8 + i`); broadcast
+//! inputs f10..f13; temporaries `f(14 + 2 j)` (low) and `f(15 + 2 j)` (high).
 
 //! # Column splits
 //!
 //! When the arguments divide the columns into more than one split (see
-//! `et_llm::abi::MatvecF16Args`), item `i` is row group `i / splits` over
-//! split `i % splits`. The worker of a split `s > 0` publishes its partial
-//! sums, f0 and f1, to the group's workspace slot, writes the slot back to
-//! L3 and then raises the slot's flag (the launch epoch, also written back
-//! to L3). The worker of split 0 computes its own partial sums, then, for
+//! `et_llm::abi::MatvecArgs`), item `i` is row group `i / splits` over
+//! split `i % splits`, for either weight format. The worker of a split
+//! `s > 0` publishes its partial sums, f0 and f1, to the group's workspace
+//! slot, writes the slot back to L3 and then raises the slot's flag (the
+//! launch epoch, also written back to L3). The worker of split 0 computes its own partial sums, then, for
 //! `s = 1, 2, ..`, polls the flag of slot `s` in L3, invalidates the slot
 //! and adds it, and finally adds the addend and writes the output line. A
 //! worker publishes all of its items before it combines any, so no wait is
@@ -46,9 +70,12 @@ use core::ptr::{read_volatile, write_volatile};
 use et_kernel::cache::{
     CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback, cache_writeback_to,
 };
-use et_kernel::simd::{broadcast_ps_bits, fadd_ps, load_ps, store_ps};
+use et_kernel::simd::{broadcast_ps_bits, fadd_ps, fmul_ps, load_ps, store_ps};
 use et_kernel::timestamp;
-use et_llm::abi::{ConvertF16Args, MatvecF16Args, matvec_partial_offset, matvec_splits};
+use et_llm::abi::{
+    ConvertF16Args, MatvecArgs, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES,
+    Q8_0_SCALE_EXPONENT_BIAS, matvec_partial_offset, matvec_splits,
+};
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
 use crate::{
@@ -67,6 +94,47 @@ pub(crate) const COLUMN_BYTES: usize = 32;
 const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 /// Bit pattern of an f32 quiet NaN.
 const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
+/// Bit pattern of the f32 `2^-Q8_0_SCALE_EXPONENT_BIAS`, which removes the
+/// bias of the Q8_0 scales from a partial sum.
+const Q8_0_UNBIAS_BITS: u32 = (127 - Q8_0_SCALE_EXPONENT_BIAS) << 23;
+/// Bytes of the weights of one group of four columns of a Q8_0 block: the
+/// low and the high rows.
+const Q8_0_COLUMNS_BYTES: usize = 64;
+/// Bytes of the scale block at the start of a Q8_0 block.
+const Q8_0_SCALE_BYTES: usize = 32;
+
+/// Storage format of the weights of a matrix-vector product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WeightFormat {
+    /// `DECODE_OPERATOR_MATVEC_F16`.
+    F16,
+    /// `DECODE_OPERATOR_MATVEC_Q8_0`.
+    Q8_0,
+}
+
+impl WeightFormat {
+    /// Granularity of the columns and of the column splits.
+    fn columns_granularity(self) -> u32 {
+        match self {
+            WeightFormat::F16 => 16,
+            WeightFormat::Q8_0 => Q8_0_BLOCK_COLUMNS,
+        }
+    }
+
+    /// Byte offset of column `column` within the weights of row group
+    /// `group` of a matrix of `cols` columns; `column` is a multiple of the
+    /// granularity.
+    fn weights_offset(self, group: usize, column: usize, cols: usize) -> usize {
+        match self {
+            WeightFormat::F16 => (group * cols + column) * COLUMN_BYTES,
+            WeightFormat::Q8_0 => {
+                let blocks = cols / Q8_0_BLOCK_COLUMNS as usize;
+                (group * blocks + column / Q8_0_BLOCK_COLUMNS as usize)
+                    * Q8_0_GROUP_BLOCK_BYTES as usize
+            }
+        }
+    }
+}
 
 /// `DECODE_OPERATOR_CONVERT_F16`: for each line of 16 input words, writes
 /// the direct, low-replicated and high-replicated conversions.
@@ -110,12 +178,16 @@ pub fn convert_f16(args: &ConvertF16Args, worker: Worker) -> i64 {
     0
 }
 
-/// `DECODE_OPERATOR_MATVEC_F16`: `output = W input (+ addend)`, one item
-/// (a row group of 16 over one column split) at a time.
-pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
+/// `DECODE_OPERATOR_MATVEC_F16` and `DECODE_OPERATOR_MATVEC_Q8_0`: `output =
+/// W input (+ addend)`, one item (a row group of 16 over one column split)
+/// at a time, with weights in `format`.
+pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
+    let granularity = format.columns_granularity();
     let valid = whole_lines(args.rows)
-        && whole_lines(args.cols)
-        && whole_lines(args.split_columns)
+        && args.cols != 0
+        && args.cols.is_multiple_of(granularity)
+        && args.split_columns != 0
+        && args.split_columns.is_multiple_of(granularity)
         && args.split_columns <= args.cols
         && line_aligned(args.weights)
         && line_aligned(args.input)
@@ -130,6 +202,7 @@ pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
     }
     let product = Product {
         args,
+        format,
         cols: args.cols as usize,
         split_columns: args.split_columns as usize,
         splits: splits as usize,
@@ -189,7 +262,8 @@ pub fn matvec_f16(args: &MatvecF16Args, worker: Worker) -> i64 {
 
 /// The validated shape of one matrix-vector product.
 struct Product<'a> {
-    args: &'a MatvecF16Args,
+    args: &'a MatvecArgs,
+    format: WeightFormat,
     cols: usize,
     split_columns: usize,
     splits: usize,
@@ -220,18 +294,35 @@ impl Product<'_> {
     /// of the split current in this hart's caches.
     unsafe fn partial_sums(&self, group: usize, split: usize) {
         let (first, count) = self.columns(split);
-        let mut weights = self.args.weights as usize + (group * self.cols + first) * COLUMN_BYTES;
+        let mut weights =
+            self.args.weights as usize + self.format.weights_offset(group, first, self.cols);
         let mut input = self.args.input as usize + first * 4;
         // SAFETY: per the caller; the code between the PS instructions uses
         // no floating point.
         unsafe {
             zero_accumulators();
-            for _ in 0..count / COLUMNS_PER_BLOCK {
-                accumulate_four_columns(weights, input);
-                weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
-                input += COLUMNS_PER_BLOCK * 4;
+            match self.format {
+                WeightFormat::F16 => {
+                    for _ in 0..count / COLUMNS_PER_BLOCK {
+                        accumulate_four_columns(weights, input);
+                        weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
+                        input += COLUMNS_PER_BLOCK * 4;
+                    }
+                    sum_accumulators();
+                }
+                WeightFormat::Q8_0 => {
+                    let block_columns = Q8_0_BLOCK_COLUMNS as usize;
+                    for _ in 0..count / block_columns {
+                        accumulate_q8_0_block(weights, input);
+                        weights += Q8_0_GROUP_BLOCK_BYTES as usize;
+                        input += block_columns * 4;
+                    }
+                    sum_accumulators();
+                    broadcast_ps_bits(Q8_0_UNBIAS_BITS, 8);
+                    fmul_ps::<0, 0, 8>();
+                    fmul_ps::<1, 1, 8>();
+                }
             }
-            sum_accumulators();
         }
     }
 
@@ -475,6 +566,131 @@ pub(crate) unsafe fn accumulate_loaded_columns<
             w1 = const W1,
             w2 = const W2,
             w3 = const W3,
+            input = in(reg) input,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates into f0..f7 one Q8_0 block of 32 columns of one row group
+/// (see the module documentation), leaving its scales in f30 and f31.
+///
+/// # Safety
+/// `weights` must address a readable, 32-byte aligned block of
+/// `Q8_0_GROUP_BLOCK_BYTES` and `input` 32 readable f32; f0..f7 hold the
+/// accumulators and f8..f31 no live values.
+#[inline(always)]
+unsafe fn accumulate_q8_0_block(weights: usize, input: usize) {
+    // SAFETY: as stated by the caller; between the asm blocks only integer
+    // code runs, so the scales and accumulators survive.
+    unsafe {
+        load_q8_0_scales(weights);
+        let mut columns = weights + Q8_0_SCALE_BYTES;
+        let mut input = input;
+        for _ in 0..Q8_0_BLOCK_COLUMNS as usize / COLUMNS_PER_BLOCK {
+            accumulate_q8_0_columns(columns, input);
+            columns += Q8_0_COLUMNS_BYTES;
+            input += COLUMNS_PER_BLOCK * 4;
+        }
+    }
+}
+
+/// Converts the scale block at `weights` into the f32 scales of the low
+/// rows (f30) and of the high rows (f31), each half copied into both halves
+/// of its lane before FCVT.PS.F16, as in [`accumulate_loaded_columns`].
+///
+/// # Safety
+/// `weights` must address 32 readable, 32-byte aligned bytes; f14..f17 and
+/// f30, f31 must hold no live values.
+#[inline(always)]
+unsafe fn load_q8_0_scales(weights: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x07, 5, f30, 0({weights})",
+            // Low halves: t = w << 16; lo = t >> 16 | t.
+            ".insn r 0x7b, 1, 39, f14, f30, f16",
+            ".insn r 0x7b, 5, 39, f15, f14, f16",
+            ".insn r 0x7b, 6, 3, f15, f15, f14",
+            // High halves: hi = w >> 16; hi = hi | hi << 16.
+            ".insn r 0x7b, 5, 39, f16, f30, f16",
+            ".insn r 0x7b, 1, 39, f17, f16, f16",
+            ".insn r 0x7b, 6, 3, f16, f16, f17",
+            // FCVT.PS.F16.
+            ".insn r 0x7b, 0, 104, f30, f15, f10",
+            ".insn r 0x7b, 0, 104, f31, f16, f10",
+            weights = in(reg) weights,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates into f0..f7 four columns of a Q8_0 block, whose 64 bytes of
+/// quantised values are at `columns` and inputs at `input`, with the scales
+/// in f30 and f31. The shift amounts of FSLLI.PI and FSRAI.PI are encoded
+/// as `f8`, `f16` and `f24`, and the rs2 field of FCVT.PS.PW, zero, as
+/// `f0`; FCVT.PS.PW of a value of eight bits and its product with an f16
+/// scale are exact in any rounding mode.
+///
+/// # Safety
+/// `columns` must address 64 readable, 32-byte aligned bytes and `input`
+/// four readable f32; f0..f7 hold the accumulators, f30 and f31 the scales,
+/// and f8..f21 no live values.
+#[inline(always)]
+unsafe fn accumulate_q8_0_columns(columns: usize, input: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x07, 5, f8, 0({columns})",
+            ".insn i 0x07, 5, f9, 32({columns})",
+            ".insn i 0x0b, 0, f10, 0({input})",
+            ".insn i 0x0b, 0, f11, 4({input})",
+            ".insn i 0x0b, 0, f12, 8({input})",
+            ".insn i 0x0b, 0, f13, 12({input})",
+            // Byte j to the top of the lane (no shift for j = 3).
+            ".insn r 0x7b, 1, 39, f14, f8, f24",
+            ".insn r 0x7b, 1, 39, f15, f9, f24",
+            ".insn r 0x7b, 1, 39, f16, f8, f16",
+            ".insn r 0x7b, 1, 39, f17, f9, f16",
+            ".insn r 0x7b, 1, 39, f18, f8, f8",
+            ".insn r 0x7b, 1, 39, f19, f9, f8",
+            // Arithmetic shift down by 24: the signed value.
+            ".insn r 0x7b, 7, 39, f14, f14, f24",
+            ".insn r 0x7b, 7, 39, f15, f15, f24",
+            ".insn r 0x7b, 7, 39, f16, f16, f24",
+            ".insn r 0x7b, 7, 39, f17, f17, f24",
+            ".insn r 0x7b, 7, 39, f18, f18, f24",
+            ".insn r 0x7b, 7, 39, f19, f19, f24",
+            ".insn r 0x7b, 7, 39, f20, f8, f24",
+            ".insn r 0x7b, 7, 39, f21, f9, f24",
+            // FCVT.PS.PW.
+            ".insn r 0x7b, 0, 104, f14, f14, f0",
+            ".insn r 0x7b, 0, 104, f15, f15, f0",
+            ".insn r 0x7b, 0, 104, f16, f16, f0",
+            ".insn r 0x7b, 0, 104, f17, f17, f0",
+            ".insn r 0x7b, 0, 104, f18, f18, f0",
+            ".insn r 0x7b, 0, 104, f19, f19, f0",
+            ".insn r 0x7b, 0, 104, f20, f20, f0",
+            ".insn r 0x7b, 0, 104, f21, f21, f0",
+            // FMUL.PS by the scale of the row.
+            ".insn r 0x7b, 0, 8, f14, f14, f30",
+            ".insn r 0x7b, 0, 8, f15, f15, f31",
+            ".insn r 0x7b, 0, 8, f16, f16, f30",
+            ".insn r 0x7b, 0, 8, f17, f17, f31",
+            ".insn r 0x7b, 0, 8, f18, f18, f30",
+            ".insn r 0x7b, 0, 8, f19, f19, f31",
+            ".insn r 0x7b, 0, 8, f20, f20, f30",
+            ".insn r 0x7b, 0, 8, f21, f21, f31",
+            // acc_lo(j) += lo(j) x(j); acc_hi(j) += hi(j) x(j).
+            ".insn r4 0x5b, 0, 0, f0, f14, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f15, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f16, f11, f2",
+            ".insn r4 0x5b, 0, 0, f3, f17, f11, f3",
+            ".insn r4 0x5b, 0, 0, f4, f18, f12, f4",
+            ".insn r4 0x5b, 0, 0, f5, f19, f12, f5",
+            ".insn r4 0x5b, 0, 0, f6, f20, f13, f6",
+            ".insn r4 0x5b, 0, 0, f7, f21, f13, f7",
+            columns = in(reg) columns,
             input = in(reg) input,
             options(nostack),
         )

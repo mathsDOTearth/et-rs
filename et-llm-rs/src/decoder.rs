@@ -7,14 +7,14 @@
 //!
 //! ```text
 //! RMS_NORM     x -> h               attention norm
-//! MATVEC_F16   h -> qkv  (+ bias)   concatenated Q, K, V rows
+//! MATVEC       h -> qkv  (+ bias)   concatenated Q, K, V rows
 //! ROPE_APPEND  qkv -> caches        rotates q in place, appends k and v
 //! ATTENTION    q, caches -> a       grouped-query, positions 0 ..= t
-//! MATVEC_F16   a -> x    (+ x)      output projection and residual
+//! MATVEC       a -> x    (+ x)      output projection and residual
 //! RMS_NORM     x -> h               feed-forward norm
-//! MATVEC_F16   h -> gate_up         concatenated gate and up rows
+//! MATVEC       h -> gate_up         concatenated gate and up rows
 //! SWIGLU       gate_up -> g
-//! MATVEC_F16   g -> x    (+ x)      down projection and residual
+//! MATVEC       g -> x    (+ x)      down projection and residual
 //! ```
 //!
 //! [`Decoder::logits`] then applies the final normalisation and the output
@@ -24,22 +24,24 @@
 //! [`DecodeSchedule`]: as one launch each, or as the phases of a single
 //! [`DecodeProgram`](crate::decode::DecodeProgram) per token, which replaces
 //! some 200 launches of about 100 us by one launch and as many device-wide
-//! barriers.
+//! barriers. Each `MATVEC` is `MATVEC_F16` or `MATVEC_Q8_0`, according to
+//! the format of its matrix.
 //!
 //! The placement of the weights is the caller's: [`DecoderWeights`] holds
-//! their device addresses, in the f16 layout of [`pack_f16_matrix`] for the
-//! matrices and in f32 for the norm weights and biases. The weights are to
-//! be evicted from the device caches once after upload
-//! ([`DecodeLauncher::evict`]), since the operators read them without
-//! invalidating them.
+//! their device addresses, as [`DeviceMatrix`] values for the matrices, each
+//! f16 ([`pack_f16_matrix`]) or Q8_0 ([`pack_q8_0_matrix`]), and in f32 for
+//! the norm weights and biases. The weights are to be evicted from the
+//! device caches once after upload ([`DecodeLauncher::evict`]), since the
+//! operators read them without invalidating them.
 //!
 //! [`pack_f16_matrix`]: crate::decode::pack_f16_matrix
+//! [`pack_q8_0_matrix`]: crate::decode::pack_q8_0_matrix
 
 use et_soc1::transport::Transport;
 use et_soc1::{DeviceBuffer, DeviceRegion, Result};
 
 use crate::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, LaunchProfile, OperatorQueue,
+    DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, OperatorQueue,
     RopeAppendBuffers, RopeStyle, check_whole_lines, limit,
 };
 
@@ -118,23 +120,23 @@ impl DecoderShape {
 pub struct DecoderLayer {
     /// Attention norm weight, `embedding_length` f32.
     pub attention_norm: u64,
-    /// Packed f16 rows of Q, K and V, in that order:
+    /// Packed rows of Q, K and V, in that order:
     /// [`DecoderShape::qkv_length`] rows of `embedding_length` columns.
-    pub qkv: u64,
+    pub qkv: DeviceMatrix,
     /// Concatenated Q, K and V biases, [`DecoderShape::qkv_length`] f32,
     /// zero where a bias is absent; `None` when the model has none.
     pub qkv_bias: Option<u64>,
-    /// Packed f16 output projection: `embedding_length` rows of
+    /// Packed output projection: `embedding_length` rows of
     /// [`DecoderShape::attention_length`] columns.
-    pub attention_output: u64,
+    pub attention_output: DeviceMatrix,
     /// Feed-forward norm weight, `embedding_length` f32.
     pub feed_forward_norm: u64,
-    /// Packed f16 rows of the gate and then the up projection:
+    /// Packed rows of the gate and then the up projection:
     /// `2 feed_forward_length` rows of `embedding_length` columns.
-    pub gate_up: u64,
-    /// Packed f16 down projection: `embedding_length` rows of
+    pub gate_up: DeviceMatrix,
+    /// Packed down projection: `embedding_length` rows of
     /// `feed_forward_length` columns.
-    pub down: u64,
+    pub down: DeviceMatrix,
     /// Key cache, [`HeadShape::cache_bytes`] bytes.
     pub key_cache: u64,
     /// Value cache, [`HeadShape::cache_bytes`] bytes.
@@ -151,9 +153,9 @@ pub struct DecoderWeights {
     pub layers: Vec<DecoderLayer>,
     /// Final norm weight, `embedding_length` f32.
     pub output_norm: u64,
-    /// Packed f16 output projection: `vocabulary_size` rows of
+    /// Packed output projection: `vocabulary_size` rows of
     /// `embedding_length` columns.
-    pub output: u64,
+    pub output: DeviceMatrix,
 }
 
 /// Activation buffers shared by every layer.
@@ -377,7 +379,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        queue.matvec_f16(
+        queue.matvec(
             layer.qkv,
             normalised,
             layer.qkv_bias,
@@ -409,7 +411,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                 workspace: activations.workspace,
             },
         )?;
-        queue.matvec_f16(
+        queue.matvec(
             layer.attention_output,
             attention,
             Some(residual),
@@ -424,7 +426,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        queue.matvec_f16(
+        queue.matvec(
             layer.gate_up,
             normalised,
             None,
@@ -433,7 +435,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.embedding_length,
         )?;
         queue.swiglu(gate_up, gated, shape.feed_forward_length)?;
-        queue.matvec_f16(
+        queue.matvec(
             layer.down,
             gated,
             Some(residual),
@@ -465,7 +467,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.embedding_length,
             shape.rms_norm_epsilon,
         )?;
-        queue.matvec_f16(
+        queue.matvec(
             self.weights.output,
             activations.normalised.addr(),
             None,

@@ -34,6 +34,32 @@
 //! bytes. Each output lane accumulates one row, so the product needs no
 //! reduction across lanes.
 //!
+//! # Q8_0 matrices
+//!
+//! The weights of [`DECODE_OPERATOR_MATVEC_Q8_0`] are those of a GGUF Q8_0
+//! tensor, rearranged by the host ([`q8_0_scale_byte_offset`],
+//! [`q8_0_quant_byte_offset`]). GGUF stores each row as blocks of
+//! [`Q8_0_BLOCK_COLUMNS`] consecutive elements, a block being an f16 scale
+//! `d` followed by 32 signed bytes `q`, with element `d q`. On the device,
+//! row group `g` and column block `b` occupy [`Q8_0_GROUP_BLOCK_BYTES`]
+//! contiguous bytes at offset `(g cols / 32 + b) 544`, the 16 GGUF blocks of
+//! the group's rows over those columns:
+//!
+//! - a 32-byte scale block whose word `i` holds the scale of row `16 g + i`
+//!   in its low half and that of row `16 g + 8 + i` in its high half, each
+//!   multiplied by `2^`[`Q8_0_SCALE_EXPONENT_BIAS`];
+//! - for `k = 0..8`, 64 bytes for columns `32 b + 4 k .. 32 b + 4 k + 4`:
+//!   32 bytes whose word `i` holds, in byte `j`, `q` of row `16 g + i` and
+//!   column `32 b + 4 k + j`, followed by 32 bytes holding rows `16 g + 8 +
+//!   i` likewise.
+//!
+//! A row group is thus one contiguous stream of `17 cols` bytes, 1.0625
+//! bytes per weight. The kernel forms each `q` by shifts, converts it to f32
+//! and multiplies it by the scale of its row, both exactly, so that every
+//! product `d q x` is that of the dequantised weight. The bias makes every
+//! f16 scale normal, since FCVT.PS.F16 flushes subnormal inputs to zero; the
+//! kernel removes it, exactly, from each partial sum.
+//!
 //! # Key and value caches
 //!
 //! Both caches are f32. For a cache of `context` positions (a multiple of
@@ -92,8 +118,11 @@ pub const DECODE_OPERATOR_BARRIER_PROBE: u32 = 8;
 /// Runs a sequence of operators in one launch, separated by device-wide
 /// barriers ([`ProgramArgs`]).
 pub const DECODE_OPERATOR_PROGRAM: u32 = 9;
+/// `y = W x (+ a)` with W in the Q8_0 layout and f32 accumulation
+/// ([`MatvecArgs`]).
+pub const DECODE_OPERATOR_MATVEC_Q8_0: u32 = 10;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 10;
+pub const DECODE_OPERATORS: u32 = 11;
 
 /// [`RopeAppendArgs::style`]: dimensions `2 i` and `2 i + 1` form pair `i`
 /// (the original Llama arrangement; GGUF `llama` models).
@@ -152,9 +181,10 @@ pub struct ConvertF16Args {
 unsafe impl DeviceArgs for ConvertF16Args {}
 const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 
-/// Arguments of [`DECODE_OPERATOR_MATVEC_F16`]: `output = W input + addend`,
-/// with `W` a `rows x cols` f16 matrix in the layout of
-/// [`f16_matrix_word_index`].
+/// Arguments of [`DECODE_OPERATOR_MATVEC_F16`] and
+/// [`DECODE_OPERATOR_MATVEC_Q8_0`]: `output = W input + addend`, with `W` a
+/// `rows x cols` matrix in the layout of [`f16_matrix_word_index`] or of the
+/// Q8_0 matrices (see the module documentation).
 ///
 /// # Distribution
 /// The columns are divided into [`matvec_splits`] consecutive *splits* of
@@ -179,14 +209,19 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// # Aliasing
 /// `addend` may equal `output` (an in-place residual addition); `input` must
 /// not overlap `output`, and the workspace overlaps no other buffer.
+///
+/// # Q8_0
+/// With [`DECODE_OPERATOR_MATVEC_Q8_0`], `cols` and `split_columns` must be
+/// multiples of [`Q8_0_BLOCK_COLUMNS`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MatvecF16Args {
-    /// [`DECODE_OPERATOR_MATVEC_F16`].
+pub struct MatvecArgs {
+    /// [`DECODE_OPERATOR_MATVEC_F16`] or [`DECODE_OPERATOR_MATVEC_Q8_0`].
     pub operator: u32,
     /// Participating shires.
     pub n_shires: u32,
-    /// Device address of the f16 matrix, `rows cols 2` bytes.
+    /// Device address of the matrix: [`f16_matrix_bytes`] or
+    /// [`q8_0_matrix_bytes`] bytes.
     pub weights: u64,
     /// Device address of the input vector, `cols` f32.
     pub input: u64,
@@ -213,11 +248,15 @@ pub struct MatvecF16Args {
 
 // SAFETY: repr(C), two u32, four u64, four u32 and one u64 fields, no
 // padding.
-unsafe impl DeviceArgs for MatvecF16Args {}
-const _: () = assert!(core::mem::size_of::<MatvecF16Args>() == 64);
+unsafe impl DeviceArgs for MatvecArgs {}
+const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 64);
+
+/// The name of [`MatvecArgs`] before et-llm 0.6, when it served the f16
+/// product alone.
+pub type MatvecF16Args = MatvecArgs;
 
 /// Number of column splits of a matrix-vector product of `cols` columns with
-/// `split_columns` columns per split (see [`MatvecF16Args`]).
+/// `split_columns` columns per split (see [`MatvecArgs`]).
 /// `split_columns` must be nonzero.
 pub const fn matvec_splits(cols: u32, split_columns: u32) -> u32 {
     cols.div_ceil(split_columns)
@@ -831,7 +870,7 @@ pub const PROGRAM_MAX_PHASES: u32 = 2048;
 pub const PROGRAM_RECORD_BYTES: u64 = (DECODE_OPERATORS as u64 * 16).div_ceil(64) * 64;
 
 const _: () = assert!(core::mem::size_of::<ConvertF16Args>() <= PROGRAM_PHASE_BYTES);
-const _: () = assert!(core::mem::size_of::<MatvecF16Args>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<MatvecArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RmsNormArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<SwigluArgs>() <= PROGRAM_PHASE_BYTES);
@@ -853,6 +892,7 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
         operator,
         DECODE_OPERATOR_CONVERT_F16
             | DECODE_OPERATOR_MATVEC_F16
+            | DECODE_OPERATOR_MATVEC_Q8_0
             | DECODE_OPERATOR_RMS_NORM
             | DECODE_OPERATOR_ROPE_APPEND
             | DECODE_OPERATOR_SWIGLU
@@ -873,7 +913,7 @@ pub const fn program_record_offset(operator: u32) -> u64 {
 
 /// Index of the 32-bit word, and the half within it (`false` for the low
 /// half), that holds element `(row, column)` of an f16 matrix of `cols`
-/// columns in the layout of [`MatvecF16Args`].
+/// columns in the layout of [`MatvecArgs`].
 pub const fn f16_matrix_word_index(row: u32, column: u32, cols: u32) -> (u64, bool) {
     let block = DECODE_BLOCK as u64;
     let group = row as u64 / block;
@@ -886,6 +926,57 @@ pub const fn f16_matrix_word_index(row: u32, column: u32, cols: u32) -> (u64, bo
 /// Bytes of a `rows x cols` f16 matrix.
 pub const fn f16_matrix_bytes(rows: u32, cols: u32) -> u64 {
     rows as u64 * cols as u64 * 2
+}
+
+/// Elements of a Q8_0 block, and the granularity of the columns of a Q8_0
+/// matrix and of its column splits.
+pub const Q8_0_BLOCK_COLUMNS: u32 = 32;
+/// Bytes of a GGUF Q8_0 block: an f16 scale and [`Q8_0_BLOCK_COLUMNS`]
+/// signed bytes.
+pub const Q8_0_BLOCK_BYTES: u32 = 2 + Q8_0_BLOCK_COLUMNS;
+/// Bytes of the weights of one row group over one column block of a Q8_0
+/// matrix: the GGUF blocks of its 16 rows.
+pub const Q8_0_GROUP_BLOCK_BYTES: u32 = DECODE_BLOCK * Q8_0_BLOCK_BYTES;
+/// Base-2 logarithm of the factor by which the device layout multiplies
+/// every Q8_0 scale, so that no scale is an f16 subnormal; scales whose
+/// product would exceed the f16 range (about 64 and above) are not
+/// representable.
+pub const Q8_0_SCALE_EXPONENT_BIAS: u32 = 10;
+
+/// Bytes of a `rows x cols` Q8_0 matrix, in GGUF and in the device layout
+/// alike; `cols` must be a multiple of [`Q8_0_BLOCK_COLUMNS`].
+pub const fn q8_0_matrix_bytes(rows: u32, cols: u32) -> u64 {
+    rows as u64 * (cols / Q8_0_BLOCK_COLUMNS) as u64 * Q8_0_BLOCK_BYTES as u64
+}
+
+/// Byte offset of the device block of row group `row / 16` and column block
+/// `block` of a Q8_0 matrix of `cols` columns.
+const fn q8_0_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
+    let blocks = (cols / Q8_0_BLOCK_COLUMNS) as u64;
+    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q8_0_GROUP_BLOCK_BYTES as u64
+}
+
+/// Byte offset, in the device layout of a Q8_0 matrix of `cols` columns, of
+/// the biased f16 scale of row `row` over column block `block` (columns
+/// `32 block .. 32 block + 32`).
+pub const fn q8_0_scale_byte_offset(row: u32, block: u32, cols: u32) -> u64 {
+    let lane = row % DECODE_BLOCK;
+    let half = DECODE_BLOCK / 2;
+    q8_0_group_block_offset(row, block, cols) + (lane % half) as u64 * 4 + (lane / half) as u64 * 2
+}
+
+/// Byte offset, in the device layout of a Q8_0 matrix of `cols` columns, of
+/// the quantised value of element `(row, column)`.
+pub const fn q8_0_quant_byte_offset(row: u32, column: u32, cols: u32) -> u64 {
+    let lane = row % DECODE_BLOCK;
+    let half = DECODE_BLOCK / 2;
+    let within = column % Q8_0_BLOCK_COLUMNS;
+    q8_0_group_block_offset(row, column / Q8_0_BLOCK_COLUMNS, cols)
+        + 32
+        + (within / 4) as u64 * 64
+        + (lane / half) as u64 * 32
+        + (lane % half) as u64 * 4
+        + (within % 4) as u64
 }
 
 /// Element index, within one layer's key cache, of dimension `dimension` of
@@ -1026,7 +1117,7 @@ mod tests {
         let allowed: std::vec::Vec<u32> = (0..DECODE_OPERATORS + 2)
             .filter(|&code| program_phase_allowed(code))
             .collect();
-        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10]);
         assert_eq!(
             program_record_offset(DECODE_OPERATORS - 1) + 16,
             u64::from(DECODE_OPERATORS) * 16
@@ -1099,6 +1190,44 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|halves| halves[0] && halves[1]));
+    }
+
+    #[test]
+    fn q8_0_layout_is_a_bijection_onto_the_bytes() {
+        let (rows, cols) = (48_u32, 96_u32);
+        let bytes = q8_0_matrix_bytes(rows, cols);
+        assert_eq!(bytes, u64::from(rows * cols) / 32 * 34);
+        let mut seen = vec![false; bytes as usize];
+        let mut mark = |offset: u64, width: u64| {
+            for byte in offset..offset + width {
+                assert!(!seen[byte as usize], "byte {byte} collides");
+                seen[byte as usize] = true;
+            }
+        };
+        for row in 0..rows {
+            for block in 0..cols / Q8_0_BLOCK_COLUMNS {
+                mark(q8_0_scale_byte_offset(row, block, cols), 2);
+            }
+            for column in 0..cols {
+                mark(q8_0_quant_byte_offset(row, column, cols), 1);
+            }
+        }
+        assert!(seen.iter().all(|&taken| taken));
+    }
+
+    #[test]
+    fn q8_0_layout_places_four_columns_of_a_row_in_one_word() {
+        // Row 16 g + 8 + i, columns 32 b + 4 k + j: byte j of word i of the
+        // high half of sub-block k, after the 32-byte scale block.
+        let cols = 64;
+        let (row, column) = (16 + 8 + 3, 32 + 4 * 5 + 2);
+        let block = u64::from((cols / 32) + 1) * 544;
+        assert_eq!(
+            q8_0_quant_byte_offset(row, column, cols),
+            block + 32 + 5 * 64 + 32 + 3 * 4 + 2
+        );
+        assert_eq!(q8_0_scale_byte_offset(row, 1, cols), block + 3 * 4 + 2);
+        assert_eq!(q8_0_scale_byte_offset(16 + 3, 1, cols), block + 3 * 4);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Host side of the single-token decoding operators of the `decode-rs`
-//! kernel image (crate `et-llm-k-rs`): f16 weight preparation, the rotary
-//! table, validating argument builders and a launcher.
+//! kernel image (crate `et-llm-k-rs`): f16 and Q8_0 weight preparation,
+//! the rotary table, validating argument builders and a launcher.
 //!
 //! The operators, their argument structs and the memory layouts they share
 //! with the kernels are described in [`crate::abi`] (see
@@ -37,9 +37,16 @@
 //!
 //! A matrix-vector product with too few row groups of 16 to occupy the
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
-//! idle; [`DecodeLauncher::matvec_f16`] therefore divides its columns into
-//! splits ([`matvec_split_columns`]), whose partial sums are combined in a
-//! workspace that the launcher allocates (see [`MatvecF16Args`]).
+//! idle; [`DecodeLauncher::matvec`] therefore divides its columns into
+//! splits ([`MatrixFormat::split_columns`]), whose partial sums are combined
+//! in a workspace that the launcher allocates (see [`MatvecArgs`]).
+//!
+//! # Weight formats
+//!
+//! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or Q8_0, packed
+//! from the bytes of a GGUF Q8_0 tensor by [`pack_q8_0_matrix`] at 1.0625
+//! bytes per weight; a [`DeviceMatrix`] names its address and
+//! [`MatrixFormat`], which selects the operator.
 //!
 //! # Example
 //!
@@ -79,13 +86,15 @@ use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
     ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecF16Args,
-    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
-    ProgramArgs, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_workspace_bytes,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
-    program_args_bytes, program_phase_allowed, program_record_offset,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
+    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs,
+    decode_attention_workspace_bytes, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
+    matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
+    program_record_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
 };
 use crate::attention::next_launch_epoch;
 
@@ -188,7 +197,7 @@ pub fn f16_round(value: f32) -> f32 {
 }
 
 /// Packs the row-major `rows x cols` matrix `values` into the f16 layout of
-/// [`MatvecF16Args`] (see [`f16_matrix_word_index`]), with each element
+/// [`MatvecArgs`] (see [`f16_matrix_word_index`]), with each element
 /// rounded by [`f16_bits_flushed`]. The result has `rows cols / 2` words,
 /// [`f16_matrix_bytes`]`(rows, cols)` bytes.
 ///
@@ -214,6 +223,196 @@ pub fn pack_f16_matrix(rows: u32, cols: u32, values: &[f32]) -> Result<Vec<u32>>
         }
     }
     Ok(words)
+}
+
+// ---------------------------------------------------------------------------
+// Q8_0
+// ---------------------------------------------------------------------------
+
+/// The value of element `index` (below 32) of the GGUF Q8_0 block `block`:
+/// its scale times its quantised value, exact in f32.
+pub fn q8_0_block_value(block: &[u8; Q8_0_BLOCK_BYTES as usize], index: usize) -> f32 {
+    let scale = f32_from_f16_bits(u16::from_le_bytes([block[0], block[1]]));
+    scale * f32::from(block[2 + index] as i8)
+}
+
+/// Packs the bytes of a row-major `rows x cols` GGUF Q8_0 tensor (each row
+/// `cols / 32` blocks of an f16 scale and 32 signed bytes) into the device
+/// layout of [`DECODE_OPERATOR_MATVEC_Q8_0`] (see [`q8_0_scale_byte_offset`]
+/// and [`q8_0_quant_byte_offset`]). The result has [`q8_0_matrix_bytes`]
+/// bytes, as the input does. Each scale is stored multiplied by
+/// `2^`[`Q8_0_SCALE_EXPONENT_BIAS`], exactly, so that every element `d q`
+/// is multiplied on the device by exactly its GGUF value.
+///
+/// # Errors
+/// [`Error::Limit`] when `rows` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
+/// [`Q8_0_BLOCK_COLUMNS`], `tensor` does not have `q8_0_matrix_bytes(rows,
+/// cols)` bytes, or a scale is infinite, NaN or too large to be biased
+/// within the f16 range (`2^6` or more, for weights of magnitude about 8000
+/// and above).
+pub fn pack_q8_0_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
+    check_whole_lines("rows", rows)?;
+    check_q8_0_columns("cols", cols)?;
+    let bytes = q8_0_matrix_bytes(rows, cols);
+    if tensor.len() as u64 != bytes {
+        return Err(limit(format!(
+            "a {rows} x {cols} Q8_0 matrix has {bytes} bytes, not {}",
+            tensor.len()
+        )));
+    }
+    let blocks_per_row = (cols / Q8_0_BLOCK_COLUMNS) as usize;
+    let block_bytes = Q8_0_BLOCK_BYTES as usize;
+    let mut packed = vec![0_u8; bytes as usize];
+    for (row, row_bytes) in tensor
+        .chunks_exact(blocks_per_row * block_bytes)
+        .enumerate()
+    {
+        let row = row as u32;
+        for (block, block_bytes) in row_bytes.chunks_exact(block_bytes).enumerate() {
+            let block = block as u32;
+            let scale = u16::from_le_bytes([block_bytes[0], block_bytes[1]]);
+            let biased = biased_q8_0_scale(scale).ok_or_else(|| {
+                limit(format!(
+                    "the Q8_0 scale {} of row {row}, block {block} cannot be biased by \
+                     2^{Q8_0_SCALE_EXPONENT_BIAS} within the f16 range",
+                    f32_from_f16_bits(scale)
+                ))
+            })?;
+            let offset = q8_0_scale_byte_offset(row, block, cols) as usize;
+            packed[offset..offset + 2].copy_from_slice(&biased.to_le_bytes());
+            for (index, &quant) in block_bytes[2..].iter().enumerate() {
+                let column = block * Q8_0_BLOCK_COLUMNS + index as u32;
+                packed[q8_0_quant_byte_offset(row, column, cols) as usize] = quant;
+            }
+        }
+    }
+    Ok(packed)
+}
+
+/// The f16 pattern of `2^Q8_0_SCALE_EXPONENT_BIAS` times the f16 scale
+/// `scale`, or `None` when the product is not finite in f16. The product of
+/// a finite f16 and `2^10` is exact when finite, and normal unless zero,
+/// since the least subnormal is `2^-24`.
+fn biased_q8_0_scale(scale: u16) -> Option<u16> {
+    let value = f32_from_f16_bits(scale);
+    if !value.is_finite() {
+        return None;
+    }
+    let biased = value * 2.0_f32.powi(Q8_0_SCALE_EXPONENT_BIAS as i32);
+    let bits = f16_bits_from_f32(biased);
+    (f32_from_f16_bits(bits) == biased).then_some(bits)
+}
+
+pub(crate) fn check_q8_0_columns(name: &str, value: u32) -> Result<()> {
+    if value == 0 || !value.is_multiple_of(Q8_0_BLOCK_COLUMNS) {
+        return Err(limit(format!(
+            "{name} ({value}) of a Q8_0 matrix must be a nonzero multiple of \
+             {Q8_0_BLOCK_COLUMNS}"
+        )));
+    }
+    Ok(())
+}
+
+/// Storage format of the weights of a matrix-vector product.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MatrixFormat {
+    /// f16, packed by [`pack_f16_matrix`]; [`DECODE_OPERATOR_MATVEC_F16`].
+    #[default]
+    F16,
+    /// GGUF Q8_0, packed by [`pack_q8_0_matrix`];
+    /// [`DECODE_OPERATOR_MATVEC_Q8_0`].
+    Q8_0,
+}
+
+impl MatrixFormat {
+    /// The operator of a product with weights in this format.
+    pub const fn operator(self) -> DecodeOperator {
+        match self {
+            MatrixFormat::F16 => DecodeOperator::MatvecF16,
+            MatrixFormat::Q8_0 => DecodeOperator::MatvecQ8_0,
+        }
+    }
+
+    /// The format of the weights of operator code `code`, if it is a
+    /// matrix-vector product.
+    pub const fn of_operator(code: u32) -> Option<Self> {
+        match code {
+            DECODE_OPERATOR_MATVEC_F16 => Some(MatrixFormat::F16),
+            DECODE_OPERATOR_MATVEC_Q8_0 => Some(MatrixFormat::Q8_0),
+            _ => None,
+        }
+    }
+
+    /// Granularity of the columns of a matrix, and of its column splits:
+    /// [`DECODE_BLOCK`] or [`Q8_0_BLOCK_COLUMNS`].
+    pub const fn columns_granularity(self) -> u32 {
+        match self {
+            MatrixFormat::F16 => DECODE_BLOCK,
+            MatrixFormat::Q8_0 => Q8_0_BLOCK_COLUMNS,
+        }
+    }
+
+    /// Bytes of a packed `rows x cols` matrix.
+    pub const fn matrix_bytes(self, rows: u32, cols: u32) -> u64 {
+        match self {
+            MatrixFormat::F16 => f16_matrix_bytes(rows, cols),
+            MatrixFormat::Q8_0 => q8_0_matrix_bytes(rows, cols),
+        }
+    }
+
+    /// Checks that `cols` is a nonzero multiple of the granularity.
+    fn check_columns(self, name: &str, cols: u32) -> Result<()> {
+        match self {
+            MatrixFormat::F16 => check_whole_lines(name, cols),
+            MatrixFormat::Q8_0 => check_q8_0_columns(name, cols),
+        }
+    }
+
+    /// Columns of each split of a `rows x cols` product in this format on
+    /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for
+    /// an unsplit product. As [`matvec_split_columns`], with the column block
+    /// of the policy [`columns_granularity`](Self::columns_granularity)
+    /// columns wide: 512 bytes of a row group in f16, 544 in Q8_0, whose
+    /// streaming times the combining cost was calibrated against.
+    pub fn split_columns(self, rows: u32, cols: u32, n_shires: u32) -> u32 {
+        split_columns_in_blocks(self.columns_granularity(), rows, cols, n_shires)
+    }
+}
+
+/// Device address and format of a packed matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceMatrix {
+    /// Device address of the packed weights; 64-byte aligned.
+    pub address: u64,
+    /// Format of the weights.
+    pub format: MatrixFormat,
+}
+
+impl DeviceMatrix {
+    /// An f16 matrix at `address`.
+    pub const fn f16(address: u64) -> Self {
+        Self {
+            address,
+            format: MatrixFormat::F16,
+        }
+    }
+
+    /// A Q8_0 matrix at `address`.
+    pub const fn q8_0(address: u64) -> Self {
+        Self {
+            address,
+            format: MatrixFormat::Q8_0,
+        }
+    }
+
+    /// This matrix at `address + offset`.
+    pub const fn offset(self, offset: u64) -> Self {
+        Self {
+            address: self.address + offset,
+            ..self
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,13 +641,11 @@ pub fn convert_f16_args(
 }
 
 /// Arguments of [`DECODE_OPERATOR_MATVEC_F16`]: `output = W input +
-/// addend`, for `weights` packed by [`pack_f16_matrix`].
+/// addend`, for `weights` packed by [`pack_f16_matrix`]; see
+/// [`matvec_args`].
 ///
 /// # Errors
-/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `rows` or `cols`
-/// is not a nonzero multiple of [`DECODE_BLOCK`], a buffer is zero,
-/// unaligned or overflows, `output` overlaps `input` or `weights`, or
-/// `addend` is neither `output` nor disjoint from it.
+/// As [`matvec_args`].
 pub fn matvec_f16_args(
     n_shires: u32,
     weights: u64,
@@ -457,11 +654,45 @@ pub fn matvec_f16_args(
     output: u64,
     rows: u32,
     cols: u32,
-) -> Result<MatvecF16Args> {
+) -> Result<MatvecArgs> {
+    matvec_args(
+        n_shires,
+        DeviceMatrix::f16(weights),
+        input,
+        addend,
+        output,
+        rows,
+        cols,
+    )
+}
+
+/// Arguments of the matrix-vector product of `weights`' format
+/// ([`MatrixFormat::operator`]): `output = W input + addend`, unsplit.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `rows` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `cols` is not a nonzero multiple
+/// of the format's [`columns_granularity`](MatrixFormat::columns_granularity),
+/// a buffer is zero, unaligned or overflows, `output` overlaps `input` or
+/// the weights, or `addend` is neither `output` nor disjoint from it.
+pub fn matvec_args(
+    n_shires: u32,
+    weights: DeviceMatrix,
+    input: u64,
+    addend: Option<u64>,
+    output: u64,
+    rows: u32,
+    cols: u32,
+) -> Result<MatvecArgs> {
     check_shires(n_shires)?;
     check_whole_lines("rows", rows)?;
-    check_whole_lines("cols", cols)?;
-    let weights_extent = Extent::new("weights", weights, f16_matrix_bytes(rows, cols)).check()?;
+    weights.format.check_columns("cols", cols)?;
+    let weights_extent = Extent::new(
+        "weights",
+        weights.address,
+        weights.format.matrix_bytes(rows, cols),
+    )
+    .check()?;
     let input_extent = Extent::new("input", input, u64::from(cols) * 4).check()?;
     let output_extent = Extent::new("output", output, u64::from(rows) * 4).check()?;
     output_extent.check_disjoint(input_extent)?;
@@ -471,10 +702,10 @@ pub fn matvec_f16_args(
             .check()?
             .check_same_or_disjoint(output_extent)?;
     }
-    Ok(MatvecF16Args {
-        operator: DECODE_OPERATOR_MATVEC_F16,
+    Ok(MatvecArgs {
+        operator: weights.format.operator().code(),
         n_shires,
-        weights,
+        weights: weights.address,
         input,
         addend: addend.unwrap_or(0),
         output,
@@ -488,10 +719,11 @@ pub fn matvec_f16_args(
 
 /// The column split of a matrix-vector product: the columns of each split,
 /// the launch epoch and the workspace that holds the published partial sums
-/// (see [`MatvecF16Args`]).
+/// (see [`MatvecArgs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatvecSplit {
-    /// Columns of each split: a nonzero multiple of [`DECODE_BLOCK`]. A value
+    /// Columns of each split: a nonzero multiple of the format's
+    /// [`columns_granularity`](MatrixFormat::columns_granularity). A value
     /// of at least `cols` leaves the product unsplit.
     pub columns: u32,
     /// Launch epoch; nonzero (see [`next_launch_epoch`]).
@@ -501,20 +733,36 @@ pub struct MatvecSplit {
     pub workspace: DeviceRegion,
 }
 
-/// `args` (from [`matvec_f16_args`]) with its columns divided as `split`
+/// [`split_matvec_args`], under its name before et-llm 0.6.
+///
+/// # Errors
+/// As [`split_matvec_args`].
+pub fn split_matvec_f16_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecArgs> {
+    split_matvec_args(args, split)
+}
+
+/// `args` (from [`matvec_args`]) with its columns divided as `split`
 /// describes. A split of one leaves `args` unsplit, without a workspace.
 ///
 /// # Errors
-/// [`Error::Limit`] when `split.columns` is not a nonzero multiple of
-/// [`DECODE_BLOCK`], and, for more than one split, when `split.epoch` is
-/// zero or the workspace is zero, unaligned, smaller than
-/// [`matvec_workspace_bytes`] or overlaps a buffer of `args`.
-pub fn split_matvec_f16_args(args: MatvecF16Args, split: MatvecSplit) -> Result<MatvecF16Args> {
-    check_whole_lines("split columns", split.columns)?;
+/// [`Error::Limit`] when `args.operator` is not a matrix-vector product,
+/// `split.columns` is not a nonzero multiple of the format's
+/// [`columns_granularity`](MatrixFormat::columns_granularity), and, for more
+/// than one split, when `split.epoch` is zero or the workspace is zero,
+/// unaligned, smaller than [`matvec_workspace_bytes`] or overlaps a buffer
+/// of `args`.
+pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecArgs> {
+    let format = MatrixFormat::of_operator(args.operator).ok_or_else(|| {
+        limit(format!(
+            "operator {} is not a matrix-vector product",
+            args.operator
+        ))
+    })?;
+    format.check_columns("split columns", split.columns)?;
     let split_columns = split.columns.min(args.cols);
     let splits = matvec_splits(args.cols, split_columns);
     if splits == 1 {
-        return Ok(MatvecF16Args {
+        return Ok(MatvecArgs {
             split_columns,
             epoch: 0,
             workspace: 0,
@@ -538,7 +786,7 @@ pub fn split_matvec_f16_args(args: MatvecF16Args, split: MatvecSplit) -> Result<
         Extent::new(
             "weights",
             args.weights,
-            f16_matrix_bytes(args.rows, args.cols),
+            format.matrix_bytes(args.rows, args.cols),
         ),
         Extent::new("input", args.input, u64::from(args.cols) * 4),
         Extent::new("output", args.output, rows_bytes),
@@ -549,7 +797,7 @@ pub fn split_matvec_f16_args(args: MatvecF16Args, split: MatvecSplit) -> Result<
     for buffer in buffers {
         workspace.check_disjoint(buffer)?;
     }
-    Ok(MatvecF16Args {
+    Ok(MatvecArgs {
         split_columns,
         epoch: split.epoch,
         workspace: split.workspace.addr,
@@ -590,9 +838,10 @@ pub const MATVEC_SATURATION_GROUPS: u32 = 512;
 /// up to this bound.
 pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 
-/// Columns of each split of a `rows x cols` matrix-vector product on
-/// `n_shires` shires, as chosen by [`DecodeLauncher::matvec_f16`]; `cols`
-/// for an unsplit product.
+/// Columns of each split of a `rows x cols` f16 matrix-vector product on
+/// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for an
+/// unsplit product. [`MatrixFormat::split_columns`] applies the same policy
+/// to either format.
 ///
 /// A product of `G = rows / 16` row groups and `B = cols / 16` column blocks,
 /// divided into `S` splits of `c = ceil(B / S)` blocks, runs on `W = 32
@@ -613,8 +862,13 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 /// bandwidth. `rows` and `cols` must be multiples of 16 and `n_shires`
 /// nonzero, as the argument builders require; other values return `cols`.
 pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
-    let block = DECODE_BLOCK;
-    let groups = u64::from(rows / block);
+    split_columns_in_blocks(DECODE_BLOCK, rows, cols, n_shires)
+}
+
+/// The policy of [`matvec_split_columns`] with column blocks of `block`
+/// columns; `cols` must be a multiple of `block`.
+fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u32 {
+    let groups = u64::from(rows / DECODE_BLOCK);
     let blocks = cols / block;
     let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
     let unsplit_groups = workers.min(u64::from(MATVEC_SATURATION_GROUPS));
@@ -645,16 +899,18 @@ pub fn matvec_split_workspace_capacity(n_shires: u32) -> u64 {
         * MATVEC_SLOT_BYTES
 }
 
-/// How [`DecodeLauncher::matvec_f16`] divides the columns of a product.
+/// How [`DecodeLauncher::matvec`] divides the columns of a product.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatvecSplitPolicy {
-    /// [`matvec_split_columns`].
+    /// [`MatrixFormat::split_columns`].
     #[default]
     Auto,
     /// No split: one worker per row group, as in et-llm 0.3.
     Unsplit,
-    /// Splits of this many columns (a nonzero multiple of [`DECODE_BLOCK`]);
-    /// products of no more columns are unsplit.
+    /// Splits of this many columns (a nonzero multiple of the granularity
+    /// of every format in use: [`DECODE_BLOCK`] for f16 and
+    /// [`Q8_0_BLOCK_COLUMNS`] for Q8_0); products of no more columns are
+    /// unsplit.
     Columns(u32),
 }
 
@@ -992,12 +1248,13 @@ pub enum DecodeOperator {
     StreamProbe,
     BarrierProbe,
     Program,
+    MatvecQ8_0,
 }
 
 impl DecodeOperator {
     /// Every operator, in the order of its code and of
     /// [`LaunchProfile::totals`].
-    pub const ALL: [DecodeOperator; 10] = [
+    pub const ALL: [DecodeOperator; 11] = [
         DecodeOperator::ConvertF16,
         DecodeOperator::MatvecF16,
         DecodeOperator::RmsNorm,
@@ -1008,6 +1265,7 @@ impl DecodeOperator {
         DecodeOperator::StreamProbe,
         DecodeOperator::BarrierProbe,
         DecodeOperator::Program,
+        DecodeOperator::MatvecQ8_0,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -1023,6 +1281,7 @@ impl DecodeOperator {
             DecodeOperator::StreamProbe => DECODE_OPERATOR_STREAM_PROBE,
             DecodeOperator::BarrierProbe => DECODE_OPERATOR_BARRIER_PROBE,
             DecodeOperator::Program => DECODE_OPERATOR_PROGRAM,
+            DecodeOperator::MatvecQ8_0 => DECODE_OPERATOR_MATVEC_Q8_0,
         }
     }
 
@@ -1039,6 +1298,7 @@ impl DecodeOperator {
             DecodeOperator::StreamProbe => "STREAM_PROBE",
             DecodeOperator::BarrierProbe => "BARRIER_PROBE",
             DecodeOperator::Program => "PROGRAM",
+            DecodeOperator::MatvecQ8_0 => "MATVEC_Q8_0",
         }
     }
 
@@ -1250,11 +1510,11 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.matvec_split_policy.set(policy);
     }
 
-    /// Columns of each split of a `rows x cols` product under the current
-    /// policy; `cols` when the product is unsplit.
-    pub fn matvec_split_columns(&self, rows: u32, cols: u32) -> u32 {
+    /// Columns of each split of a `rows x cols` product in `format` under
+    /// the current policy; `cols` when the product is unsplit.
+    pub fn matvec_split_columns(&self, format: MatrixFormat, rows: u32, cols: u32) -> u32 {
         match self.matvec_split_policy.get() {
-            MatvecSplitPolicy::Auto => matvec_split_columns(rows, cols, self.n_shires),
+            MatvecSplitPolicy::Auto => format.split_columns(rows, cols, self.n_shires),
             MatvecSplitPolicy::Unsplit => cols,
             MatvecSplitPolicy::Columns(columns) => columns.min(cols),
         }
@@ -1276,22 +1536,22 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// The arguments of a matrix-vector product, split as
     /// [`matvec_split_columns`](Self::matvec_split_columns) gives, with a
     /// fresh epoch.
-    fn split_matvec_args(
+    fn split_product_args(
         &self,
-        weights: u64,
+        weights: DeviceMatrix,
         input: u64,
         addend: Option<u64>,
         output: u64,
         rows: u32,
         cols: u32,
-    ) -> Result<MatvecF16Args> {
-        let args = matvec_f16_args(self.n_shires, weights, input, addend, output, rows, cols)?;
+    ) -> Result<MatvecArgs> {
+        let args = matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?;
         let split = MatvecSplit {
-            columns: self.matvec_split_columns(rows, cols),
+            columns: self.matvec_split_columns(weights.format, rows, cols),
             epoch: next_launch_epoch(),
             workspace: self.matvec_workspace,
         };
-        split_matvec_f16_args(args, split)
+        split_matvec_args(args, split)
     }
 
     /// An empty program of operators on the launcher's shires.
@@ -1360,16 +1620,33 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
-    /// [`DECODE_OPERATOR_MATVEC_F16`], split as
+    /// The matrix-vector product of `weights`' format, split as
     /// [`matvec_split_columns`](Self::matvec_split_columns) gives; see
-    /// [`matvec_f16_args`] and [`split_matvec_f16_args`].
+    /// [`matvec_args`] and [`split_matvec_args`].
     ///
     /// # Errors
-    /// As [`matvec_f16_args`] and [`split_matvec_f16_args`];
-    /// [`Error::Limit`] when a split given by
-    /// [`MatvecSplitPolicy::Columns`] needs more than the launcher's
-    /// workspace; launch and transport errors, including a kernel timeout
-    /// waiting for a partial sum.
+    /// As [`matvec_args`] and [`split_matvec_args`]; [`Error::Limit`] when a
+    /// split given by [`MatvecSplitPolicy::Columns`] needs more than the
+    /// launcher's workspace; launch and transport errors, including a kernel
+    /// timeout waiting for a partial sum.
+    pub fn matvec(
+        &self,
+        weights: DeviceMatrix,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<LaunchResult> {
+        let args = self.split_product_args(weights, input, addend, output, rows, cols)?;
+        self.launch(weights.format.operator(), &args)
+    }
+
+    /// [`matvec`](Self::matvec) of the f16 matrix at `weights`
+    /// ([`DECODE_OPERATOR_MATVEC_F16`]).
+    ///
+    /// # Errors
+    /// As [`matvec`](Self::matvec).
     pub fn matvec_f16(
         &self,
         weights: u64,
@@ -1379,8 +1656,14 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         rows: u32,
         cols: u32,
     ) -> Result<LaunchResult> {
-        let args = self.split_matvec_args(weights, input, addend, output, rows, cols)?;
-        self.launch(DecodeOperator::MatvecF16, &args)
+        self.matvec(
+            DeviceMatrix::f16(weights),
+            input,
+            addend,
+            output,
+            rows,
+            cols,
+        )
     }
 
     /// [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
@@ -1552,12 +1835,32 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::ConvertF16, &args)
     }
 
-    /// Appends [`DECODE_OPERATOR_MATVEC_F16`]; see
-    /// [`DecodeLauncher::matvec_f16`].
+    /// Appends the matrix-vector product of `weights`' format; see
+    /// [`DecodeLauncher::matvec`].
     ///
     /// # Errors
-    /// As [`DecodeLauncher::matvec_f16`], before launch; [`Error::Limit`]
-    /// when the program is full.
+    /// As [`DecodeLauncher::matvec`], before launch; [`Error::Limit`] when
+    /// the program is full.
+    pub fn matvec(
+        &mut self,
+        weights: DeviceMatrix,
+        input: u64,
+        addend: Option<u64>,
+        output: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let args = self
+            .launcher
+            .split_product_args(weights, input, addend, output, rows, cols)?;
+        self.push(weights.format.operator(), &args)
+    }
+
+    /// Appends [`DECODE_OPERATOR_MATVEC_F16`] of the f16 matrix at
+    /// `weights`; see [`matvec`](Self::matvec).
+    ///
+    /// # Errors
+    /// As [`matvec`](Self::matvec).
     pub fn matvec_f16(
         &mut self,
         weights: u64,
@@ -1567,10 +1870,14 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
-        let args = self
-            .launcher
-            .split_matvec_args(weights, input, addend, output, rows, cols)?;
-        self.push(DecodeOperator::MatvecF16, &args)
+        self.matvec(
+            DeviceMatrix::f16(weights),
+            input,
+            addend,
+            output,
+            rows,
+            cols,
+        )
     }
 
     /// Appends [`DECODE_OPERATOR_RMS_NORM`]; see [`rms_norm_args`].
@@ -1667,9 +1974,9 @@ pub(crate) trait OperatorQueue {
         epsilon: f32,
     ) -> Result<()>;
 
-    fn matvec_f16(
+    fn matvec(
         &mut self,
-        weights: u64,
+        weights: DeviceMatrix,
         input: u64,
         addend: Option<u64>,
         output: u64,
@@ -1709,16 +2016,16 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         DecodeLauncher::rms_norm(*self, input, weight, output, length, epsilon).map(drop)
     }
 
-    fn matvec_f16(
+    fn matvec(
         &mut self,
-        weights: u64,
+        weights: DeviceMatrix,
         input: u64,
         addend: Option<u64>,
         output: u64,
         rows: u32,
         cols: u32,
     ) -> Result<()> {
-        DecodeLauncher::matvec_f16(*self, weights, input, addend, output, rows, cols).map(drop)
+        DecodeLauncher::matvec(*self, weights, input, addend, output, rows, cols).map(drop)
     }
 
     fn rope_append(
@@ -1760,16 +2067,16 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         DecodeProgram::rms_norm(self, input, weight, output, length, epsilon)
     }
 
-    fn matvec_f16(
+    fn matvec(
         &mut self,
-        weights: u64,
+        weights: DeviceMatrix,
         input: u64,
         addend: Option<u64>,
         output: u64,
         rows: u32,
         cols: u32,
     ) -> Result<()> {
-        DecodeProgram::matvec_f16(self, weights, input, addend, output, rows, cols)
+        DecodeProgram::matvec(self, weights, input, addend, output, rows, cols)
     }
 
     fn rope_append(
@@ -1978,6 +2285,99 @@ mod tests {
         assert!(is_limit(pack_f16_matrix(16, 16, &[0.0; 255])));
     }
 
+    /// A GGUF Q8_0 tensor whose block `(row, block)` has scale bits
+    /// `scale(row, block)` and quantised values `(row * cols + column) as
+    /// i8`.
+    fn q8_0_tensor(rows: u32, cols: u32, scale: impl Fn(u32, u32) -> u16) -> Vec<u8> {
+        let mut tensor = Vec::new();
+        for row in 0..rows {
+            for block in 0..cols / Q8_0_BLOCK_COLUMNS {
+                tensor.extend_from_slice(&scale(row, block).to_le_bytes());
+                tensor.extend(
+                    (0..Q8_0_BLOCK_COLUMNS)
+                        .map(|index| (row * cols + block * Q8_0_BLOCK_COLUMNS + index) as u8),
+                );
+            }
+        }
+        tensor
+    }
+
+    #[test]
+    fn q8_0_packing_places_biased_scales_and_quantised_values() {
+        let (rows, cols) = (32_u32, 96_u32);
+        let scale = |row: u32, block: u32| 0x2000 + (row * 3 + block) as u16;
+        let tensor = q8_0_tensor(rows, cols, scale);
+        assert_eq!(tensor.len() as u64, q8_0_matrix_bytes(rows, cols));
+        let packed = pack_q8_0_matrix(rows, cols, &tensor).unwrap();
+        assert_eq!(packed.len(), tensor.len());
+        let bias = (1 << Q8_0_SCALE_EXPONENT_BIAS) as f32;
+        let block_bytes = Q8_0_BLOCK_BYTES as usize;
+        for row in 0..rows {
+            for block in 0..cols / Q8_0_BLOCK_COLUMNS {
+                let offset = q8_0_scale_byte_offset(row, block, cols) as usize;
+                let biased = u16::from_le_bytes([packed[offset], packed[offset + 1]]);
+                assert_eq!(
+                    f32_from_f16_bits(biased),
+                    f32_from_f16_bits(scale(row, block)) * bias
+                );
+                let start = (row * cols / Q8_0_BLOCK_COLUMNS + block) as usize * block_bytes;
+                let gguf_block: &[u8; Q8_0_BLOCK_BYTES as usize] =
+                    tensor[start..start + block_bytes].try_into().unwrap();
+                for index in 0..Q8_0_BLOCK_COLUMNS {
+                    let column = block * Q8_0_BLOCK_COLUMNS + index;
+                    let quant = packed[q8_0_quant_byte_offset(row, column, cols) as usize];
+                    assert_eq!(quant, (row * cols + column) as u8);
+                    // The device product: biased scale times quant, unbiased.
+                    let device = f32_from_f16_bits(biased) * f32::from(quant as i8) / bias;
+                    assert_eq!(device, q8_0_block_value(gguf_block, index as usize));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_0_packing_makes_subnormal_scales_normal_and_rejects_large_ones() {
+        let pack_one = |bits: u16| {
+            let tensor = q8_0_tensor(16, 32, |_, _| bits);
+            pack_q8_0_matrix(16, 32, &tensor).map(|packed| {
+                let offset = q8_0_scale_byte_offset(0, 0, 32) as usize;
+                u16::from_le_bytes([packed[offset], packed[offset + 1]])
+            })
+        };
+        // The least subnormal, 2^-24, becomes the least normal, 2^-14.
+        assert_eq!(pack_one(0x0001).unwrap(), 0x0400);
+        assert_eq!(pack_one(0x8001).unwrap(), 0x8400);
+        // The largest subnormal stays exact.
+        assert_eq!(pack_one(0x03ff).unwrap(), 0x2bfe);
+        assert_eq!(pack_one(0x0000).unwrap(), 0x0000);
+        assert_eq!(pack_one(0x8000).unwrap(), 0x8000);
+        // 64 - 2^-4 is the largest admitted scale; 64, infinity and NaN fail.
+        assert_eq!(pack_one(0x53ff).unwrap(), 0x7bff);
+        assert!(is_limit(pack_one(0x5400)));
+        assert!(is_limit(pack_one(0xd400)));
+        assert!(is_limit(pack_one(0x7c00)));
+        assert!(is_limit(pack_one(0x7e00)));
+    }
+
+    #[test]
+    fn q8_0_packing_validates_the_shape_and_length() {
+        assert!(is_limit(pack_q8_0_matrix(
+            16,
+            48,
+            &vec![0; q8_0_matrix_bytes(16, 32) as usize * 3 / 2]
+        )));
+        assert!(is_limit(pack_q8_0_matrix(16, 0, &[])));
+        assert!(is_limit(pack_q8_0_matrix(
+            24,
+            32,
+            &vec![0; 24 * Q8_0_BLOCK_BYTES as usize]
+        )));
+        let bytes = q8_0_matrix_bytes(16, 64) as usize;
+        assert!(is_limit(pack_q8_0_matrix(16, 64, &vec![0; bytes - 1])));
+        assert!(is_limit(pack_q8_0_matrix(16, 64, &vec![0; bytes + 1])));
+        assert!(pack_q8_0_matrix(16, 64, &vec![0; bytes]).is_ok());
+    }
+
     #[test]
     fn rope_table_holds_cosine_then_sine() {
         let table = rope_table(&[1.0, 0.5], 3);
@@ -2005,6 +2405,115 @@ mod tests {
         // Invalid shapes are left to the argument builders.
         assert_eq!(matvec_split_columns(0, 896, 32), 896);
         assert_eq!(matvec_split_columns(896, 896, 0), 896);
+    }
+
+    #[test]
+    fn q8_0_split_policy_divides_whole_blocks() {
+        let format = MatrixFormat::Q8_0;
+        assert_eq!(format.split_columns(9728, 896, 32), 896);
+        assert_eq!(format.split_columns(512, 896, 1), 896);
+        for n_shires in [1, 2, 7, 32] {
+            let workers = n_shires * MINIONS_PER_SHIRE;
+            for rows in (16..=4096).step_by(16 * 7) {
+                for cols in [32, 64, 96, 896, 1152, 4864, 18_944] {
+                    let columns = format.split_columns(rows, cols, n_shires);
+                    assert!(columns.is_multiple_of(32) && columns > 0 && columns <= cols);
+                    let splits = matvec_splits(cols, columns);
+                    if splits > 1 {
+                        assert!((rows / 16) * splits <= workers);
+                    }
+                    assert!(
+                        matvec_workspace_bytes(rows, splits)
+                            <= matvec_split_workspace_capacity(n_shires)
+                    );
+                }
+            }
+        }
+        // The f16 format follows the free function.
+        for (rows, cols) in [(896, 4864), (896, 896), (1152, 896), (9728, 896)] {
+            assert_eq!(
+                MatrixFormat::F16.split_columns(rows, cols, 32),
+                matvec_split_columns(rows, cols, 32)
+            );
+        }
+    }
+
+    #[test]
+    fn q8_0_matvec_arguments_select_the_operator_and_whole_blocks() {
+        let (rows, cols) = (64, 96);
+        let (weights, input, output) = (BASE, BASE + 0x10000, BASE + 0x20000);
+        let matrix = DeviceMatrix::q8_0(weights);
+        let args = matvec_args(2, matrix, input, None, output, rows, cols).unwrap();
+        assert_eq!(args.operator, DECODE_OPERATOR_MATVEC_Q8_0);
+        assert_eq!(
+            MatrixFormat::of_operator(args.operator),
+            Some(MatrixFormat::Q8_0)
+        );
+        assert_eq!(
+            matvec_args(
+                2,
+                DeviceMatrix::f16(weights),
+                input,
+                None,
+                output,
+                rows,
+                cols
+            )
+            .unwrap()
+            .operator,
+            DECODE_OPERATOR_MATVEC_F16
+        );
+        assert_eq!(matrix.offset(64).address, weights + 64);
+        assert_eq!(matrix.offset(64).format, MatrixFormat::Q8_0);
+        // Columns of an f16 matrix that are not whole Q8_0 blocks.
+        assert!(is_limit(matvec_args(
+            2, matrix, input, None, output, rows, 80
+        )));
+        // The output may not overlap the Q8_0 weights' extent.
+        let last_weight_line = weights + q8_0_matrix_bytes(rows, cols) - 64;
+        assert!(is_limit(matvec_args(
+            2,
+            matrix,
+            input,
+            None,
+            last_weight_line,
+            rows,
+            cols
+        )));
+        let workspace = DeviceRegion {
+            addr: BASE + 0x30000,
+            size: matvec_workspace_bytes(rows, 3),
+        };
+        let split = MatvecSplit {
+            columns: 32,
+            epoch: 7,
+            workspace,
+        };
+        let split_args = split_matvec_args(args, split).unwrap();
+        assert_eq!(
+            (split_args.operator, split_args.split_columns),
+            (DECODE_OPERATOR_MATVEC_Q8_0, 32)
+        );
+        // Sixteen columns divide an f16 matrix but not Q8_0 blocks.
+        assert!(is_limit(split_matvec_args(
+            args,
+            MatvecSplit {
+                columns: 16,
+                ..split
+            }
+        )));
+        assert!(is_limit(split_matvec_args(
+            args,
+            MatvecSplit {
+                columns: 48,
+                ..split
+            }
+        )));
+        let not_a_product = MatvecArgs {
+            operator: DECODE_OPERATOR_RMS_NORM,
+            ..args
+        };
+        assert!(is_limit(split_matvec_args(not_a_product, split)));
     }
 
     #[test]
