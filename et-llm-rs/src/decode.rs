@@ -373,10 +373,10 @@ impl MatrixFormat {
 
     /// Columns of each split of a `rows x cols` product in this format on
     /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for
-    /// an unsplit product. As [`matvec_split_columns`], with the column block
-    /// of the policy [`columns_granularity`](Self::columns_granularity)
-    /// columns wide: 512 bytes of a row group in f16, 544 in Q8_0, whose
-    /// streaming times the combining cost was calibrated against.
+    /// an unsplit product. As [`matvec_split_columns`], with splits of
+    /// whole column blocks of [`columns_granularity`](Self::columns_granularity)
+    /// columns (16 in f16, 32 in Q8_0) and the same combining cost in
+    /// columns.
     pub fn split_columns(self, rows: u32, cols: u32, n_shires: u32) -> u32 {
         split_columns_in_blocks(self.columns_granularity(), rows, cols, n_shires)
     }
@@ -807,14 +807,18 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
     })
 }
 
-/// Estimated cost, in units of the time to stream one 16-column block of a
-/// row group, of combining one published partial sum: a flag read and a
-/// line read from L3, each a few hundred cycles. A policy constant of
-/// [`matvec_split_columns`]; with it the policy chose the fastest measured
-/// split width, or one within 5% of it, of each Qwen2.5 0.5B product of
-/// fewer row groups than [`MATVEC_SATURATION_GROUPS`] on aifoundry3
-/// (2026-12-18).
-const MATVEC_COMBINE_COST_BLOCKS: u64 = 1;
+/// Estimated cost of combining one published partial sum (a flag read and
+/// a line read from L3, each a few hundred cycles), in units of the time a
+/// worker takes to process one column of a row group. A policy constant of
+/// [`matvec_split_columns`] and [`MatrixFormat::split_columns`]; with it the
+/// policy chose the fastest measured split width, or one within 5% of it,
+/// of each Qwen2.5 0.5B product of fewer row groups than
+/// [`MATVEC_SATURATION_GROUPS`] on aifoundry3, in f16 (2026-12-18) and in
+/// Q8_0 with the loads issued ahead (2026-12-20). In Q8_0 it is half a
+/// column block: 896 x 896 took 53.4 k cycles in 7 splits of 128 columns
+/// against 59.2 k in 4 of 224, the choice of a cost of one block, and
+/// 1152 x 896 54.3 k against 57.6 k.
+const MATVEC_COMBINE_COST_COLUMNS: u64 = 16;
 
 /// Number of row groups from which [`matvec_split_columns`] leaves a
 /// matrix-vector product unsplit because, streamed by one worker each, they
@@ -852,7 +856,7 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 /// estimated critical path
 ///
 /// ```text
-/// c + (S - 1) k      k = MATVEC_COMBINE_COST_BLOCKS
+/// 16 c + (S - 1) k      k = MATVEC_COMBINE_COST_COLUMNS
 /// ```
 ///
 /// subject to `G S <= W`, so that the items run in one round, preferring
@@ -868,7 +872,8 @@ pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
 }
 
 /// The policy of [`matvec_split_columns`] with column blocks of `block`
-/// columns; `cols` must be a multiple of `block`.
+/// columns, the estimated critical path being `block c + (S - 1) k`;
+/// `cols` must be a multiple of `block`.
 fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u32 {
     let groups = u64::from(rows / DECODE_BLOCK);
     let blocks = cols / block;
@@ -877,13 +882,13 @@ fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u
     if groups == 0 || blocks == 0 || workers == 0 || groups >= unsplit_groups {
         return cols;
     }
-    let mut best = (u64::from(blocks), blocks);
+    let mut best = (u64::from(cols), blocks);
     for blocks_per_split in (1..blocks).rev() {
         let splits = u64::from(blocks.div_ceil(blocks_per_split));
         if groups * splits > workers {
             break;
         }
-        let cost = u64::from(blocks_per_split) + (splits - 1) * MATVEC_COMBINE_COST_BLOCKS;
+        let cost = u64::from(blocks_per_split * block) + (splits - 1) * MATVEC_COMBINE_COST_COLUMNS;
         if cost < best.0 {
             best = (cost, blocks_per_split);
         }
@@ -2491,6 +2496,10 @@ mod tests {
     #[test]
     fn q8_0_split_policy_divides_whole_blocks() {
         let format = MatrixFormat::Q8_0;
+        // Qwen2.5 0.5B on 32 shires, as calibrated on aifoundry3.
+        assert_eq!(format.split_columns(896, 896, 32), 128);
+        assert_eq!(format.split_columns(1152, 896, 32), 128);
+        assert_eq!(format.split_columns(896, 4864, 32), 288);
         assert_eq!(format.split_columns(9728, 896, 32), 896);
         assert_eq!(format.split_columns(512, 896, 1), 896);
         for n_shires in [1, 2, 7, 32] {

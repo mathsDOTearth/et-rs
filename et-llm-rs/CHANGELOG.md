@@ -70,7 +70,14 @@ operators can be added in minor releases.
   of the next four columns, and at the end of a block the scales, weights
   and inputs of the next block, are loaded into a second register bank
   before the arithmetic of the current four columns, so that the latency
-  of each load overlaps the arithmetic rather than following it.
+  of each load overlaps the arithmetic rather than following it. On
+  aifoundry3, 896 x 4864 unsplit takes 340.7 k cycles against 548.9 k, and
+  a Qwen2.5 0.5B Q8_0 decoding step 8.04 M cycles against 9.32 M.
+- **`et-llm-rs`**: the split policy estimates the combining cost of a
+  partial sum as 16 columns rather than one column block, so that f16
+  choices are unchanged and a Q8_0 product is divided more finely: 7 splits
+  of 128 columns rather than 4 of 224 for 896 x 896 and 1152 x 896 (53.4 k
+  against 59.2 k and 54.3 k against 57.6 k cycles on aifoundry3).
 - **`et-llm-rs`** (breaking): `MatrixFormat` and `DecodeOperator` are
   `#[non_exhaustive]`; `DecodeOperator::ALL` is a slice rather than an
   array of fixed length; the `totals` and `phase_totals` fields of
