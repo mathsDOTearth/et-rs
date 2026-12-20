@@ -33,7 +33,53 @@ const ONE_BITS: u32 = 0x3F80_0000;
 /// Bit pattern of the f32 nearest `-log2(e)`.
 const NEGATIVE_LOG2_E_BITS: u32 = (-core::f32::consts::LOG2_E).to_bits();
 
-/// `DECODE_OPERATOR_RMS_NORM`, on worker 0.
+/// The output lines that one worker of `DECODE_OPERATOR_RMS_NORM` scales:
+/// `first, first + step, ..` below `lines`.
+#[derive(Clone, Copy)]
+struct LineShare {
+    first: usize,
+    step: usize,
+    lines: usize,
+}
+
+impl LineShare {
+    /// Indices of the lines of the share.
+    fn lines(self) -> impl Iterator<Item = usize> {
+        (self.first..self.lines).step_by(self.step)
+    }
+
+    /// Applies the cache operation `operation` to the lines of the share in
+    /// the vector at `base`: as one range when the share is contiguous, and
+    /// line by line otherwise.
+    ///
+    /// # Safety
+    /// As `operation`, for every line of the share.
+    unsafe fn maintain(self, base: usize, operation: unsafe fn(usize, usize)) {
+        if self.step == 1 {
+            // SAFETY: forwarded from the caller.
+            unsafe { operation(base + self.first * LINE, (self.lines - self.first) * LINE) };
+        } else {
+            for line in self.lines() {
+                // SAFETY: forwarded from the caller.
+                unsafe { operation(base + line * LINE, LINE) };
+            }
+        }
+    }
+}
+
+/// `DECODE_OPERATOR_RMS_NORM`.
+///
+/// When `output` is disjoint from `input`, the output lines are dealt to
+/// the workers in turn, and every worker with a line computes the
+/// reciprocal square root from the whole input itself: the workers perform
+/// identical operations in an identical order, so they obtain identical
+/// factors and no worker waits for another. Each worker therefore makes one
+/// pass over the whole input, whose misses are serialised at about 150
+/// cycles per line, in place of the four passes over every line (input
+/// twice, weight and output) that one worker makes alone.
+/// When `output` equals `input`, a line written by one worker could be read
+/// by another that has not finished its sum, so worker 0 computes every
+/// line alone.
 ///
 /// Registers: f0, f1 sum of squares; f2, f3 input; f4 mean square plus
 /// epsilon; f5 the reciprocal square root; f6..f9 constants and
@@ -46,11 +92,25 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
-    if worker.index != 0 {
+    let lines = args.length as usize / 16;
+    let in_place = args.output == args.input;
+    if (in_place && worker.index != 0) || worker.index >= lines {
         return 0;
     }
+    let share = if in_place {
+        LineShare {
+            first: 0,
+            step: 1,
+            lines,
+        }
+    } else {
+        LineShare {
+            first: worker.index,
+            step: worker.count,
+            lines,
+        }
+    };
     let bytes = args.length as usize * 4;
-    let lines = args.length as usize / 16;
     let (input, weight, output) = (
         args.input as usize,
         args.weight as usize,
@@ -58,11 +118,13 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     );
     let mut line_buffer = LineBuffer::new();
     // SAFETY: the launcher validated the three vectors for `length`
-    // elements; the code between the PS instructions uses no floating
-    // point.
+    // elements, with `output` equal to or disjoint from `input`; this worker
+    // alone writes the lines of its share, and when `output` equals `input`
+    // the share is every line and the worker is worker 0 alone. The code
+    // between the PS instructions uses no floating point.
     unsafe {
         cache_invalidate(input, bytes);
-        cache_invalidate(weight, bytes);
+        share.maintain(weight, cache_invalidate);
 
         broadcast_ps_bits(0, 0);
         broadcast_ps_bits(0, 1);
@@ -96,7 +158,7 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
         fmul_ps::<5, 5, 8>();
 
         // output = (input r) weight, in the order of the host reference.
-        for line in 0..lines {
+        for line in share.lines() {
             let offset = line * LINE;
             load_ps(10, input + offset);
             load_ps(11, input + offset + HIGH_HALF);
@@ -109,7 +171,7 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
             store_ps(10, output + offset);
             store_ps(11, output + offset + HIGH_HALF);
         }
-        cache_writeback(output, bytes);
+        share.maintain(output, cache_writeback);
     }
     0
 }

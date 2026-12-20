@@ -17,7 +17,8 @@
 //!   (each product checked; the cycle counts calibrate the split policy);
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
-//! - RMS normalisation, including in place and an all-zero input;
+//! - RMS normalisation, with more output lines than the workers of one
+//!   shire, in place and over an all-zero input;
 //! - SwiGLU, including gates of magnitude 100, where `2^(-g log2 e)`
 //!   overflows or underflows, and in place over the gate half;
 //! - rotary embedding with the key/value cache append, for each pairing
@@ -263,6 +264,7 @@ fn main() -> Result<()> {
 
     for (name, length, range, in_place) in [
         ("rms norm 896", 896, 1.0, false),
+        ("rms norm 4864", 4864, 100.0, false),
         ("rms norm 4864, in place", 4864, 100.0, true),
         ("rms norm 64, zero input", 64, 0.0, false),
     ] {

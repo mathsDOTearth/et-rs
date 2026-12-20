@@ -88,6 +88,18 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ### Changed
 
+- **`et-llm-k-rs`**: `decode-rs` `RMS_NORM` and `ROPE_APPEND` run on every
+  worker rather than worker 0 alone, which made them about 53k and 86k
+  cycles per phase in the decoding step of Qwen2.5 0.5B on 32 shires,
+  their misses serialised on one Minion. `RMS_NORM` deals the output lines
+  to the workers, each of which computes the mean square of the whole
+  input itself in the same order, so the results are unchanged; in place
+  (`output` equal to `input`) it remains on worker 0. `ROPE_APPEND` deals
+  units that write disjoint lines: each query head, each rotated pair and
+  each unrotated dimension of each key head, and each line of each value
+  head. The arithmetic of both, and so their results, are unchanged.
+- **`et-llm-rs`**: example `decode` adds a disjoint `RMS_NORM` case of 4864
+  elements.
 - **`et-llm-k-rs`**: `decode-rs` reads the argument header on every hart.
   Odd harts return at once for every operator except `STREAM_PROBE`, as
   before; the other operators are unchanged.

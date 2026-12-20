@@ -245,9 +245,13 @@ pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`]:
 /// `output[i] = input[i] / sqrt(mean(input^2) + epsilon) * weight[i]`.
 ///
-/// Computed by worker 0 alone. The reciprocal square root is formed from
+/// When `output` is disjoint from `input`, line `l` of the output is
+/// computed by worker `l % (32 n_shires)`, and every such worker computes
+/// the mean square of the whole input itself, in the same order, so that
+/// all obtain the same factor. `output` may equal `input`; worker 0 then
+/// computes every line alone. The reciprocal square root is formed from
 /// FLOG.PS and FEXP.PS, refined by one Newton step, since FSQRT.PS and
-/// FDIV.PS trap to emulation. `output` may equal `input`.
+/// FDIV.PS trap to emulation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmsNormArgs {
@@ -290,7 +294,10 @@ const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 48);
 /// factors. Only the first `rotated_dimensions` dimensions of each head are
 /// rotated.
 ///
-/// Computed by worker 0 alone, in scalar f32 arithmetic.
+/// Computed in scalar f32 arithmetic, in units dealt to the workers in
+/// turn: each query head, each rotated pair and each unrotated dimension of
+/// each key head, and each line of each value head, in that order. The
+/// units write disjoint lines.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeAppendArgs {
