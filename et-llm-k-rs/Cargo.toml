@@ -1,6 +1,6 @@
 [package]
 name = "et-llm-k-rs"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Transformer (LLM) operator kernels for the Esperanto ET-SoC-1, in no_std Rust"
@@ -17,7 +17,7 @@ build = "build.rs"
 et-abi = { path = "../et-abi", version = "0.7.0" }
 et-k-rs = { path = "../et-k-rs", version = "0.7.0" }
 # The launch-argument structs only: no host launchers and no et-rs.
-et-llm-rs = { path = "../et-llm-rs", version = "0.4.0", default-features = false }
+et-llm-rs = { path = "../et-llm-rs", version = "0.5.0", default-features = false }
 
 # Fused scaled-dot-product attention with an online softmax: TensorFMA32 for
 # Q K^T and P V, PS vector arithmetic for the softmax. Host launcher:

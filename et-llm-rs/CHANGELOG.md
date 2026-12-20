@@ -8,6 +8,16 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+Version 0.5.0, requiring the SDK crates at 0.7.0: programs, which run a whole
+decoding step in one launch with its phases separated by a device-wide
+barrier, and the decoding step itself (`et_llm::decoder`), moved from
+`et-llama-rs`. The arguments of the existing operators are unchanged, but
+`decode-rs` gains operators 7 to 9, so it and the host crate must be of the
+same version. `DecodeLauncher::profile` and `clear_profile` now return
+`Result`.
+
 ### Added
 
 - **`et-llm-rs`**: module `decoder`, one decoding step of a Llama-family
@@ -111,6 +121,29 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `accumulate_loaded_columns`), with accumulator initialisation and
   reduction as separate functions, so that the stream probe can reuse
   them. The instruction sequence of `MATVEC_F16` is unchanged.
+
+### Performance
+
+Measured on aifoundry3 with 32 shires. The barrier costs about 800 cycles
+(about 2.6 k when values are exchanged through memory between barriers, 512
+on one shire), and a program phase about 1.3 k to 1.7 k cycles, against at
+least 58 k cycles (97 us) for a separate launch.
+
+Qwen2.5 0.5B in `et-llama-rs` (f16 weights), one program per token against
+one launch per operator (217 per token):
+
+| Schedule | Generation | Prompt | Device cycles per token |
+|---|---|---|---|
+| Launches | 21.3 tokens/s | 21.7 tokens/s | 24.2 M |
+| Program, `RMS_NORM` and `ROPE_APPEND` on worker 0 | 38.6 tokens/s | 45.4 tokens/s | 16.2 M |
+| Program, both on every worker | 45.0 tokens/s | 57.9 tokens/s | 11.4 M |
+
+In the last, the matrix-vector products take 8.87 M cycles per token (78%),
+reading about 988 MB of weights at close to the measured DRAM ceiling;
+`RMS_NORM` takes 22.8 k cycles per phase (from 53 k) and `ROPE_APPEND`
+11.9 k (from 86 k). The device executes for 97% of the wall-clock time.
+Both schedules give identical logits, and greedy decoding agrees with the
+host reference on 15 of 15 choices (largest logit difference 1e-4).
 
 ## [0.4.0] - 2026-12-19
 
@@ -330,7 +363,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...HEAD
+[0.5.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...et-llm-v0.5.0
 [0.4.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...et-llm-v0.4.0
 [0.3.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...et-llm-v0.3.0
 [0.2.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.1.0...et-llm-v0.2.0
