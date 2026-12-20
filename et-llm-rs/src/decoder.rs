@@ -24,18 +24,21 @@
 //! [`DecodeSchedule`]: as one launch each, or as the phases of a single
 //! [`DecodeProgram`](crate::decode::DecodeProgram) per token, which replaces
 //! some 200 launches of about 100 us by one launch and as many device-wide
-//! barriers. Each `MATVEC` is `MATVEC_F16` or `MATVEC_Q8_0`, according to
-//! the format of its matrix.
+//! barriers. Each `MATVEC` is `MATVEC_F16`, `MATVEC_Q8_0`, `MATVEC_Q4_K`
+//! or `MATVEC_Q6_K`, according to the format of its matrix.
 //!
 //! The placement of the weights is the caller's: [`DecoderWeights`] holds
 //! their device addresses, as [`DeviceMatrix`] values for the matrices, each
-//! f16 ([`pack_f16_matrix`]) or Q8_0 ([`pack_q8_0_matrix`]), and in f32 for
+//! f16 ([`pack_f16_matrix`]), Q8_0 ([`pack_q8_0_matrix`]), Q4_K
+//! ([`pack_q4_k_matrix`]) or Q6_K ([`pack_q6_k_matrix`]), and in f32 for
 //! the norm weights and biases. The weights are to be evicted from the
 //! device caches once after upload ([`DecodeLauncher::evict`]), since the
 //! operators read them without invalidating them.
 //!
 //! [`pack_f16_matrix`]: crate::decode::pack_f16_matrix
 //! [`pack_q8_0_matrix`]: crate::decode::pack_q8_0_matrix
+//! [`pack_q4_k_matrix`]: crate::decode::pack_q4_k_matrix
+//! [`pack_q6_k_matrix`]: crate::decode::pack_q6_k_matrix
 
 use et_soc1::transport::Transport;
 use et_soc1::{DeviceBuffer, DeviceRegion, Result};

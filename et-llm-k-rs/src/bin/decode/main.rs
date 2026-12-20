@@ -18,6 +18,8 @@
 //! | `DECODE_OPERATOR_BARRIER_PROBE` | [`barrier`] | all |
 //! | `DECODE_OPERATOR_PROGRAM` | [`program`] | all, each phase as its operator |
 //! | `DECODE_OPERATOR_MATVEC_Q8_0` | [`linear`] | as `DECODE_OPERATOR_MATVEC_F16` |
+//! | `DECODE_OPERATOR_MATVEC_Q4_K` | [`linear`], [`kquant`] | as `DECODE_OPERATOR_MATVEC_F16` |
+//! | `DECODE_OPERATOR_MATVEC_Q6_K` | [`linear`], [`kquant`] | as `DECODE_OPERATOR_MATVEC_F16` |
 //!
 //! # Workers
 //!
@@ -49,6 +51,7 @@ mod attention;
 mod barrier;
 mod elementwise;
 mod isa;
+mod kquant;
 mod linear;
 mod probe;
 mod program;
@@ -60,10 +63,10 @@ use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
     BarrierProbeArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
-    DecodeAttentionArgs, DecodeHeader, EvictArgs, MatvecArgs, ProgramArgs, RmsNormArgs,
-    RopeAppendArgs, StreamProbeArgs, SwigluArgs,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
+    EvictArgs, MatvecArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs, StreamProbeArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -190,6 +193,16 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
         DECODE_OPERATOR_MATVEC_Q8_0 => linear::matvec(
             unsafe { MatvecArgs::from_ptr(pointer) },
             linear::WeightFormat::Q8_0,
+            worker,
+        ),
+        DECODE_OPERATOR_MATVEC_Q4_K => linear::matvec(
+            unsafe { MatvecArgs::from_ptr(pointer) },
+            linear::WeightFormat::Q4_K,
+            worker,
+        ),
+        DECODE_OPERATOR_MATVEC_Q6_K => linear::matvec(
+            unsafe { MatvecArgs::from_ptr(pointer) },
+            linear::WeightFormat::Q6_K,
             worker,
         ),
         DECODE_OPERATOR_RMS_NORM => {

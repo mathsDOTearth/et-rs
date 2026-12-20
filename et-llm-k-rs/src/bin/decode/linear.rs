@@ -1,4 +1,5 @@
-//! f16 conversion and the matrix-vector products: f16 and Q8_0 weights.
+//! f16 conversion and the matrix-vector products: f16, Q8_0, Q4_K and Q6_K
+//! weights, the partial sums of the last two being those of [`crate::kquant`].
 //!
 //! # Matrix-vector product
 //!
@@ -65,7 +66,7 @@
 //!
 //! When the arguments divide the columns into more than one split (see
 //! `et_llm::abi::MatvecArgs`), item `i` is row group `i / splits` over
-//! split `i % splits`, for either weight format. The worker of a split
+//! split `i % splits`, for every weight format. The worker of a split
 //! `s > 0` publishes its partial sums, f0 and f1, to the group's workspace
 //! slot, writes the slot back to L3 and then raises the slot's flag (the
 //! launch epoch, also written back to L3). The worker of split 0 computes its own partial sums, then, for
@@ -83,11 +84,13 @@ use et_kernel::cache::{
 use et_kernel::simd::{broadcast_ps_bits, fadd_ps, fmul_ps, load_ps, store_ps};
 use et_kernel::timestamp;
 use et_llm::abi::{
-    ConvertF16Args, MatvecArgs, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES,
-    Q8_0_SCALE_EXPONENT_BIAS, matvec_partial_offset, matvec_splits,
+    ConvertF16Args, MatvecArgs, Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
+    Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS,
+    matvec_partial_offset, matvec_splits,
 };
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
+use crate::kquant::{q4_k_partial_sums, q6_k_partial_sums};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
     whole_lines,
@@ -120,6 +123,12 @@ pub enum WeightFormat {
     F16,
     /// `DECODE_OPERATOR_MATVEC_Q8_0`.
     Q8_0,
+    /// `DECODE_OPERATOR_MATVEC_Q4_K`.
+    #[allow(non_camel_case_types)]
+    Q4_K,
+    /// `DECODE_OPERATOR_MATVEC_Q6_K`.
+    #[allow(non_camel_case_types)]
+    Q6_K,
 }
 
 impl WeightFormat {
@@ -128,6 +137,8 @@ impl WeightFormat {
         match self {
             WeightFormat::F16 => 16,
             WeightFormat::Q8_0 => Q8_0_BLOCK_COLUMNS,
+            WeightFormat::Q4_K => Q4_K_BLOCK_COLUMNS,
+            WeightFormat::Q6_K => Q6_K_BLOCK_COLUMNS,
         }
     }
 
@@ -141,6 +152,16 @@ impl WeightFormat {
                 let blocks = cols / Q8_0_BLOCK_COLUMNS as usize;
                 (group * blocks + column / Q8_0_BLOCK_COLUMNS as usize)
                     * Q8_0_GROUP_BLOCK_BYTES as usize
+            }
+            WeightFormat::Q4_K => {
+                let blocks = cols / Q4_K_BLOCK_COLUMNS as usize;
+                (group * blocks + column / Q4_K_BLOCK_COLUMNS as usize)
+                    * Q4_K_GROUP_BLOCK_BYTES as usize
+            }
+            WeightFormat::Q6_K => {
+                let blocks = cols / Q6_K_BLOCK_COLUMNS as usize;
+                (group * blocks + column / Q6_K_BLOCK_COLUMNS as usize)
+                    * Q6_K_GROUP_BLOCK_BYTES as usize
             }
         }
     }
@@ -342,6 +363,12 @@ impl Product<'_> {
                     broadcast_ps_bits(Q8_0_UNBIAS_BITS, 8);
                     fmul_ps::<0, 0, 8>();
                     fmul_ps::<1, 1, 8>();
+                }
+                WeightFormat::Q4_K => {
+                    q4_k_partial_sums(weights, input, count / Q4_K_BLOCK_COLUMNS as usize)
+                }
+                WeightFormat::Q6_K => {
+                    q6_k_partial_sums(weights, input, count / Q6_K_BLOCK_COLUMNS as usize)
                 }
             }
         }

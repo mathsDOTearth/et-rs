@@ -19,6 +19,13 @@
 //!   split widths multiples of 32), from GGUF Q8_0 tensors whose rows have
 //!   subnormal scales only, the largest admitted scale, or random normal
 //!   scales of either sign, against an f64 product of the exact weights;
+//! - the Q4_K and Q6_K matrix-vector products over shapes of a
+//!   1.5B-parameter and an 8B-parameter model, with sweeps of the split
+//!   width (multiples of 256), from GGUF tensors of random quantised
+//!   values, scales and minima whose rows have subnormal factors only, the
+//!   largest admitted factor, or random normal factors of either sign,
+//!   against an f64 product of the exact weights; the Q4_K tolerance
+//!   accounts for the cancellation of `d sc q` and `dmin m`;
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
 //! - RMS normalisation, with more output lines than the workers of one
@@ -48,14 +55,16 @@
 use std::env;
 
 use et_llm::abi::{
-    DECODE_BLOCK, DecodeHeader, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, f16_matrix_bytes,
-    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
+    DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, f16_matrix_bytes, key_cache_index, matvec_splits,
+    matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
 };
 use et_llm::decode::{
     DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape, MatrixFormat,
     MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, f16_round, f32_from_f16_bits,
-    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q8_0_matrix,
-    q8_0_block_value, rope_table,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q4_k_matrix,
+    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
+    rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -213,7 +222,7 @@ fn main() -> Result<()> {
 
     let mut outcomes = vec![convert_probe(&bench)?];
 
-    use MatrixFormat::{F16, Q8_0};
+    use MatrixFormat::{F16, Q4_K, Q6_K, Q8_0};
     use MatvecSplitPolicy::{Auto, Columns, Unsplit};
     for (name, format, rows, cols, addend, policy) in [
         ("matvec 48 x 32", F16, 48, 32, Addend::None, Auto),
@@ -304,6 +313,71 @@ fn main() -> Result<()> {
         outcomes.push(matvec_case(
             &bench, name, format, rows, cols, addend, policy,
         )?);
+    }
+    // K-quant products over the shapes of a 1.5B-parameter model (1536 x
+    // 1536, 1536 x 8960, 8960 x 1536) and an 8B-parameter one (4096 x 4096).
+    for format in [Q4_K, Q6_K] {
+        for (name, rows, cols, addend, policy) in [
+            ("matvec 48 x 256", 48, 256, Addend::None, Auto),
+            (
+                "matvec 1536 x 1536, bias",
+                1536,
+                1536,
+                Addend::Separate,
+                Auto,
+            ),
+            (
+                "matvec 1536 x 8960, residual in place",
+                1536,
+                8960,
+                Addend::InPlace,
+                Auto,
+            ),
+            ("matvec 8960 x 1536", 8960, 1536, Addend::None, Auto),
+            ("matvec 4096 x 4096", 4096, 4096, Addend::Separate, Auto),
+            (
+                "matvec 48 x 768, uneven splits",
+                48,
+                768,
+                Addend::Separate,
+                Columns(512),
+            ),
+            (
+                "matvec 1024 x 8192, 2048 items, in place",
+                1024,
+                8192,
+                Addend::InPlace,
+                Columns(256),
+            ),
+        ] {
+            outcomes.push(matvec_case(
+                &bench, name, format, rows, cols, addend, policy,
+            )?);
+        }
+    }
+    // Split-width sweeps of the K-quant products; widths are multiples of
+    // 256.
+    for format in [Q4_K, Q6_K] {
+        for (rows, cols, widths) in [
+            (1536, 1536, &[0, 768, 512, 256][..]),
+            (1536, 8960, &[0, 4608, 2304, 1280, 768, 512, 256][..]),
+            (8960, 1536, &[0, 768, 512, 256][..]),
+            (4096, 4096, &[0, 2048, 1024, 512, 256][..]),
+        ] {
+            for &width in widths {
+                let policy = if width == 0 { Unsplit } else { Columns(width) };
+                let name = format!("matvec {rows} x {cols} sweep");
+                outcomes.push(matvec_case(
+                    &bench,
+                    &name,
+                    format,
+                    rows,
+                    cols,
+                    Addend::InPlace,
+                    policy,
+                )?);
+            }
+        }
     }
     // Split-width sweeps over the products of a 0.5B-parameter model; the
     // Q8_0 widths are multiples of 32.
@@ -537,17 +611,43 @@ fn matvec_reference(
     input: &[f32],
     addend: Option<&[f32]>,
 ) -> Vec<(f64, f64)> {
+    let weights: Vec<f64> = rounded_weights.iter().map(|&w| f64::from(w)).collect();
+    let magnitudes: Vec<f64> = weights.iter().map(|w| w.abs()).collect();
+    weighted_reference(
+        &weights,
+        &magnitudes,
+        input,
+        addend,
+        dense_bound(input.len()),
+    )
+}
+
+/// `(cols / 4 + 4) u`: the relative error bound of the f16 and Q8_0
+/// products' four interleaved f32 accumulations over `cols` columns.
+fn dense_bound(cols: usize) -> f64 {
+    (cols / 4 + 4) as f64 * F32_UNIT_ROUNDOFF
+}
+
+/// `W x + a` in f64 from the exact weights, and the tolerance of each row:
+/// `bound` times the sum over its terms of `magnitudes |x|` (and `|a|`).
+fn weighted_reference(
+    weights: &[f64],
+    magnitudes: &[f64],
+    input: &[f32],
+    addend: Option<&[f32]>,
+    bound: f64,
+) -> Vec<(f64, f64)> {
     let cols = input.len();
-    let bound = (cols / 4 + 4) as f64 * F32_UNIT_ROUNDOFF;
-    rounded_weights
+    weights
         .chunks_exact(cols)
+        .zip(magnitudes.chunks_exact(cols))
         .enumerate()
-        .map(|(row, weights)| {
+        .map(|(row, (weights, magnitudes))| {
             let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
-            for (&weight, &value) in weights.iter().zip(input) {
-                let term = f64::from(weight) * f64::from(value);
-                sum += term;
-                magnitude += term.abs();
+            for ((&weight, &weight_magnitude), &value) in weights.iter().zip(magnitudes).zip(input)
+            {
+                sum += weight * f64::from(value);
+                magnitude += weight_magnitude * f64::from(value).abs();
             }
             if let Some(addend) = addend {
                 sum += f64::from(addend[row]);
@@ -596,9 +696,90 @@ fn q8_0_tensor(generator: &mut XorShift, rows: u32, cols: u32) -> (Vec<u8>, Vec<
     (tensor, values)
 }
 
+/// A row-major `rows x cols` GGUF Q4_K or Q6_K tensor of random quantised
+/// values, scales and minima, with the exact f64 value of each element and
+/// the magnitude that bounds the device's rounding of its terms: for Q4_K,
+/// whose two terms are accumulated separately, `|d sc q| + |dmin m|`; for
+/// Q6_K, the magnitude of the weight.
+///
+/// The factors `d` and `dmin` of a row are chosen by its index modulo 4, as
+/// the scales of [`q8_0_tensor`]: every factor subnormal; the largest that
+/// the packing admits (`2^6 - 2^-4`) in the first super-block; random,
+/// normal and of either sign, between `2^-14` and `2^-6`.
+fn k_quant_tensor(
+    generator: &mut XorShift,
+    format: MatrixFormat,
+    rows: u32,
+    cols: u32,
+) -> (Vec<u8>, Vec<f64>, Vec<f64>) {
+    const LARGEST_ADMITTED_FACTOR: u16 = 0x53ff;
+    let block_bytes = match format {
+        MatrixFormat::Q4_K => Q4_K_BLOCK_BYTES as usize,
+        MatrixFormat::Q6_K => Q6_K_BLOCK_BYTES as usize,
+        other => unreachable!("k_quant_tensor generates no {other:?} weights"),
+    };
+    let blocks_per_row = cols / Q4_K_BLOCK_COLUMNS;
+    let elements = (rows * cols) as usize;
+    let mut tensor = Vec::with_capacity(format.matrix_bytes(rows, cols) as usize);
+    let (mut weights, mut magnitudes) =
+        (Vec::with_capacity(elements), Vec::with_capacity(elements));
+    for row in 0..rows {
+        for block_index in 0..blocks_per_row {
+            let mut factor = || {
+                let random = generator.next();
+                let sign = ((random >> 63) as u16) << 15;
+                match row % 4 {
+                    0 => sign | (random as u16 & 0x03ff),
+                    1 if block_index == 0 => LARGEST_ADMITTED_FACTOR,
+                    _ => sign | ((1 + (random >> 10) as u16 % 8) << 10) | (random as u16 & 0x03ff),
+                }
+            };
+            let (d, dmin) = (factor(), factor());
+            let mut block: Vec<u8> = (0..block_bytes)
+                .map(|_| (generator.next() >> 56) as u8)
+                .collect();
+            if format == MatrixFormat::Q4_K {
+                block[..2].copy_from_slice(&d.to_le_bytes());
+                block[2..4].copy_from_slice(&dmin.to_le_bytes());
+                let d = f64::from(f32_from_f16_bits(d));
+                let dmin = f64::from(f32_from_f16_bits(dmin));
+                for index in 0..Q4_K_BLOCK_COLUMNS as usize {
+                    let (scale, minimum) = q4_k_scale_min(&block[4..16], index / 32);
+                    let byte = block[16 + 32 * (index / 64) + index % 32];
+                    let quant = if index % 64 >= 32 {
+                        byte >> 4
+                    } else {
+                        byte & 0xf
+                    };
+                    let product = d * f64::from(scale) * f64::from(quant);
+                    let offset = dmin * f64::from(minimum);
+                    weights.push(product - offset);
+                    magnitudes.push(product.abs() + offset.abs());
+                }
+            } else {
+                block[208..210].copy_from_slice(&d.to_le_bytes());
+                let block_array: &[u8; Q6_K_BLOCK_BYTES as usize] = block
+                    .as_slice()
+                    .try_into()
+                    .expect("Q6_K super-block length");
+                let d = f64::from(f32_from_f16_bits(d));
+                for index in 0..Q4_K_BLOCK_COLUMNS as usize {
+                    let scale = f64::from(block[192 + index / 16] as i8);
+                    let quant = f64::from(i32::from(q6_k_block_quant(block_array, index)) - 32);
+                    let weight = d * scale * quant;
+                    weights.push(weight);
+                    magnitudes.push(weight.abs());
+                }
+            }
+            tensor.extend_from_slice(&block);
+        }
+    }
+    (tensor, weights, magnitudes)
+}
+
 /// A matrix-vector product with weights in `format`, against an f64
 /// reference from the exact weights: the f16-rounded values, or the values
-/// of the GGUF Q8_0 tensor given by [`q8_0_tensor`].
+/// of the GGUF tensor given by [`q8_0_tensor`] or [`k_quant_tensor`].
 fn matvec_case(
     bench: &Bench,
     name: &str,
@@ -628,17 +809,37 @@ fn matvec_case(
     }
     let (row_count, col_count) = (rows as usize, cols as usize);
     let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
-    let (packed, exact_weights) = match format {
+    let widened = |weights: Vec<f32>| -> (Vec<f64>, Vec<f64>) {
+        let exact: Vec<f64> = weights.into_iter().map(f64::from).collect();
+        let magnitudes = exact.iter().map(|w| w.abs()).collect();
+        (exact, magnitudes)
+    };
+    // The accumulation chains of the K-quant products: within a sub-block
+    // or scale group, across the groups of a super-block, then across the
+    // super-blocks; those of the f16 and Q8_0 products as for
+    // `matvec_reference`.
+    let (packed, (exact_weights, magnitudes), bound) = match format {
         MatrixFormat::F16 => {
             let weights = generator.vector(row_count * col_count, 0.5);
             let packed = bench.dev.upload(&pack_f16_matrix(rows, cols, &weights)?)?;
             let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
-            (packed.addr(), rounded)
+            (packed.addr(), widened(rounded), dense_bound(col_count))
         }
         MatrixFormat::Q8_0 => {
             let (tensor, values) = q8_0_tensor(&mut generator, rows, cols);
             let packed = bench.dev.upload(&pack_q8_0_matrix(rows, cols, &tensor)?)?;
-            (packed.addr(), values)
+            (packed.addr(), widened(values), dense_bound(col_count))
+        }
+        MatrixFormat::Q4_K | MatrixFormat::Q6_K => {
+            let (tensor, weights, magnitudes) = k_quant_tensor(&mut generator, format, rows, cols);
+            let packed = if format == MatrixFormat::Q4_K {
+                pack_q4_k_matrix(rows, cols, &tensor)?
+            } else {
+                pack_q6_k_matrix(rows, cols, &tensor)?
+            };
+            let packed = bench.dev.upload(&packed)?;
+            let bound = (col_count / Q4_K_BLOCK_COLUMNS as usize + 64) as f64 * F32_UNIT_ROUNDOFF;
+            (packed.addr(), (weights, magnitudes), bound)
         }
         other => unreachable!("matvec_case generates no {other:?} weights"),
     };
@@ -672,10 +873,12 @@ fn matvec_case(
     )?;
     let device = bench.dev.download(&output)?;
 
-    let reference = matvec_reference(
+    let reference = weighted_reference(
         &exact_weights,
+        &magnitudes,
         &input_host,
         addend_address.map(|_| addend_host.as_slice()),
+        bound,
     );
     let mut check = Check::new(name);
     for (row, (&(expected, tolerance), &value)) in reference.iter().zip(&device).enumerate() {

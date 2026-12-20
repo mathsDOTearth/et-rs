@@ -8,6 +8,40 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Added
+
+- **`et-llm-k-rs`**: `DECODE_OPERATOR_MATVEC_Q4_K` (code 11) and
+  `DECODE_OPERATOR_MATVEC_Q6_K` (code 12) in `decode-rs`: the
+  matrix-vector products of GGUF Q4_K and Q6_K matrices, with the addend,
+  column splits (multiples of 256) and program phases of `MATVEC_F16`. The
+  partial sums, in the new module `kquant`, follow the factorisation of
+  llama.cpp: per row, `d sum sc A - dmin sum m X` for Q4_K and `d sum sc A`
+  for Q6_K, with `A` the sum of the quantised values times the inputs over
+  a sub-block or scale group and `X` that of the inputs. Values, scales and
+  minima are extracted by shifts and converted exactly by FCVT.PS.PW; the
+  loads run one 64-byte entry ahead, as in the Q8_0 product.
+- **`et-llm-rs`**: the ABI of the two products (`DECODE_OPERATOR_MATVEC_Q4_K`,
+  `DECODE_OPERATOR_MATVEC_Q6_K`, `q4_k_matrix_bytes`, `q6_k_matrix_bytes`
+  and the layout functions `q4_k_quant_byte_offset`,
+  `q4_k_chunk_word_offset`, `q6_k_scale_byte_offset`,
+  `q6_k_quant_word_offset` and `q6_k_factor_byte_offset`); the packing
+  functions `pack_q4_k_matrix` and `pack_q6_k_matrix`, which keep the
+  stored size (0.5625 and 0.8203125 bytes per weight) and bias the f16
+  factors by `2^10` so that subnormal factors are converted exactly; the
+  reference functions `q4_k_scale_min`, `q4_k_block_value`,
+  `q6_k_block_quant` and `q6_k_block_value`; `MatrixFormat::Q4_K` and
+  `Q6_K`, `DecodeOperator::MatvecQ4_K` and `MatvecQ6_K`, and
+  `DeviceMatrix::q4_k` and `q6_k`.
+- **`et-llm-rs`**: Q4_K and Q6_K cases and split-width sweeps in the
+  `decode` example, over the shapes of 1.5B-parameter and 8B-parameter
+  models.
+
+### Changed
+
+- **`et-llm-rs`**: `DECODE_OPERATORS` is 13, so `PROGRAM_RECORD_BYTES`
+  grows accordingly; `decode-rs` and the host crate must be of the same
+  version.
+
 ## [0.6.0] - 2026-12-20
 
 Version 0.6.0, requiring the SDK crates at 0.7.0: the Q8_0 matrix-vector

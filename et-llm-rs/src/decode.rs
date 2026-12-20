@@ -1,5 +1,5 @@
 //! Host side of the single-token decoding operators of the `decode-rs`
-//! kernel image (crate `et-llm-k-rs`): f16 and Q8_0 weight preparation,
+//! kernel image (crate `et-llm-k-rs`): f16 and quantised weight preparation,
 //! the rotary table, validating argument builders and a launcher.
 //!
 //! The operators, their argument structs and the memory layouts they share
@@ -43,10 +43,11 @@
 //!
 //! # Weight formats
 //!
-//! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or Q8_0, packed
-//! from the bytes of a GGUF Q8_0 tensor by [`pack_q8_0_matrix`] at 1.0625
-//! bytes per weight; a [`DeviceMatrix`] names its address and
-//! [`MatrixFormat`], which selects the operator.
+//! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
+//! packed from the bytes of a GGUF tensor: Q8_0 by [`pack_q8_0_matrix`] at
+//! 1.0625 bytes per weight, Q6_K by [`pack_q6_k_matrix`] at 0.8203125 and
+//! Q4_K by [`pack_q4_k_matrix`] at 0.5625. A [`DeviceMatrix`] names its
+//! address and [`MatrixFormat`], which selects the operator.
 //!
 //! # Example
 //!
@@ -86,15 +87,19 @@ use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
     ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
-    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecArgs,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
+    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
     Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs,
     decode_attention_workspace_bytes, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
     matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
-    program_record_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
+    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
+    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
 };
 use crate::attention::next_launch_epoch;
 
@@ -291,27 +296,262 @@ pub fn pack_q8_0_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> 
 }
 
 /// The f16 pattern of `2^Q8_0_SCALE_EXPONENT_BIAS` times the f16 scale
-/// `scale`, or `None` when the product is not finite in f16. The product of
-/// a finite f16 and `2^10` is exact when finite, and normal unless zero,
-/// since the least subnormal is `2^-24`.
+/// `scale`, or `None` when the product is not finite in f16.
 fn biased_q8_0_scale(scale: u16) -> Option<u16> {
-    let value = f32_from_f16_bits(scale);
+    biased_f16_factor(scale, Q8_0_SCALE_EXPONENT_BIAS)
+}
+
+/// The f16 pattern of `2^exponent_bias` times the f16 factor `factor`, or
+/// `None` when the product is not finite in f16. The product of a finite
+/// f16 and `2^10` is exact when finite, and normal unless zero, since the
+/// least subnormal is `2^-24`.
+fn biased_f16_factor(factor: u16, exponent_bias: u32) -> Option<u16> {
+    let value = f32_from_f16_bits(factor);
     if !value.is_finite() {
         return None;
     }
-    let biased = value * 2.0_f32.powi(Q8_0_SCALE_EXPONENT_BIAS as i32);
+    let biased = value * 2.0_f32.powi(exponent_bias as i32);
     let bits = f16_bits_from_f32(biased);
     (f32_from_f16_bits(bits) == biased).then_some(bits)
 }
 
 pub(crate) fn check_q8_0_columns(name: &str, value: u32) -> Result<()> {
-    if value == 0 || !value.is_multiple_of(Q8_0_BLOCK_COLUMNS) {
+    check_block_columns("Q8_0", Q8_0_BLOCK_COLUMNS, name, value)
+}
+
+/// Checks that `value` is a nonzero multiple of `granularity`, the block
+/// length of format `format`.
+fn check_block_columns(format: &str, granularity: u32, name: &str, value: u32) -> Result<()> {
+    if value == 0 || !value.is_multiple_of(granularity) {
         return Err(limit(format!(
-            "{name} ({value}) of a Q8_0 matrix must be a nonzero multiple of \
-             {Q8_0_BLOCK_COLUMNS}"
+            "{name} ({value}) of a {format} matrix must be a nonzero multiple of {granularity}"
         )));
     }
     Ok(())
+}
+
+/// Checks the shape of a k-quant tensor of `bytes` bytes, `expected` being
+/// its size in GGUF and `granularity` its super-block length.
+fn check_k_quant_tensor(
+    format: &str,
+    granularity: u32,
+    (rows, cols): (u32, u32),
+    bytes: usize,
+    expected: u64,
+) -> Result<()> {
+    check_whole_lines("rows", rows)?;
+    check_block_columns(format, granularity, "cols", cols)?;
+    if bytes as u64 != expected {
+        return Err(limit(format!(
+            "a {rows} x {cols} {format} matrix has {expected} bytes, not {bytes}"
+        )));
+    }
+    Ok(())
+}
+
+/// The biased f16 pattern of factor `name`, `factor`, of row `row` and
+/// super-block `block` of a matrix in format `format`, or an error naming
+/// the factor when it cannot be biased.
+fn biased_k_quant_factor(
+    format: &str,
+    name: &str,
+    factor: u16,
+    exponent_bias: u32,
+    row: u32,
+    block: u32,
+) -> Result<u16> {
+    biased_f16_factor(factor, exponent_bias).ok_or_else(|| {
+        limit(format!(
+            "the {format} factor {name} = {} of row {row}, super-block {block} cannot be \
+             biased by 2^{exponent_bias} within the f16 range",
+            f32_from_f16_bits(factor)
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Q4_K
+// ---------------------------------------------------------------------------
+
+/// The 6-bit scale and minimum of sub-block `sub_block` (below 8) of a GGUF
+/// Q4_K super-block, unpacked from its 12 bytes `scales` (llama.cpp
+/// `get_scale_min_k4`).
+pub fn q4_k_scale_min(scales: &[u8], sub_block: usize) -> (u8, u8) {
+    let j = sub_block;
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        (
+            (scales[j + 4] & 0xf) | ((scales[j - 4] >> 6) << 4),
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+        )
+    }
+}
+
+/// The value of element `index` (below 256) of the GGUF Q4_K super-block
+/// `block`, evaluated in f32 as llama.cpp `dequantize_row_q4_K` evaluates
+/// it: `(d sc) q - dmin m`.
+pub fn q4_k_block_value(block: &[u8; Q4_K_BLOCK_BYTES as usize], index: usize) -> f32 {
+    let d = f32_from_f16_bits(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f32_from_f16_bits(u16::from_le_bytes([block[2], block[3]]));
+    let (scale, minimum) = q4_k_scale_min(&block[4..16], index / 32);
+    let chunk = index / 64;
+    let high = index % 64 >= 32;
+    let byte = block[16 + 32 * chunk + index % 32];
+    let quant = if high { byte >> 4 } else { byte & 0xf };
+    d * f32::from(scale) * f32::from(quant) - dmin * f32::from(minimum)
+}
+
+/// Packs the bytes of a row-major `rows x cols` GGUF Q4_K tensor (each row
+/// `cols / 256` super-blocks of [`Q4_K_BLOCK_BYTES`] bytes) into the device
+/// layout of [`DECODE_OPERATOR_MATVEC_Q4_K`] (see [`q4_k_quant_byte_offset`]
+/// and [`q4_k_chunk_word_offset`]). The result has [`q4_k_matrix_bytes`]
+/// bytes, as the input does. The factors `d` and `-dmin` are stored
+/// multiplied by `2^`[`Q4_K_FACTOR_EXPONENT_BIAS`], exactly.
+///
+/// # Errors
+/// [`Error::Limit`] when `rows` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
+/// [`Q4_K_BLOCK_COLUMNS`], `tensor` does not have `q4_k_matrix_bytes(rows,
+/// cols)` bytes, or a factor is infinite, NaN or too large to be biased
+/// within the f16 range (`2^6` or more).
+pub fn pack_q4_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
+    let bytes = q4_k_matrix_bytes(rows, cols);
+    check_k_quant_tensor(
+        "Q4_K",
+        Q4_K_BLOCK_COLUMNS,
+        (rows, cols),
+        tensor.len(),
+        bytes,
+    )?;
+    let blocks_per_row = (cols / Q4_K_BLOCK_COLUMNS) as usize;
+    let block_bytes = Q4_K_BLOCK_BYTES as usize;
+    let bias = Q4_K_FACTOR_EXPONENT_BIAS;
+    let mut packed = vec![0_u8; bytes as usize];
+    for (row, row_bytes) in tensor
+        .chunks_exact(blocks_per_row * block_bytes)
+        .enumerate()
+    {
+        let row = row as u32;
+        for (block, block_bytes) in row_bytes.chunks_exact(block_bytes).enumerate() {
+            let block = block as u32;
+            let d = u16::from_le_bytes([block_bytes[0], block_bytes[1]]);
+            let dmin = u16::from_le_bytes([block_bytes[2], block_bytes[3]]);
+            let d = biased_k_quant_factor("Q4_K", "d", d, bias, row, block)?;
+            let negated_dmin =
+                biased_k_quant_factor("Q4_K", "dmin", dmin ^ 0x8000, bias, row, block)?;
+            let factors = u32::from(d) | u32::from(negated_dmin) << 16;
+            let scales = &block_bytes[4..16];
+            for chunk in 0..4_u32 {
+                let (scale_low, minimum_low) = q4_k_scale_min(scales, 2 * chunk as usize);
+                let (scale_high, minimum_high) = q4_k_scale_min(scales, 2 * chunk as usize + 1);
+                let word = u32::from(scale_low)
+                    | u32::from(scale_high) << 6
+                    | u32::from(minimum_low) << 12
+                    | u32::from(minimum_high) << 18
+                    | ((factors >> (8 * chunk)) & 0xff) << 24;
+                let offset = q4_k_chunk_word_offset(row, block, chunk, cols) as usize;
+                packed[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            for (quant_byte, &quants) in block_bytes[16..].iter().enumerate() {
+                packed[q4_k_quant_byte_offset(row, block, quant_byte as u32, cols) as usize] =
+                    quants;
+            }
+        }
+    }
+    Ok(packed)
+}
+
+// ---------------------------------------------------------------------------
+// Q6_K
+// ---------------------------------------------------------------------------
+
+/// The 6-bit value `q` (below 64) of element `index` (below 256) of the GGUF
+/// Q6_K super-block `block`, whose weight is `d sc (q - 32)`.
+pub fn q6_k_block_quant(block: &[u8; Q6_K_BLOCK_BYTES as usize], index: usize) -> u8 {
+    let half = index / 128;
+    let quarter = index % 128 / 32;
+    let lane = index % 32;
+    let low_byte = block[64 * half + 32 * (quarter % 2) + lane];
+    let low = if quarter < 2 {
+        low_byte & 0xf
+    } else {
+        low_byte >> 4
+    };
+    let high = (block[128 + 32 * half + lane] >> (2 * quarter)) & 3;
+    low | high << 4
+}
+
+/// The value of element `index` (below 256) of the GGUF Q6_K super-block
+/// `block`, evaluated in f32 as llama.cpp `dequantize_row_q6_K` evaluates
+/// it: `(d sc) (q - 32)`.
+pub fn q6_k_block_value(block: &[u8; Q6_K_BLOCK_BYTES as usize], index: usize) -> f32 {
+    let d = f32_from_f16_bits(u16::from_le_bytes([block[208], block[209]]));
+    let scale = block[192 + index / 16] as i8;
+    let quant = i32::from(q6_k_block_quant(block, index)) - 32;
+    d * f32::from(scale) * quant as f32
+}
+
+/// Packs the bytes of a row-major `rows x cols` GGUF Q6_K tensor (each row
+/// `cols / 256` super-blocks of [`Q6_K_BLOCK_BYTES`] bytes) into the device
+/// layout of [`DECODE_OPERATOR_MATVEC_Q6_K`] (see [`q6_k_scale_byte_offset`],
+/// [`q6_k_quant_word_offset`] and [`q6_k_factor_byte_offset`]). The result
+/// has [`q6_k_matrix_bytes`] bytes, as the input does. The factor `d` is
+/// stored multiplied by `2^`[`Q6_K_FACTOR_EXPONENT_BIAS`], exactly.
+///
+/// # Errors
+/// [`Error::Limit`] when `rows` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
+/// [`Q6_K_BLOCK_COLUMNS`], `tensor` does not have `q6_k_matrix_bytes(rows,
+/// cols)` bytes, or a factor is infinite, NaN or too large to be biased
+/// within the f16 range (`2^6` or more).
+pub fn pack_q6_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
+    let bytes = q6_k_matrix_bytes(rows, cols);
+    check_k_quant_tensor(
+        "Q6_K",
+        Q6_K_BLOCK_COLUMNS,
+        (rows, cols),
+        tensor.len(),
+        bytes,
+    )?;
+    let blocks_per_row = (cols / Q6_K_BLOCK_COLUMNS) as usize;
+    let block_bytes = Q6_K_BLOCK_BYTES as usize;
+    let mut packed = vec![0_u8; bytes as usize];
+    for (row, row_bytes) in tensor
+        .chunks_exact(blocks_per_row * block_bytes)
+        .enumerate()
+    {
+        let row = row as u32;
+        for (block, block_bytes) in row_bytes.chunks_exact(block_bytes).enumerate() {
+            let block = block as u32;
+            let super_block: &[u8; Q6_K_BLOCK_BYTES as usize] =
+                block_bytes.try_into().expect("chunks of the block size");
+            let d = u16::from_le_bytes([block_bytes[208], block_bytes[209]]);
+            let d = biased_k_quant_factor("Q6_K", "d", d, Q6_K_FACTOR_EXPONENT_BIAS, row, block)?;
+            let offset = q6_k_factor_byte_offset(row, block, cols) as usize;
+            packed[offset..offset + 2].copy_from_slice(&d.to_le_bytes());
+            for group in 0..16_u32 {
+                let offset = q6_k_scale_byte_offset(row, block, group, cols) as usize;
+                packed[offset] = block_bytes[192 + group as usize];
+                // Each value as a 6-bit two's complement field of q - 32,
+                // which is q with its top bit inverted.
+                let field = |within: u32| {
+                    u32::from(q6_k_block_quant(super_block, (16 * group + within) as usize) ^ 32)
+                };
+                let last = field(15);
+                for word_index in 0..3_u32 {
+                    let mut word = ((last >> (2 * word_index)) & 3) << 30;
+                    for position in 0..5 {
+                        word |= field(5 * word_index + position) << (6 * position);
+                    }
+                    let offset =
+                        q6_k_quant_word_offset(row, block, group, word_index, cols) as usize;
+                    packed[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(packed)
 }
 
 /// Storage format of the weights of a matrix-vector product. Further formats
@@ -325,6 +565,14 @@ pub enum MatrixFormat {
     /// GGUF Q8_0, packed by [`pack_q8_0_matrix`];
     /// [`DECODE_OPERATOR_MATVEC_Q8_0`].
     Q8_0,
+    /// GGUF Q4_K, packed by [`pack_q4_k_matrix`];
+    /// [`DECODE_OPERATOR_MATVEC_Q4_K`].
+    #[allow(non_camel_case_types)]
+    Q4_K,
+    /// GGUF Q6_K, packed by [`pack_q6_k_matrix`];
+    /// [`DECODE_OPERATOR_MATVEC_Q6_K`].
+    #[allow(non_camel_case_types)]
+    Q6_K,
 }
 
 impl MatrixFormat {
@@ -333,6 +581,8 @@ impl MatrixFormat {
         match self {
             MatrixFormat::F16 => DecodeOperator::MatvecF16,
             MatrixFormat::Q8_0 => DecodeOperator::MatvecQ8_0,
+            MatrixFormat::Q4_K => DecodeOperator::MatvecQ4_K,
+            MatrixFormat::Q6_K => DecodeOperator::MatvecQ6_K,
         }
     }
 
@@ -342,16 +592,21 @@ impl MatrixFormat {
         match code {
             DECODE_OPERATOR_MATVEC_F16 => Some(MatrixFormat::F16),
             DECODE_OPERATOR_MATVEC_Q8_0 => Some(MatrixFormat::Q8_0),
+            DECODE_OPERATOR_MATVEC_Q4_K => Some(MatrixFormat::Q4_K),
+            DECODE_OPERATOR_MATVEC_Q6_K => Some(MatrixFormat::Q6_K),
             _ => None,
         }
     }
 
     /// Granularity of the columns of a matrix, and of its column splits:
-    /// [`DECODE_BLOCK`] or [`Q8_0_BLOCK_COLUMNS`].
+    /// [`DECODE_BLOCK`], [`Q8_0_BLOCK_COLUMNS`], [`Q4_K_BLOCK_COLUMNS`] or
+    /// [`Q6_K_BLOCK_COLUMNS`].
     pub const fn columns_granularity(self) -> u32 {
         match self {
             MatrixFormat::F16 => DECODE_BLOCK,
             MatrixFormat::Q8_0 => Q8_0_BLOCK_COLUMNS,
+            MatrixFormat::Q4_K => Q4_K_BLOCK_COLUMNS,
+            MatrixFormat::Q6_K => Q6_K_BLOCK_COLUMNS,
         }
     }
 
@@ -360,6 +615,8 @@ impl MatrixFormat {
         match self {
             MatrixFormat::F16 => f16_matrix_bytes(rows, cols),
             MatrixFormat::Q8_0 => q8_0_matrix_bytes(rows, cols),
+            MatrixFormat::Q4_K => q4_k_matrix_bytes(rows, cols),
+            MatrixFormat::Q6_K => q6_k_matrix_bytes(rows, cols),
         }
     }
 
@@ -368,6 +625,8 @@ impl MatrixFormat {
         match self {
             MatrixFormat::F16 => check_whole_lines(name, cols),
             MatrixFormat::Q8_0 => check_q8_0_columns(name, cols),
+            MatrixFormat::Q4_K => check_block_columns("Q4_K", Q4_K_BLOCK_COLUMNS, name, cols),
+            MatrixFormat::Q6_K => check_block_columns("Q6_K", Q6_K_BLOCK_COLUMNS, name, cols),
         }
     }
 
@@ -375,8 +634,8 @@ impl MatrixFormat {
     /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for
     /// an unsplit product. As [`matvec_split_columns`], with splits of
     /// whole column blocks of [`columns_granularity`](Self::columns_granularity)
-    /// columns (16 in f16, 32 in Q8_0) and the same combining cost in
-    /// columns.
+    /// columns (16 in f16, 32 in Q8_0, 256 in Q4_K and Q6_K) and the same
+    /// combining cost in columns.
     pub fn split_columns(self, rows: u32, cols: u32, n_shires: u32) -> u32 {
         split_columns_in_blocks(self.columns_granularity(), rows, cols, n_shires)
     }
@@ -405,6 +664,22 @@ impl DeviceMatrix {
         Self {
             address,
             format: MatrixFormat::Q8_0,
+        }
+    }
+
+    /// A Q4_K matrix at `address`.
+    pub const fn q4_k(address: u64) -> Self {
+        Self {
+            address,
+            format: MatrixFormat::Q4_K,
+        }
+    }
+
+    /// A Q6_K matrix at `address`.
+    pub const fn q6_k(address: u64) -> Self {
+        Self {
+            address,
+            format: MatrixFormat::Q6_K,
         }
     }
 
@@ -915,9 +1190,9 @@ pub enum MatvecSplitPolicy {
     /// No split: one worker per row group, as in et-llm 0.3.
     Unsplit,
     /// Splits of this many columns (a nonzero multiple of the granularity
-    /// of every format in use: [`DECODE_BLOCK`] for f16 and
-    /// [`Q8_0_BLOCK_COLUMNS`] for Q8_0); products of no more columns are
-    /// unsplit.
+    /// of every format in use: [`DECODE_BLOCK`] for f16,
+    /// [`Q8_0_BLOCK_COLUMNS`] for Q8_0 and 256 for Q4_K and Q6_K); products
+    /// of no more columns are unsplit.
     Columns(u32),
 }
 
@@ -1283,6 +1558,10 @@ pub enum DecodeOperator {
     BarrierProbe,
     Program,
     MatvecQ8_0,
+    #[allow(non_camel_case_types)]
+    MatvecQ4_K,
+    #[allow(non_camel_case_types)]
+    MatvecQ6_K,
 }
 
 impl DecodeOperator {
@@ -1299,6 +1578,8 @@ impl DecodeOperator {
         DecodeOperator::BarrierProbe,
         DecodeOperator::Program,
         DecodeOperator::MatvecQ8_0,
+        DecodeOperator::MatvecQ4_K,
+        DecodeOperator::MatvecQ6_K,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -1315,6 +1596,8 @@ impl DecodeOperator {
             DecodeOperator::BarrierProbe => DECODE_OPERATOR_BARRIER_PROBE,
             DecodeOperator::Program => DECODE_OPERATOR_PROGRAM,
             DecodeOperator::MatvecQ8_0 => DECODE_OPERATOR_MATVEC_Q8_0,
+            DecodeOperator::MatvecQ4_K => DECODE_OPERATOR_MATVEC_Q4_K,
+            DecodeOperator::MatvecQ6_K => DECODE_OPERATOR_MATVEC_Q6_K,
         }
     }
 
@@ -1332,6 +1615,8 @@ impl DecodeOperator {
             DecodeOperator::BarrierProbe => "BARRIER_PROBE",
             DecodeOperator::Program => "PROGRAM",
             DecodeOperator::MatvecQ8_0 => "MATVEC_Q8_0",
+            DecodeOperator::MatvecQ4_K => "MATVEC_Q4_K",
+            DecodeOperator::MatvecQ6_K => "MATVEC_Q6_K",
         }
     }
 
@@ -2464,6 +2749,274 @@ mod tests {
         assert!(pack_q8_0_matrix(16, 64, &vec![0; bytes]).is_ok());
     }
 
+    /// A deterministic sequence of pseudo-random bytes (a 64-bit linear
+    /// congruential generator, high bits).
+    fn pseudo_random_bytes(seed: u64, count: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// A GGUF tensor of `rows x cols / 256` super-blocks of `block_bytes`
+    /// pseudo-random bytes, with each f16 factor at the offsets `factors`
+    /// replaced by `factor(row, block, index)`.
+    fn k_quant_tensor(
+        rows: u32,
+        cols: u32,
+        block_bytes: usize,
+        factors: &[usize],
+        factor: impl Fn(u32, u32, usize) -> u16,
+    ) -> Vec<u8> {
+        let blocks = cols / 256;
+        let mut tensor = pseudo_random_bytes(
+            u64::from(rows) << 32 | u64::from(cols),
+            (rows * blocks) as usize * block_bytes,
+        );
+        for row in 0..rows {
+            for block in 0..blocks {
+                let start = (row * blocks + block) as usize * block_bytes;
+                for (index, &offset) in factors.iter().enumerate() {
+                    let bits = factor(row, block, index).to_le_bytes();
+                    tensor[start + offset..start + offset + 2].copy_from_slice(&bits);
+                }
+            }
+        }
+        tensor
+    }
+
+    /// llama.cpp `dequantize_row_q4_K` for one super-block, in its loop order.
+    fn dequantise_q4_k_block(block: &[u8; Q4_K_BLOCK_BYTES as usize]) -> Vec<f32> {
+        let d = f32_from_f16_bits(u16::from_le_bytes([block[0], block[1]]));
+        let min = f32_from_f16_bits(u16::from_le_bytes([block[2], block[3]]));
+        let (scales, quants) = (&block[4..16], &block[16..]);
+        let mut values = Vec::with_capacity(256);
+        for chunk in 0..4 {
+            let q = &quants[32 * chunk..32 * chunk + 32];
+            let (sc, m) = q4_k_scale_min(scales, 2 * chunk);
+            let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
+            let (sc, m) = q4_k_scale_min(scales, 2 * chunk + 1);
+            let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
+            values.extend(q.iter().map(|&byte| d1 * f32::from(byte & 0xf) - m1));
+            values.extend(q.iter().map(|&byte| d2 * f32::from(byte >> 4) - m2));
+        }
+        values
+    }
+
+    /// llama.cpp `dequantize_row_q6_K` for one super-block, in its loop order.
+    fn dequantise_q6_k_block(block: &[u8; Q6_K_BLOCK_BYTES as usize]) -> Vec<f32> {
+        let d = f32_from_f16_bits(u16::from_le_bytes([block[208], block[209]]));
+        let mut values = vec![0.0_f32; 256];
+        for half in 0..2 {
+            let ql = &block[64 * half..];
+            let qh = &block[128 + 32 * half..];
+            let sc = &block[192 + 8 * half..];
+            let y = &mut values[128 * half..];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[l] & 0xf) | ((qh[l] & 3) << 4)) as i8 - 32;
+                let q2 = ((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
+                let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
+                y[l] = d * f32::from(sc[is] as i8) * f32::from(q1);
+                y[l + 32] = d * f32::from(sc[is + 2] as i8) * f32::from(q2);
+                y[l + 64] = d * f32::from(sc[is + 4] as i8) * f32::from(q3);
+                y[l + 96] = d * f32::from(sc[is + 6] as i8) * f32::from(q4);
+            }
+        }
+        values
+    }
+
+    fn read_word(bytes: &[u8], offset: u64) -> u32 {
+        let offset = offset as usize;
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// Small normal f16 factors of both signs, and zero.
+    fn k_quant_factor(row: u32, block: u32, index: usize) -> u16 {
+        match (row + block + index as u32) % 5 {
+            0 => 0x0000,
+            1 => 0x0001,
+            2 => 0x8000 | (0x1800 + row as u16),
+            _ => 0x2000 + (7 * row + 3 * block + index as u32) as u16,
+        }
+    }
+
+    #[test]
+    fn q4_k_packing_reproduces_the_reference_values() {
+        let (rows, cols) = (32_u32, 512_u32);
+        let tensor = k_quant_tensor(rows, cols, 144, &[0, 2], k_quant_factor);
+        let packed = pack_q4_k_matrix(rows, cols, &tensor).unwrap();
+        assert_eq!(packed.len() as u64, q4_k_matrix_bytes(rows, cols));
+        let bias = f64::from(1_u32 << Q4_K_FACTOR_EXPONENT_BIAS);
+        for row in 0..rows {
+            for block in 0..cols / 256 {
+                let start = (row * cols / 256 + block) as usize * 144;
+                let gguf: &[u8; 144] = tensor[start..start + 144].try_into().unwrap();
+                let reference = dequantise_q4_k_block(gguf);
+                // The kernel's view: the factor word assembled from byte c
+                // of each chunk word, then 6-bit fields per chunk.
+                let chunk_words: Vec<u32> = (0..4)
+                    .map(|chunk| {
+                        read_word(&packed, q4_k_chunk_word_offset(row, block, chunk, cols))
+                    })
+                    .collect();
+                let factors = chunk_words
+                    .iter()
+                    .enumerate()
+                    .fold(0_u32, |word, (chunk, &s)| word | (s >> 24) << (8 * chunk));
+                let d = f64::from(f32_from_f16_bits(factors as u16));
+                let negated_dmin = f64::from(f32_from_f16_bits((factors >> 16) as u16));
+                for (index, &expected) in reference.iter().enumerate() {
+                    assert_eq!(q4_k_block_value(gguf, index), expected);
+                    let (chunk, high) = (index / 64, index % 64 >= 32);
+                    let s = chunk_words[chunk];
+                    let field = |shift: u32| f64::from((s >> shift) & 63);
+                    let (scale, minimum) = if high {
+                        (field(6), field(18))
+                    } else {
+                        (field(0), field(12))
+                    };
+                    let byte = packed[q4_k_quant_byte_offset(
+                        row,
+                        block,
+                        (32 * chunk + index % 32) as u32,
+                        cols,
+                    ) as usize];
+                    let quant = f64::from(if high { byte >> 4 } else { byte & 0xf });
+                    let device = (d * scale * quant + negated_dmin * minimum) / bias;
+                    // Exact in f64; the reference rounds once or twice in f32.
+                    let tolerance = f64::from(expected.abs()) * 1.0e-6 + 1.0e-30;
+                    assert!(
+                        (device - f64::from(expected)).abs() <= tolerance,
+                        "({row}, {block}, {index}): {device} against {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q6_k_packing_reproduces_the_reference_values() {
+        let (rows, cols) = (32_u32, 512_u32);
+        let tensor = k_quant_tensor(rows, cols, 210, &[208], k_quant_factor);
+        let packed = pack_q6_k_matrix(rows, cols, &tensor).unwrap();
+        assert_eq!(packed.len() as u64, q6_k_matrix_bytes(rows, cols));
+        let bias = f64::from(1_u32 << Q6_K_FACTOR_EXPONENT_BIAS);
+        for row in 0..rows {
+            for block in 0..cols / 256 {
+                let start = (row * cols / 256 + block) as usize * 210;
+                let gguf: &[u8; 210] = tensor[start..start + 210].try_into().unwrap();
+                let reference = dequantise_q6_k_block(gguf);
+                let offset = q6_k_factor_byte_offset(row, block, cols) as usize;
+                let d = f64::from(f32_from_f16_bits(u16::from_le_bytes([
+                    packed[offset],
+                    packed[offset + 1],
+                ])));
+                for group in 0..16 {
+                    let scale = packed[q6_k_scale_byte_offset(row, block, group, cols) as usize];
+                    let words: Vec<u32> = (0..3)
+                        .map(|word| {
+                            read_word(
+                                &packed,
+                                q6_k_quant_word_offset(row, block, group, word, cols),
+                            )
+                        })
+                        .collect();
+                    // The kernel's extraction: shifts with sign extension.
+                    let mut values: Vec<i32> = (0..15)
+                        .map(|within| {
+                            let word = words[within / 5] as i32;
+                            (word << (26 - 6 * (within % 5))) >> 26
+                        })
+                        .collect();
+                    values.push(
+                        (words[0] >> 30) as i32
+                            | ((words[1] >> 30) as i32) << 2
+                            | ((words[2] as i32) >> 30) << 4,
+                    );
+                    for (within, &value) in values.iter().enumerate() {
+                        let index = 16 * group as usize + within;
+                        let expected = reference[index];
+                        assert_eq!(q6_k_block_value(gguf, index), expected);
+                        assert_eq!(value, i32::from(q6_k_block_quant(gguf, index)) - 32);
+                        let device = d * f64::from(scale as i8) * f64::from(value) / bias;
+                        let tolerance = f64::from(expected.abs()) * 1.0e-6 + 1.0e-30;
+                        assert!(
+                            (device - f64::from(expected)).abs() <= tolerance,
+                            "({row}, {block}, {index}): {device} against {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn k_quant_packing_biases_the_factors_and_rejects_large_ones() {
+        let q4_k_factors = |d: u16, dmin: u16| {
+            let tensor = k_quant_tensor(
+                16,
+                256,
+                144,
+                &[0, 2],
+                |_, _, index| {
+                    if index == 0 { d } else { dmin }
+                },
+            );
+            pack_q4_k_matrix(16, 256, &tensor).map(|packed| {
+                (0..4).fold(0_u32, |word, chunk| {
+                    word | (read_word(&packed, q4_k_chunk_word_offset(0, 0, chunk, 256)) >> 24)
+                        << (8 * chunk)
+                })
+            })
+        };
+        // d is stored biased, dmin negated and biased.
+        assert_eq!(q4_k_factors(0x0001, 0x0001).unwrap(), 0x8400_0400);
+        assert_eq!(q4_k_factors(0x3c00, 0x0000).unwrap(), 0x8000_6400);
+        assert_eq!(q4_k_factors(0x53ff, 0x8400).unwrap(), 0x2c00_7bff);
+        assert!(is_limit(q4_k_factors(0x5400, 0)));
+        assert!(is_limit(q4_k_factors(0, 0xd400)));
+        assert!(is_limit(q4_k_factors(0x7e00, 0)));
+        let q6_k_factor = |d: u16| {
+            let tensor = k_quant_tensor(16, 256, 210, &[208], |_, _, _| d);
+            pack_q6_k_matrix(16, 256, &tensor).map(|packed| {
+                let offset = q6_k_factor_byte_offset(0, 0, 256) as usize;
+                u16::from_le_bytes([packed[offset], packed[offset + 1]])
+            })
+        };
+        assert_eq!(q6_k_factor(0x0001).unwrap(), 0x0400);
+        assert_eq!(q6_k_factor(0x8001).unwrap(), 0x8400);
+        assert!(is_limit(q6_k_factor(0x5400)));
+        assert!(is_limit(q6_k_factor(0x7c00)));
+    }
+
+    #[test]
+    fn k_quant_packing_validates_the_shape_and_length() {
+        for (pack, block_bytes) in [
+            (
+                pack_q4_k_matrix as fn(u32, u32, &[u8]) -> Result<Vec<u8>>,
+                144_usize,
+            ),
+            (pack_q6_k_matrix, 210),
+        ] {
+            let zeros = |blocks: usize| vec![0_u8; blocks * block_bytes];
+            assert!(pack(16, 256, &zeros(16)).is_ok());
+            assert!(pack(16, 512, &zeros(32)).is_ok());
+            assert!(is_limit(pack(16, 128, &zeros(8))));
+            assert!(is_limit(pack(16, 384, &zeros(24))));
+            assert!(is_limit(pack(16, 0, &[])));
+            assert!(is_limit(pack(24, 256, &zeros(24))));
+            assert!(is_limit(pack(16, 256, &zeros(15))));
+            assert!(is_limit(pack(16, 256, &zeros(17))));
+        }
+    }
+
     #[test]
     fn rope_table_holds_cosine_then_sine() {
         let table = rope_table(&[1.0, 0.5], 3);
@@ -2516,6 +3069,23 @@ mod tests {
                         matvec_workspace_bytes(rows, splits)
                             <= matvec_split_workspace_capacity(n_shires)
                     );
+                }
+            }
+        }
+        // The k-quant formats divide whole super-blocks.
+        for format in [MatrixFormat::Q4_K, MatrixFormat::Q6_K] {
+            assert_eq!(format.columns_granularity(), 256);
+            for n_shires in [1, 2, 7, 32] {
+                let workers = n_shires * MINIONS_PER_SHIRE;
+                for rows in [256, 1536, 2048, 4096, 8960, 14_336] {
+                    for cols in [256, 512, 1536, 4096, 8960, 14_336] {
+                        let columns = format.split_columns(rows, cols, n_shires);
+                        assert!(columns.is_multiple_of(256) && columns > 0 && columns <= cols);
+                        let splits = matvec_splits(cols, columns);
+                        if splits > 1 {
+                            assert!((rows / 16) * splits <= workers);
+                        }
+                    }
                 }
             }
         }
@@ -2604,6 +3174,60 @@ mod tests {
             ..args
         };
         assert!(is_limit(split_matvec_args(not_a_product, split)));
+    }
+
+    #[test]
+    fn k_quant_matvec_arguments_select_the_operator_and_whole_super_blocks() {
+        let (rows, cols) = (64, 512);
+        let (weights, input, output) = (BASE, BASE + 0x100000, BASE + 0x200000);
+        for (matrix, operator, bytes) in [
+            (
+                DeviceMatrix::q4_k(weights),
+                DECODE_OPERATOR_MATVEC_Q4_K,
+                q4_k_matrix_bytes(rows, cols),
+            ),
+            (
+                DeviceMatrix::q6_k(weights),
+                DECODE_OPERATOR_MATVEC_Q6_K,
+                q6_k_matrix_bytes(rows, cols),
+            ),
+        ] {
+            let args = matvec_args(2, matrix, input, None, output, rows, cols).unwrap();
+            assert_eq!(args.operator, operator);
+            assert_eq!(MatrixFormat::of_operator(operator), Some(matrix.format));
+            assert_eq!(matrix.format.operator().code(), operator);
+            assert_eq!(matrix.format.matrix_bytes(rows, cols), bytes);
+            assert!(is_limit(matvec_args(
+                2, matrix, input, None, output, rows, 384
+            )));
+            let last_weight_line = weights + bytes - 64;
+            assert!(is_limit(matvec_args(
+                2,
+                matrix,
+                input,
+                None,
+                last_weight_line,
+                rows,
+                cols
+            )));
+            let workspace = DeviceRegion {
+                addr: BASE + 0x300000,
+                size: matvec_workspace_bytes(rows, 2),
+            };
+            let split = MatvecSplit {
+                columns: 256,
+                epoch: 7,
+                workspace,
+            };
+            assert_eq!(split_matvec_args(args, split).unwrap().split_columns, 256);
+            assert!(is_limit(split_matvec_args(
+                args,
+                MatvecSplit {
+                    columns: 128,
+                    ..split
+                }
+            )));
+        }
     }
 
     #[test]

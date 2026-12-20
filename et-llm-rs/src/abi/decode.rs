@@ -60,6 +60,77 @@
 //! f16 scale normal, since FCVT.PS.F16 flushes subnormal inputs to zero; the
 //! kernel removes it, exactly, from each partial sum.
 //!
+//! # Q4_K matrices
+//!
+//! The weights of [`DECODE_OPERATOR_MATVEC_Q4_K`] are those of a GGUF Q4_K
+//! tensor, rearranged by the host. GGUF stores each row as super-blocks of
+//! [`Q4_K_BLOCK_COLUMNS`] elements in [`Q4_K_BLOCK_BYTES`] bytes: f16
+//! factors `d` and `dmin`, a 6-bit scale `sc` and minimum `m` for each of
+//! eight sub-blocks of 32 elements (packed in 12 bytes), and 128 bytes `qs`
+//! of 4-bit values `q`. Element `64 c + 32 h + l` (`c < 4`, `h < 2`, `l <
+//! 32`) is held by byte `32 c + l` of `qs`, in its low nibble for `h = 0`
+//! and its high nibble for `h = 1`, and has the value `d sc q - dmin m` with
+//! the scale and minimum of sub-block `2 c + h`. On the device, row group
+//! `g` and super-block `b` occupy [`Q4_K_GROUP_BLOCK_BYTES`] contiguous
+//! bytes at offset `(g cols / 256 + b) 2304`, the 16 GGUF super-blocks of
+//! the group's rows over those columns, as four *chunks* of
+//! [`Q4_K_CHUNK_BYTES`] bytes, chunk `c` being
+//!
+//! - for `p = 0..8`, 64 bytes: 32 bytes whose word `i` holds bytes `32 c +
+//!   4 p .. 32 c + 4 p + 4` of `qs` of row `16 g + i`, as stored, followed
+//!   by 32 bytes holding rows `16 g + 8 + i` likewise
+//!   ([`q4_k_quant_byte_offset`]);
+//! - 64 bytes of *chunk words*, word `i` of each half belonging to the rows
+//!   as above ([`q4_k_chunk_word_offset`]). The chunk word of a row holds,
+//!   in bits `0..6`, `6..12`, `12..18` and `18..24`, the scales of
+//!   sub-blocks `2 c` and `2 c + 1` and their minima, and in bits `24..32`
+//!   byte `c` of the row's *factor word* `d' | n' << 16`. Here `d'` and
+//!   `n'` are the f16 patterns of `d` and `-dmin`, each multiplied by
+//!   `2^`[`Q4_K_FACTOR_EXPONENT_BIAS`].
+//!
+//! A row group is thus one contiguous stream of `9 cols` bytes, 0.5625
+//! bytes per weight, as in GGUF. For each sub-block and row the kernel
+//! accumulates `A = sum q x` and the sum `X` of the inputs; at each chunk's
+//! words it adds `sc A` and `m X` to sums `T` and `U` over the super-block,
+//! and at the super-block's end, the factor word being then complete, adds
+//! `d' T + n' U` to the partial sum, from which it finally removes the
+//! factor `2^`[`Q4_K_FACTOR_EXPONENT_BIAS`], exactly. The factor, as that of
+//! Q8_0, makes every f16 factor normal.
+//!
+//! # Q6_K matrices
+//!
+//! The weights of [`DECODE_OPERATOR_MATVEC_Q6_K`] are those of a GGUF Q6_K
+//! tensor, decoded and rearranged by the host. GGUF stores each row as
+//! super-blocks of [`Q6_K_BLOCK_COLUMNS`] elements in [`Q6_K_BLOCK_BYTES`]
+//! bytes: the low four bits (`ql`, 128 bytes) and the high two bits (`qh`,
+//! 64 bytes) of a 6-bit value `q` for each element, a signed byte scale `sc`
+//! for each *scale group* of 16 consecutive elements, and an f16 factor
+//! `d`. Element `e` has the value `d sc (q - 32)`, with the scale of group
+//! `e / 16`. The host stores `v = q - 32` of each element as a 6-bit two's
+//! complement field. On the device, row group `g` and super-block `b`
+//! occupy [`Q6_K_GROUP_BLOCK_BYTES`] contiguous bytes at offset `(g cols /
+//! 256 + b) 3360`: four *quarters* of [`Q6_K_QUARTER_BYTES`] bytes followed
+//! by a 32-byte factor block. Quarter `k` holds
+//!
+//! - 64 bytes of scale words: 32 bytes whose word `i` holds bytes `4 k ..
+//!   4 k + 4` of `sc` of row `16 g + i`, so that byte `j` is the scale of
+//!   group `4 k + j`, followed by 32 bytes holding rows `16 g + 8 + i`
+//!   likewise ([`q6_k_scale_byte_offset`]);
+//! - for each group `s = 4 k + j` (`j < 4`) and `t = 0..3`, 64 bytes of
+//!   quantised words in the same arrangement of rows. The word of a row
+//!   holds `v` of column `16 s + 5 t + u` in bits `6 u .. 6 u + 6` for `u =
+//!   0..5`, and bits `2 t` and `2 t + 1` of `v` of column `16 s + 15` in its
+//!   bits 30 and 31 ([`q6_k_quant_word_offset`]).
+//!
+//! The factor block ([`q6_k_factor_byte_offset`]) holds, in word `i`, `d`
+//! of row `16 g + i` in its low half and that of row `16 g + 8 + i` in its
+//! high half, each multiplied by `2^`[`Q6_K_FACTOR_EXPONENT_BIAS`]. A row
+//! group is one contiguous stream of `105 cols / 8` bytes, 0.8203125 bytes
+//! per weight, as in GGUF, in which each super-block begins 32-byte aligned.
+//! For each group and row the kernel accumulates `A = sum v x`, `v` formed
+//! by shifts with sign extension, adds `sc A` to a sum `T` over the
+//! super-block, and adds `d' T` to the partial sum at the super-block's end.
+//!
 //! # Key and value caches
 //!
 //! Both caches are f32. For a cache of `context` positions (a multiple of
@@ -121,8 +192,14 @@ pub const DECODE_OPERATOR_PROGRAM: u32 = 9;
 /// `y = W x (+ a)` with W in the Q8_0 layout and f32 accumulation
 /// ([`MatvecArgs`]).
 pub const DECODE_OPERATOR_MATVEC_Q8_0: u32 = 10;
+/// `y = W x (+ a)` with W in the Q4_K layout and f32 accumulation
+/// ([`MatvecArgs`]).
+pub const DECODE_OPERATOR_MATVEC_Q4_K: u32 = 11;
+/// `y = W x (+ a)` with W in the Q6_K layout and f32 accumulation
+/// ([`MatvecArgs`]).
+pub const DECODE_OPERATOR_MATVEC_Q6_K: u32 = 12;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 11;
+pub const DECODE_OPERATORS: u32 = 13;
 
 /// [`RopeAppendArgs::style`]: dimensions `2 i` and `2 i + 1` form pair `i`
 /// (the original Llama arrangement; GGUF `llama` models).
@@ -181,10 +258,11 @@ pub struct ConvertF16Args {
 unsafe impl DeviceArgs for ConvertF16Args {}
 const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 
-/// Arguments of [`DECODE_OPERATOR_MATVEC_F16`] and
-/// [`DECODE_OPERATOR_MATVEC_Q8_0`]: `output = W input + addend`, with `W` a
+/// Arguments of the matrix-vector products [`DECODE_OPERATOR_MATVEC_F16`],
+/// [`DECODE_OPERATOR_MATVEC_Q8_0`], [`DECODE_OPERATOR_MATVEC_Q4_K`] and
+/// [`DECODE_OPERATOR_MATVEC_Q6_K`]: `output = W input + addend`, with `W` a
 /// `rows x cols` matrix in the layout of [`f16_matrix_word_index`] or of the
-/// Q8_0 matrices (see the module documentation).
+/// quantised matrices (see the module documentation).
 ///
 /// # Distribution
 /// The columns are divided into [`matvec_splits`] consecutive *splits* of
@@ -210,18 +288,21 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// `addend` may equal `output` (an in-place residual addition); `input` must
 /// not overlap `output`, and the workspace overlaps no other buffer.
 ///
-/// # Q8_0
+/// # Quantised matrices
 /// With [`DECODE_OPERATOR_MATVEC_Q8_0`], `cols` and `split_columns` must be
-/// multiples of [`Q8_0_BLOCK_COLUMNS`].
+/// multiples of [`Q8_0_BLOCK_COLUMNS`]; with [`DECODE_OPERATOR_MATVEC_Q4_K`]
+/// and [`DECODE_OPERATOR_MATVEC_Q6_K`], of [`Q4_K_BLOCK_COLUMNS`] and
+/// [`Q6_K_BLOCK_COLUMNS`] (256).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatvecArgs {
-    /// [`DECODE_OPERATOR_MATVEC_F16`] or [`DECODE_OPERATOR_MATVEC_Q8_0`].
+    /// One of the matrix-vector product codes.
     pub operator: u32,
     /// Participating shires.
     pub n_shires: u32,
-    /// Device address of the matrix: [`f16_matrix_bytes`] or
-    /// [`q8_0_matrix_bytes`] bytes.
+    /// Device address of the matrix: [`f16_matrix_bytes`],
+    /// [`q8_0_matrix_bytes`], [`q4_k_matrix_bytes`] or
+    /// [`q6_k_matrix_bytes`] bytes.
     pub weights: u64,
     /// Device address of the input vector, `cols` f32.
     pub input: u64,
@@ -900,6 +981,8 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
         DECODE_OPERATOR_CONVERT_F16
             | DECODE_OPERATOR_MATVEC_F16
             | DECODE_OPERATOR_MATVEC_Q8_0
+            | DECODE_OPERATOR_MATVEC_Q4_K
+            | DECODE_OPERATOR_MATVEC_Q6_K
             | DECODE_OPERATOR_RMS_NORM
             | DECODE_OPERATOR_ROPE_APPEND
             | DECODE_OPERATOR_SWIGLU
@@ -984,6 +1067,133 @@ pub const fn q8_0_quant_byte_offset(row: u32, column: u32, cols: u32) -> u64 {
         + (lane / half) as u64 * 32
         + (lane % half) as u64 * 4
         + (within % 4) as u64
+}
+
+/// Byte offset, within a 64-byte entry of a quantised layout, of the word
+/// of row `row`: rows `16 g .. 16 g + 8` in the first 32 bytes, rows `16 g
+/// + 8 .. 16 g + 16` in the second.
+const fn row_word_offset(row: u32) -> u64 {
+    let lane = row % DECODE_BLOCK;
+    let half = DECODE_BLOCK / 2;
+    (lane / half) as u64 * 32 + (lane % half) as u64 * 4
+}
+
+/// Elements of a Q4_K super-block, and the granularity of the columns of a
+/// Q4_K matrix and of its column splits.
+pub const Q4_K_BLOCK_COLUMNS: u32 = 256;
+/// Bytes of a GGUF Q4_K super-block: f16 `d` and `dmin`, 12 bytes of packed
+/// 6-bit scales and minima, and 128 bytes of 4-bit values.
+pub const Q4_K_BLOCK_BYTES: u32 = 4 + 12 + Q4_K_BLOCK_COLUMNS / 2;
+/// Bytes of the weights of one row group over one super-block of a Q4_K
+/// matrix: the GGUF super-blocks of its 16 rows.
+pub const Q4_K_GROUP_BLOCK_BYTES: u32 = DECODE_BLOCK * Q4_K_BLOCK_BYTES;
+/// Bytes of one chunk (64 columns) of a row group's super-block in the Q4_K
+/// device layout: eight entries of quantised values and one of chunk words.
+pub const Q4_K_CHUNK_BYTES: u32 = Q4_K_GROUP_BLOCK_BYTES / 4;
+/// Base-2 logarithm of the factor by which the device layout multiplies
+/// the Q4_K factors `d` and `-dmin`, so that neither is an f16 subnormal;
+/// factors whose product would exceed the f16 range are not representable.
+pub const Q4_K_FACTOR_EXPONENT_BIAS: u32 = 10;
+
+/// Bytes of a `rows x cols` Q4_K matrix, in GGUF and in the device layout
+/// alike; `cols` must be a multiple of [`Q4_K_BLOCK_COLUMNS`].
+pub const fn q4_k_matrix_bytes(rows: u32, cols: u32) -> u64 {
+    rows as u64 * (cols / Q4_K_BLOCK_COLUMNS) as u64 * Q4_K_BLOCK_BYTES as u64
+}
+
+/// Byte offset of the device super-block of row group `row / 16` and
+/// super-block `block` of a Q4_K matrix of `cols` columns.
+const fn q4_k_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
+    let blocks = (cols / Q4_K_BLOCK_COLUMNS) as u64;
+    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q4_K_GROUP_BLOCK_BYTES as u64
+}
+
+/// Byte offset, in the device layout of a Q4_K matrix of `cols` columns, of
+/// byte `quant_byte` (below 128) of the 4-bit values `qs` of the GGUF
+/// super-block of row `row` over super-block `block`, which the layout
+/// holds as stored.
+pub const fn q4_k_quant_byte_offset(row: u32, block: u32, quant_byte: u32, cols: u32) -> u64 {
+    let chunk = quant_byte / 32;
+    let within = quant_byte % 32;
+    q4_k_group_block_offset(row, block, cols)
+        + (chunk * Q4_K_CHUNK_BYTES) as u64
+        + (within / 4) as u64 * 64
+        + row_word_offset(row)
+        + (within % 4) as u64
+}
+
+/// Byte offset, in the device layout of a Q4_K matrix of `cols` columns, of
+/// the chunk word of row `row` for chunk `chunk` (below 4) of super-block
+/// `block` (see the module documentation).
+pub const fn q4_k_chunk_word_offset(row: u32, block: u32, chunk: u32, cols: u32) -> u64 {
+    q4_k_group_block_offset(row, block, cols)
+        + (chunk * Q4_K_CHUNK_BYTES) as u64
+        + 8 * 64
+        + row_word_offset(row)
+}
+
+/// Elements of a Q6_K super-block, and the granularity of the columns of a
+/// Q6_K matrix and of its column splits.
+pub const Q6_K_BLOCK_COLUMNS: u32 = 256;
+/// Bytes of a GGUF Q6_K super-block: 128 bytes of low four bits, 64 bytes
+/// of high two bits, 16 signed byte scales and an f16 factor `d`.
+pub const Q6_K_BLOCK_BYTES: u32 = Q6_K_BLOCK_COLUMNS / 2 + Q6_K_BLOCK_COLUMNS / 4 + 16 + 2;
+/// Bytes of the weights of one row group over one super-block of a Q6_K
+/// matrix: the GGUF super-blocks of its 16 rows.
+pub const Q6_K_GROUP_BLOCK_BYTES: u32 = DECODE_BLOCK * Q6_K_BLOCK_BYTES;
+/// Bytes of one quarter (64 columns) of a row group's super-block in the
+/// Q6_K device layout: one entry of scale words and twelve of quantised
+/// words.
+pub const Q6_K_QUARTER_BYTES: u32 = 13 * 64;
+/// Base-2 logarithm of the factor by which the device layout multiplies
+/// the Q6_K factor `d`, so that it is not an f16 subnormal; factors whose
+/// product would exceed the f16 range are not representable.
+pub const Q6_K_FACTOR_EXPONENT_BIAS: u32 = 10;
+
+/// Bytes of a `rows x cols` Q6_K matrix, in GGUF and in the device layout
+/// alike; `cols` must be a multiple of [`Q6_K_BLOCK_COLUMNS`].
+pub const fn q6_k_matrix_bytes(rows: u32, cols: u32) -> u64 {
+    rows as u64 * (cols / Q6_K_BLOCK_COLUMNS) as u64 * Q6_K_BLOCK_BYTES as u64
+}
+
+/// Byte offset of the device super-block of row group `row / 16` and
+/// super-block `block` of a Q6_K matrix of `cols` columns.
+const fn q6_k_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
+    let blocks = (cols / Q6_K_BLOCK_COLUMNS) as u64;
+    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q6_K_GROUP_BLOCK_BYTES as u64
+}
+
+/// Byte offset, in the device layout of a Q6_K matrix of `cols` columns, of
+/// the signed scale of row `row` for scale group `group` (below 16; columns
+/// `256 block + 16 group ..` and the following 15) of super-block `block`.
+pub const fn q6_k_scale_byte_offset(row: u32, block: u32, group: u32, cols: u32) -> u64 {
+    q6_k_group_block_offset(row, block, cols)
+        + ((group / 4) * Q6_K_QUARTER_BYTES) as u64
+        + row_word_offset(row)
+        + (group % 4) as u64
+}
+
+/// Byte offset, in the device layout of a Q6_K matrix of `cols` columns, of
+/// quantised word `word` (below 3) of row `row` for scale group `group`
+/// (below 16) of super-block `block` (see the module documentation).
+pub const fn q6_k_quant_word_offset(row: u32, block: u32, group: u32, word: u32, cols: u32) -> u64 {
+    q6_k_group_block_offset(row, block, cols)
+        + ((group / 4) * Q6_K_QUARTER_BYTES) as u64
+        + 64
+        + (group % 4) as u64 * 192
+        + word as u64 * 64
+        + row_word_offset(row)
+}
+
+/// Byte offset, in the device layout of a Q6_K matrix of `cols` columns, of
+/// the biased f16 factor `d` of row `row` over super-block `block`.
+pub const fn q6_k_factor_byte_offset(row: u32, block: u32, cols: u32) -> u64 {
+    let lane = row % DECODE_BLOCK;
+    let half = DECODE_BLOCK / 2;
+    q6_k_group_block_offset(row, block, cols)
+        + (4 * Q6_K_QUARTER_BYTES) as u64
+        + (lane % half) as u64 * 4
+        + (lane / half) as u64 * 2
 }
 
 /// Element index, within one layer's key cache, of dimension `dimension` of
@@ -1124,7 +1334,7 @@ mod tests {
         let allowed: std::vec::Vec<u32> = (0..DECODE_OPERATORS + 2)
             .filter(|&code| program_phase_allowed(code))
             .collect();
-        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10]);
+        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10, 11, 12]);
         assert_eq!(
             program_record_offset(DECODE_OPERATORS - 1) + 16,
             u64::from(DECODE_OPERATORS) * 16
@@ -1235,6 +1445,101 @@ mod tests {
         );
         assert_eq!(q8_0_scale_byte_offset(row, 1, cols), block + 3 * 4 + 2);
         assert_eq!(q8_0_scale_byte_offset(16 + 3, 1, cols), block + 3 * 4);
+    }
+
+    #[test]
+    fn q4_k_layout_is_a_bijection_onto_the_bytes() {
+        let (rows, cols) = (48_u32, 512_u32);
+        let bytes = q4_k_matrix_bytes(rows, cols);
+        assert_eq!(bytes, u64::from(rows * cols) / 256 * 144);
+        let mut seen = vec![false; bytes as usize];
+        let mut mark = |offset: u64, width: u64| {
+            for byte in offset..offset + width {
+                assert!(!seen[byte as usize], "byte {byte} collides");
+                seen[byte as usize] = true;
+            }
+        };
+        for row in 0..rows {
+            for block in 0..cols / Q4_K_BLOCK_COLUMNS {
+                for chunk in 0..4 {
+                    let offset = q4_k_chunk_word_offset(row, block, chunk, cols);
+                    assert_eq!(offset % 4, 0);
+                    mark(offset, 4);
+                }
+                for quant_byte in 0..128 {
+                    mark(q4_k_quant_byte_offset(row, block, quant_byte, cols), 1);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&taken| taken));
+    }
+
+    #[test]
+    fn q4_k_layout_is_one_stream_of_entries() {
+        // Entry 9 c + p (p < 8) of a super-block holds quantised bytes
+        // 32 c + 4 p .. of every row; entry 9 c + 8 holds the chunk words.
+        let cols = 512;
+        let tile = u64::from(cols / 256 + 1) * 2304;
+        let row = 16 + 8 + 5;
+        assert_eq!(
+            q4_k_quant_byte_offset(row, 1, 2 * 32 + 4 * 3 + 1, cols),
+            tile + (9 * 2 + 3) * 64 + 32 + 5 * 4 + 1
+        );
+        assert_eq!(
+            q4_k_chunk_word_offset(row, 1, 3, cols),
+            tile + (9 * 3 + 8) * 64 + 32 + 5 * 4
+        );
+        assert_eq!(Q4_K_GROUP_BLOCK_BYTES, 36 * 64);
+    }
+
+    #[test]
+    fn q6_k_layout_is_a_bijection_onto_the_bytes() {
+        let (rows, cols) = (48_u32, 512_u32);
+        let bytes = q6_k_matrix_bytes(rows, cols);
+        assert_eq!(bytes, u64::from(rows * cols) / 256 * 210);
+        let mut seen = vec![false; bytes as usize];
+        let mut mark = |offset: u64, width: u64| {
+            for byte in offset..offset + width {
+                assert!(!seen[byte as usize], "byte {byte} collides");
+                seen[byte as usize] = true;
+            }
+        };
+        for row in 0..rows {
+            for block in 0..cols / Q6_K_BLOCK_COLUMNS {
+                mark(q6_k_factor_byte_offset(row, block, cols), 2);
+                for group in 0..16 {
+                    mark(q6_k_scale_byte_offset(row, block, group, cols), 1);
+                    for word in 0..3 {
+                        let offset = q6_k_quant_word_offset(row, block, group, word, cols);
+                        assert_eq!(offset % 4, 0);
+                        mark(offset, 4);
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&taken| taken));
+    }
+
+    #[test]
+    fn q6_k_layout_is_one_stream_of_entries() {
+        // Quarter k: entry 13 k holds the scale words, entry 13 k + 1 + 3 j +
+        // t word t of group 4 k + j; the factor block follows entry 51.
+        let cols = 512;
+        let tile = u64::from(cols / 256 + 1) * 3360;
+        let row = 16 + 2;
+        assert_eq!(
+            q6_k_scale_byte_offset(row, 1, 4 * 2 + 3, cols),
+            tile + 13 * 2 * 64 + 2 * 4 + 3
+        );
+        assert_eq!(
+            q6_k_quant_word_offset(row, 1, 4 * 3 + 1, 2, cols),
+            tile + (13 * 3 + 1 + 3 + 2) * 64 + 2 * 4
+        );
+        assert_eq!(
+            q6_k_factor_byte_offset(row, 1, cols),
+            tile + 52 * 64 + 2 * 4
+        );
+        assert_eq!(Q6_K_GROUP_BLOCK_BYTES, 52 * 64 + 32);
     }
 
     #[test]
