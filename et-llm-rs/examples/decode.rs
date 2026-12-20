@@ -20,7 +20,8 @@
 //!   subnormal scales only, the largest admitted scale, or random normal
 //!   scales of either sign, against an f64 product of the exact weights;
 //! - the Q4_K and Q6_K matrix-vector products over shapes of a
-//!   1.5B-parameter and an 8B-parameter model, with sweeps of the split
+//!   1.5B-parameter and an 8B-parameter model, including the 17920-row
+//!   gate/up projection of the former, with sweeps of the split
 //!   width (multiples of 256), from GGUF tensors of random quantised
 //!   values, scales and minima whose rows have subnormal factors only, the
 //!   largest admitted factor, or random normal factors of either sign,
@@ -356,12 +357,17 @@ fn main() -> Result<()> {
         }
     }
     // Split-width sweeps of the K-quant products; widths are multiples of
-    // 256.
+    // 256. The 17920 x 1536 product (the gate/up projection of the
+    // 1.5B-parameter model) has more row groups (1120) than 32 shires have
+    // workers, so that unsplit it takes two rounds, the second on 96
+    // workers; 768 and 512 columns spread its 2240 and 3360 items over
+    // three and four rounds of shorter items.
     for format in [Q4_K, Q6_K] {
         for (rows, cols, widths) in [
             (1536, 1536, &[0, 768, 512, 256][..]),
             (1536, 8960, &[0, 4608, 2304, 1280, 768, 512, 256][..]),
             (8960, 1536, &[0, 768, 512, 256][..]),
+            (17920, 1536, &[0, 768, 512][..]),
             (4096, 4096, &[0, 2048, 1024, 512, 256][..]),
         ] {
             for &width in widths {
