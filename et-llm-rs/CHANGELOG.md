@@ -8,13 +8,18 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The Q8_0 matrix-vector product, for GGUF Q8_0 weights uploaded without
-dequantisation (1.0625 bytes per weight, against 2 in f16), and the
-per-head RMS normalisation of the query and key vectors of Qwen3.
-`decode-rs` gains operator 10 and `RmsNormArgs` gains a field, so it and
+## [0.6.0] - 2026-12-20
+
+Version 0.6.0, requiring the SDK crates at 0.7.0: the Q8_0 matrix-vector
+product, for GGUF Q8_0 weights uploaded without dequantisation (1.0625
+bytes per weight, against 2 in f16), and the per-head RMS normalisation of
+the query and key vectors of Qwen3. `decode-rs` gains operator 10, and the
+reserved field of `RmsNormArgs` now holds the number of vectors, so it and
 the host crate must be of the same version. `MatrixFormat` and
 `DecodeOperator` are now `#[non_exhaustive]`, so that further formats and
-operators can be added in minor releases.
+operators can be added in minor releases. On aifoundry3, Qwen2.5 0.5B
+Q8_0 generates 67.8 tokens/s in `et-llama`, against 45.0 with f16 weights
+and et-llm 0.5.0.
 
 ### Added
 
@@ -457,7 +462,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...HEAD
+[0.6.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...et-llm-v0.6.0
 [0.5.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...et-llm-v0.5.0
 [0.4.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...et-llm-v0.4.0
 [0.3.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.2.0...et-llm-v0.3.0
