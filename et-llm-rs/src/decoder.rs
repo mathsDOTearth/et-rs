@@ -126,6 +126,12 @@ pub struct DecoderLayer {
     /// Concatenated Q, K and V biases, [`DecoderShape::qkv_length`] f32,
     /// zero where a bias is absent; `None` when the model has none.
     pub qkv_bias: Option<u64>,
+    /// Weight of the RMS normalisation of each query head before the rotary
+    /// embedding, `head_dim` f32 (Qwen3); `None` when the model has none.
+    pub query_norm: Option<u64>,
+    /// Weight of the RMS normalisation of each key head before the rotary
+    /// embedding, `head_dim` f32 (Qwen3); `None` when the model has none.
+    pub key_norm: Option<u64>,
     /// Packed output projection: `embedding_length` rows of
     /// [`DecoderShape::attention_length`] columns.
     pub attention_output: DeviceMatrix,
@@ -377,6 +383,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             layer.attention_norm,
             normalised,
             shape.embedding_length,
+            1,
             shape.rms_norm_epsilon,
         )?;
         queue.matvec(
@@ -387,6 +394,28 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape.qkv_length(),
             shape.embedding_length,
         )?;
+        let heads = &shape.heads;
+        if let Some(query_norm) = layer.query_norm {
+            queue.rms_norm(
+                qkv,
+                query_norm,
+                qkv,
+                heads.head_dim,
+                heads.query_heads,
+                shape.rms_norm_epsilon,
+            )?;
+        }
+        if let Some(key_norm) = layer.key_norm {
+            let keys = qkv + heads.query_elements() * 4;
+            queue.rms_norm(
+                keys,
+                key_norm,
+                keys,
+                heads.head_dim,
+                heads.kv_heads,
+                shape.rms_norm_epsilon,
+            )?;
+        }
         queue.rope_append(
             &shape.heads,
             shape.rope_style,
@@ -424,6 +453,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             layer.feed_forward_norm,
             normalised,
             shape.embedding_length,
+            1,
             shape.rms_norm_epsilon,
         )?;
         queue.matvec(
@@ -465,6 +495,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             self.weights.output_norm,
             activations.normalised.addr(),
             shape.embedding_length,
+            1,
             shape.rms_norm_epsilon,
         )?;
         queue.matvec(

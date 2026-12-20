@@ -47,9 +47,19 @@
 //! those of the f16 product; the partial sums are then multiplied by
 //! `2^-Q8_0_SCALE_EXPONENT_BIAS`, which is exact.
 //!
-//! Registers of one group of four columns: accumulators f0..f7 as above;
-//! weights f8 (rows `16 g + i`) and f9 (rows `16 g + 8 + i`); broadcast
-//! inputs f10..f13; temporaries `f(14 + 2 j)` (low) and `f(15 + 2 j)` (high).
+//! The loads are software-pipelined, one group of four columns ahead: the
+//! weights and inputs of each group are loaded into one of two register
+//! banks while the arithmetic of the preceding group, in the other bank,
+//! executes, so that a miss overlaps that arithmetic. The last group of a
+//! block loads the scale block and first group of the following block; that
+//! of the last block of a split reloads its own block, whose lines are
+//! resident, rather than read beyond the split.
+//!
+//! Registers: accumulators f0..f7 as above; bank A, weights f8 (rows `16 g +
+//! i`) and f9 (rows `16 g + 8 + i`) and broadcast inputs f10..f13; bank B,
+//! weights f22, f23 and inputs f24..f27; temporaries `f(14 + 2 j)` (low) and
+//! `f(15 + 2 j)` (high); the scale block as loaded, f28; the scales, f30 and
+//! f31.
 
 //! # Column splits
 //!
@@ -311,11 +321,22 @@ impl Product<'_> {
                     sum_accumulators();
                 }
                 WeightFormat::Q8_0 => {
-                    let block_columns = Q8_0_BLOCK_COLUMNS as usize;
-                    for _ in 0..count / block_columns {
-                        accumulate_q8_0_block(weights, input);
+                    let blocks = count / Q8_0_BLOCK_COLUMNS as usize;
+                    let input_bytes = Q8_0_BLOCK_COLUMNS as usize * 4;
+                    load_q8_0_scale_block(weights);
+                    load_q8_0_columns::<8, 9, 10>(weights + Q8_0_SCALE_BYTES, input);
+                    for block in 0..blocks {
+                        let (next_weights, next_input) = if block + 1 < blocks {
+                            (
+                                weights + Q8_0_GROUP_BLOCK_BYTES as usize,
+                                input + input_bytes,
+                            )
+                        } else {
+                            (weights, input)
+                        };
+                        accumulate_q8_0_block(weights, input, next_weights, next_input);
                         weights += Q8_0_GROUP_BLOCK_BYTES as usize;
-                        input += block_columns * 4;
+                        input += input_bytes;
                     }
                     sum_accumulators();
                     broadcast_ps_bits(Q8_0_UNBIAS_BITS, 8);
@@ -573,87 +594,164 @@ pub(crate) unsafe fn accumulate_loaded_columns<
 }
 
 /// Accumulates into f0..f7 one Q8_0 block of 32 columns of one row group
-/// (see the module documentation), leaving its scales in f30 and f31.
+/// (see the module documentation), whose scale block is in f28 and first
+/// group of four columns in bank A, as loaded. Leaves the scale block of
+/// `next_weights` in f28 and its first group, with the inputs at
+/// `next_input`, in bank A.
 ///
 /// # Safety
-/// `weights` must address a readable, 32-byte aligned block of
-/// `Q8_0_GROUP_BLOCK_BYTES` and `input` 32 readable f32; f0..f7 hold the
-/// accumulators and f8..f31 no live values.
+/// `weights` and `next_weights` must each address a readable, 32-byte
+/// aligned block of `Q8_0_GROUP_BLOCK_BYTES`, and `input` and `next_input`
+/// 32 readable f32; f0..f7 hold the accumulators, and f8..f31 no live values
+/// other than f28 and bank A as stated.
 #[inline(always)]
-unsafe fn accumulate_q8_0_block(weights: usize, input: usize) {
+unsafe fn accumulate_q8_0_block(
+    weights: usize,
+    input: usize,
+    next_weights: usize,
+    next_input: usize,
+) {
+    let columns = weights + Q8_0_SCALE_BYTES;
+    let group_input = COLUMNS_PER_BLOCK * 4;
     // SAFETY: as stated by the caller; between the asm blocks only integer
-    // code runs, so the scales and accumulators survive.
+    // code runs, so the registers named above survive. Every load addresses
+    // the block at `weights` or that at `next_weights`.
     unsafe {
-        load_q8_0_scales(weights);
-        let mut columns = weights + Q8_0_SCALE_BYTES;
-        let mut input = input;
-        for _ in 0..Q8_0_BLOCK_COLUMNS as usize / COLUMNS_PER_BLOCK {
-            accumulate_q8_0_columns(columns, input);
-            columns += Q8_0_COLUMNS_BYTES;
-            input += COLUMNS_PER_BLOCK * 4;
+        convert_q8_0_scales();
+        for pair in 0..Q8_0_BLOCK_COLUMNS as usize / COLUMNS_PER_BLOCK / 2 {
+            let odd = 2 * pair + 1;
+            load_q8_0_columns::<22, 23, 24>(
+                columns + odd * Q8_0_COLUMNS_BYTES,
+                input + odd * group_input,
+            );
+            accumulate_q8_0_columns::<8, 9, 10>();
+            let even = odd + 1;
+            if even * COLUMNS_PER_BLOCK < Q8_0_BLOCK_COLUMNS as usize {
+                load_q8_0_columns::<8, 9, 10>(
+                    columns + even * Q8_0_COLUMNS_BYTES,
+                    input + even * group_input,
+                );
+            } else {
+                load_q8_0_scale_block(next_weights);
+                load_q8_0_columns::<8, 9, 10>(next_weights + Q8_0_SCALE_BYTES, next_input);
+            }
+            accumulate_q8_0_columns::<22, 23, 24>();
         }
     }
 }
 
-/// Converts the scale block at `weights` into the f32 scales of the low
-/// rows (f30) and of the high rows (f31), each half copied into both halves
-/// of its lane before FCVT.PS.F16, as in [`accumulate_loaded_columns`].
+/// Loads the scale block at `weights` into f28 (FLQ2).
 ///
 /// # Safety
-/// `weights` must address 32 readable, 32-byte aligned bytes; f14..f17 and
-/// f30, f31 must hold no live values.
+/// `weights` must address 32 readable, 32-byte aligned bytes, and f28 hold
+/// no live value.
 #[inline(always)]
-unsafe fn load_q8_0_scales(weights: usize) {
+unsafe fn load_q8_0_scale_block(weights: usize) {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(
-            ".insn i 0x07, 5, f30, 0({weights})",
-            // Low halves: t = w << 16; lo = t >> 16 | t.
-            ".insn r 0x7b, 1, 39, f14, f30, f16",
-            ".insn r 0x7b, 5, 39, f15, f14, f16",
-            ".insn r 0x7b, 6, 3, f15, f15, f14",
-            // High halves: hi = w >> 16; hi = hi | hi << 16.
-            ".insn r 0x7b, 5, 39, f16, f30, f16",
-            ".insn r 0x7b, 1, 39, f17, f16, f16",
-            ".insn r 0x7b, 6, 3, f16, f16, f17",
-            // FCVT.PS.F16.
-            ".insn r 0x7b, 0, 104, f30, f15, f10",
-            ".insn r 0x7b, 0, 104, f31, f16, f10",
+            ".insn i 0x07, 5, f28, 0({weights})",
             weights = in(reg) weights,
             options(nostack),
         )
     }
 }
 
-/// Accumulates into f0..f7 four columns of a Q8_0 block, whose 64 bytes of
-/// quantised values are at `columns` and inputs at `input`, with the scales
-/// in f30 and f31. The shift amounts of FSLLI.PI and FSRAI.PI are encoded
-/// as `f8`, `f16` and `f24`, and the rs2 field of FCVT.PS.PW, zero, as
-/// `f0`; FCVT.PS.PW of a value of eight bits and its product with an f16
-/// scale are exact in any rounding mode.
+/// Converts the scale block in f28 into the f32 scales of the low rows
+/// (f30) and of the high rows (f31), each half copied into both halves of
+/// its lane before FCVT.PS.F16, as in [`accumulate_loaded_columns`].
 ///
 /// # Safety
-/// `columns` must address 64 readable, 32-byte aligned bytes and `input`
-/// four readable f32; f0..f7 hold the accumulators, f30 and f31 the scales,
-/// and f8..f21 no live values.
+/// f28 must hold a scale block; f14..f17 and f30, f31 must hold no live
+/// values.
 #[inline(always)]
-unsafe fn accumulate_q8_0_columns(columns: usize, input: usize) {
+unsafe fn convert_q8_0_scales() {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(
-            ".insn i 0x07, 5, f8, 0({columns})",
-            ".insn i 0x07, 5, f9, 32({columns})",
-            ".insn i 0x0b, 0, f10, 0({input})",
-            ".insn i 0x0b, 0, f11, 4({input})",
-            ".insn i 0x0b, 0, f12, 8({input})",
-            ".insn i 0x0b, 0, f13, 12({input})",
+            // Low halves: t = w << 16; lo = t >> 16 | t.
+            ".insn r 0x7b, 1, 39, f14, f28, f16",
+            ".insn r 0x7b, 5, 39, f15, f14, f16",
+            ".insn r 0x7b, 6, 3, f15, f15, f14",
+            // High halves: hi = w >> 16; hi = hi | hi << 16.
+            ".insn r 0x7b, 5, 39, f16, f28, f16",
+            ".insn r 0x7b, 1, 39, f17, f16, f16",
+            ".insn r 0x7b, 6, 3, f16, f16, f17",
+            // FCVT.PS.F16.
+            ".insn r 0x7b, 0, 104, f30, f15, f10",
+            ".insn r 0x7b, 0, 104, f31, f16, f10",
+            options(nostack),
+        )
+    }
+}
+
+/// Loads the 64 bytes of quantised values of four columns of a Q8_0 block
+/// at `columns` into `f{LO}` (rows `16 g + i`) and `f{HI}` (rows `16 g + 8 +
+/// i`) (FLQ2), and broadcasts the four inputs at `input` into `f{X0}` ..
+/// `f{X0 + 3}` (FBC.PS). No register is read, so the loads may remain in
+/// flight whilst other arithmetic executes.
+///
+/// # Safety
+/// `columns` must address 64 readable, 32-byte aligned bytes and `input`
+/// four readable f32; the six registers must hold no live values.
+#[inline(always)]
+unsafe fn load_q8_0_columns<const LO: u8, const HI: u8, const X0: u8>(
+    columns: usize,
+    input: usize,
+) {
+    const { assert!(X0 + 3 < 32, "load_q8_0_columns: FP register above f31") };
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x07, 5, f{lo}, 0({columns})",
+            ".insn i 0x07, 5, f{hi}, 32({columns})",
+            ".insn i 0x0b, 0, f{x0}, 0({input})",
+            ".insn i 0x0b, 0, f{x1}, 4({input})",
+            ".insn i 0x0b, 0, f{x2}, 8({input})",
+            ".insn i 0x0b, 0, f{x3}, 12({input})",
+            lo = const LO,
+            hi = const HI,
+            x0 = const X0,
+            x1 = const X0 + 1,
+            x2 = const X0 + 2,
+            x3 = const X0 + 3,
+            columns = in(reg) columns,
+            input = in(reg) input,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates into f0..f7 the four columns of a Q8_0 block that
+/// [`load_q8_0_columns`] placed in `f{LO}`, `f{HI}` and `f{X0}` ..
+/// `f{X0 + 3}`, with the scales in f30 and f31. The shift amounts of
+/// FSLLI.PI and FSRAI.PI are encoded as `f8`, `f16` and `f24`, and the rs2
+/// field of FCVT.PS.PW, zero, as `f0`; FCVT.PS.PW of a value of eight bits
+/// and its product with an f16 scale are exact in any rounding mode. Only
+/// f0..f7 and the temporaries f14..f21 are written, so loads into the other
+/// bank may remain in flight.
+///
+/// # Safety
+/// f0..f7 hold the accumulators, f30 and f31 the scales, the six registers
+/// named the loaded values, and f14..f21 no live values.
+#[inline(always)]
+unsafe fn accumulate_q8_0_columns<const LO: u8, const HI: u8, const X0: u8>() {
+    const {
+        assert!(
+            X0 + 3 < 32,
+            "accumulate_q8_0_columns: FP register above f31"
+        )
+    };
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
             // Byte j to the top of the lane (no shift for j = 3).
-            ".insn r 0x7b, 1, 39, f14, f8, f24",
-            ".insn r 0x7b, 1, 39, f15, f9, f24",
-            ".insn r 0x7b, 1, 39, f16, f8, f16",
-            ".insn r 0x7b, 1, 39, f17, f9, f16",
-            ".insn r 0x7b, 1, 39, f18, f8, f8",
-            ".insn r 0x7b, 1, 39, f19, f9, f8",
+            ".insn r 0x7b, 1, 39, f14, f{lo}, f24",
+            ".insn r 0x7b, 1, 39, f15, f{hi}, f24",
+            ".insn r 0x7b, 1, 39, f16, f{lo}, f16",
+            ".insn r 0x7b, 1, 39, f17, f{hi}, f16",
+            ".insn r 0x7b, 1, 39, f18, f{lo}, f8",
+            ".insn r 0x7b, 1, 39, f19, f{hi}, f8",
             // Arithmetic shift down by 24: the signed value.
             ".insn r 0x7b, 7, 39, f14, f14, f24",
             ".insn r 0x7b, 7, 39, f15, f15, f24",
@@ -661,8 +759,8 @@ unsafe fn accumulate_q8_0_columns(columns: usize, input: usize) {
             ".insn r 0x7b, 7, 39, f17, f17, f24",
             ".insn r 0x7b, 7, 39, f18, f18, f24",
             ".insn r 0x7b, 7, 39, f19, f19, f24",
-            ".insn r 0x7b, 7, 39, f20, f8, f24",
-            ".insn r 0x7b, 7, 39, f21, f9, f24",
+            ".insn r 0x7b, 7, 39, f20, f{lo}, f24",
+            ".insn r 0x7b, 7, 39, f21, f{hi}, f24",
             // FCVT.PS.PW.
             ".insn r 0x7b, 0, 104, f14, f14, f0",
             ".insn r 0x7b, 0, 104, f15, f15, f0",
@@ -682,16 +780,20 @@ unsafe fn accumulate_q8_0_columns(columns: usize, input: usize) {
             ".insn r 0x7b, 0, 8, f20, f20, f30",
             ".insn r 0x7b, 0, 8, f21, f21, f31",
             // acc_lo(j) += lo(j) x(j); acc_hi(j) += hi(j) x(j).
-            ".insn r4 0x5b, 0, 0, f0, f14, f10, f0",
-            ".insn r4 0x5b, 0, 0, f1, f15, f10, f1",
-            ".insn r4 0x5b, 0, 0, f2, f16, f11, f2",
-            ".insn r4 0x5b, 0, 0, f3, f17, f11, f3",
-            ".insn r4 0x5b, 0, 0, f4, f18, f12, f4",
-            ".insn r4 0x5b, 0, 0, f5, f19, f12, f5",
-            ".insn r4 0x5b, 0, 0, f6, f20, f13, f6",
-            ".insn r4 0x5b, 0, 0, f7, f21, f13, f7",
-            columns = in(reg) columns,
-            input = in(reg) input,
+            ".insn r4 0x5b, 0, 0, f0, f14, f{x0}, f0",
+            ".insn r4 0x5b, 0, 0, f1, f15, f{x0}, f1",
+            ".insn r4 0x5b, 0, 0, f2, f16, f{x1}, f2",
+            ".insn r4 0x5b, 0, 0, f3, f17, f{x1}, f3",
+            ".insn r4 0x5b, 0, 0, f4, f18, f{x2}, f4",
+            ".insn r4 0x5b, 0, 0, f5, f19, f{x2}, f5",
+            ".insn r4 0x5b, 0, 0, f6, f20, f{x3}, f6",
+            ".insn r4 0x5b, 0, 0, f7, f21, f{x3}, f7",
+            lo = const LO,
+            hi = const HI,
+            x0 = const X0,
+            x1 = const X0 + 1,
+            x2 = const X0 + 2,
+            x3 = const X0 + 3,
             options(nostack),
         )
     }

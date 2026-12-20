@@ -312,10 +312,15 @@ fn main() -> Result<()> {
         (F16, 896, 896, &[0, 224, 128, 64, 32][..]),
         (F16, 1152, 896, &[0, 224, 128, 64][..]),
         (F16, 9728, 896, &[0, 448, 304, 224][..]),
-        (Q8_0, 896, 4864, &[0, 1216, 608, 416, 320, 256, 160][..]),
-        (Q8_0, 896, 896, &[0, 224, 128, 64, 32][..]),
-        (Q8_0, 1152, 896, &[0, 224, 128, 64][..]),
-        (Q8_0, 9728, 896, &[0, 448, 320, 224][..]),
+        (
+            Q8_0,
+            896,
+            4864,
+            &[0, 1216, 608, 416, 320, 256, 192, 160][..],
+        ),
+        (Q8_0, 896, 896, &[0, 224, 160, 128, 96, 64, 32][..]),
+        (Q8_0, 1152, 896, &[0, 224, 128, 96, 64, 32][..]),
+        (Q8_0, 9728, 896, &[0, 448, 320, 224, 160][..]),
     ] {
         for &width in widths {
             let policy = if width == 0 { Unsplit } else { Columns(width) };
@@ -334,13 +339,19 @@ fn main() -> Result<()> {
     bench.launcher.set_matvec_split_policy(Auto);
     outcomes.push(evict_case(&bench)?);
 
-    for (name, length, range, in_place) in [
-        ("rms norm 896", 896, 1.0, false),
-        ("rms norm 4864", 4864, 100.0, false),
-        ("rms norm 4864, in place", 4864, 100.0, true),
-        ("rms norm 64, zero input", 64, 0.0, false),
+    for (name, length, vectors, range, in_place) in [
+        ("rms norm 896", 896, 1, 1.0, false),
+        ("rms norm 4864", 4864, 1, 100.0, false),
+        ("rms norm 4864, in place", 4864, 1, 100.0, true),
+        ("rms norm 64, zero input", 64, 1, 0.0, false),
+        ("rms norm 16 heads of 128, in place", 128, 16, 1.0, true),
+        ("rms norm 8 heads of 128", 128, 8, 10.0, false),
+        ("rms norm 40 vectors of 16", 16, 40, 1.0, false),
+        ("rms norm 2500 vectors of 64, in place", 64, 2500, 1.0, true),
     ] {
-        outcomes.push(rms_norm_case(&bench, name, length, range, in_place)?);
+        outcomes.push(rms_norm_case(
+            &bench, name, length, vectors, range, in_place,
+        )?);
     }
 
     for (name, length, in_place) in [
@@ -599,7 +610,7 @@ fn matvec_case(
 ) -> Result<bool> {
     let name = match format {
         MatrixFormat::F16 => name.to_string(),
-        MatrixFormat::Q8_0 => format!("{name} Q8_0"),
+        other => format!("{name} {other:?}"),
     };
     let name = name.as_str();
     bench.launcher.set_matvec_split_policy(policy);
@@ -629,6 +640,7 @@ fn matvec_case(
             let packed = bench.dev.upload(&pack_q8_0_matrix(rows, cols, &tensor)?)?;
             (packed.addr(), values)
         }
+        other => unreachable!("matvec_case generates no {other:?} weights"),
     };
     let matrix_bytes = format.matrix_bytes(rows, cols);
     let input_host = generator.vector(col_count, 1.0);
@@ -751,17 +763,24 @@ fn evict_case(bench: &Bench) -> Result<bool> {
 // RMS normalisation and SwiGLU
 // ---------------------------------------------------------------------------
 
+/// `vectors` vectors of `length` elements normalised with one weight
+/// vector; the elements of vector `v` lie within `range (v + 1)`, so that
+/// each vector has its own factor.
 fn rms_norm_case(
     bench: &Bench,
     name: &str,
     length: u32,
+    vectors: u32,
     range: f32,
     in_place: bool,
 ) -> Result<bool> {
     let elements = length as usize;
     let epsilon = 1e-6_f32;
-    let mut generator = XorShift(0xD1B5_4A32_D192_ED03 ^ u64::from(length));
-    let input_host = generator.vector(elements, range);
+    let mut generator =
+        XorShift(0xD1B5_4A32_D192_ED03 ^ u64::from(length) ^ (u64::from(vectors) << 32));
+    let input_host: Vec<f32> = (0..vectors)
+        .flat_map(|vector| generator.vector(elements, range * (vector + 1) as f32))
+        .collect();
     let weight_host: Vec<f32> = generator
         .vector(elements, 0.5)
         .into_iter()
@@ -773,26 +792,40 @@ fn rms_norm_case(
     let output = if in_place {
         input
     } else {
-        bench.nan_buffer(elements)?
+        bench.nan_buffer(input_host.len())?
     };
-    let result =
-        bench
-            .launcher
-            .rms_norm(input.addr(), weight.addr(), output.addr(), length, epsilon)?;
+    let result = bench.launcher.rms_norm_vectors(
+        input.addr(),
+        weight.addr(),
+        output.addr(),
+        length,
+        vectors,
+        epsilon,
+    )?;
     let device = bench.dev.download(&output)?;
 
-    let mean_square = input_host
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        / elements as f64;
-    let scale = 1.0 / (mean_square + f64::from(epsilon)).sqrt();
     let mut check = Check::new(name);
-    for (index, ((&x, &w), &value)) in input_host.iter().zip(&weight_host).zip(&device).enumerate()
+    for (vector, (inputs, values)) in input_host
+        .chunks_exact(elements)
+        .zip(device.chunks_exact(elements))
+        .enumerate()
     {
-        let expected = f64::from(x) * scale * f64::from(w);
-        let tolerance = RMS_NORM_RELATIVE_TOLERANCE * expected.abs();
-        check.near(|| format!("element {index}"), expected, value, tolerance);
+        let mean_square = inputs
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / elements as f64;
+        let scale = 1.0 / (mean_square + f64::from(epsilon)).sqrt();
+        for (index, ((&x, &w), &value)) in inputs.iter().zip(&weight_host).zip(values).enumerate() {
+            let expected = f64::from(x) * scale * f64::from(w);
+            let tolerance = RMS_NORM_RELATIVE_TOLERANCE * expected.abs();
+            check.near(
+                || format!("vector {vector}, element {index}"),
+                expected,
+                value,
+                tolerance,
+            );
+        }
     }
     Ok(check.report(&bench.timing(&result, None)))
 }

@@ -281,16 +281,22 @@ pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
     (group as u64 * (splits as u64 - 1) + split as u64 - 1) * MATVEC_SLOT_BYTES
 }
 
-/// Arguments of [`DECODE_OPERATOR_RMS_NORM`]:
-/// `output[i] = input[i] / sqrt(mean(input^2) + epsilon) * weight[i]`.
+/// Arguments of [`DECODE_OPERATOR_RMS_NORM`]: for each of `vectors`
+/// consecutive vectors `x` of `length` elements,
+/// `output[i] = x[i] / sqrt(mean(x^2) + epsilon) * weight[i]`, with one
+/// weight vector shared by all.
 ///
-/// When `output` is disjoint from `input`, line `l` of the output is
-/// computed by worker `l % (32 n_shires)`, and every such worker computes
-/// the mean square of the whole input itself, in the same order, so that
-/// all obtain the same factor. `output` may equal `input`; worker 0 then
-/// computes every line alone. The reciprocal square root is formed from
-/// FLOG.PS and FEXP.PS, refined by one Newton step, since FSQRT.PS and
-/// FDIV.PS trap to emulation.
+/// A single vector (`vectors = 1`) is divided by lines: when `output` is
+/// disjoint from `input`, line `l` of the output is computed by worker `l %
+/// (32 n_shires)`, and every such worker computes the mean square of the
+/// whole input itself, in the same order, so that all obtain the same
+/// factor; when `output` equals `input`, worker 0 computes every line alone.
+/// Several vectors (the heads of a query or key projection, normalised
+/// before the rotary embedding) are divided whole: vector `v` is computed by
+/// worker `v % (32 n_shires)`, which reads all of it before writing any of
+/// it, so that `output` may equal `input` without restriction. The
+/// reciprocal square root is formed from FLOG.PS and FEXP.PS, refined by
+/// one Newton step, since FSQRT.PS and FDIV.PS trap to emulation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmsNormArgs {
@@ -298,20 +304,21 @@ pub struct RmsNormArgs {
     pub operator: u32,
     /// Participating shires.
     pub n_shires: u32,
-    /// Device address of the input vector, `length` f32.
+    /// Device address of the input vectors, `vectors length` f32.
     pub input: u64,
     /// Device address of the weight vector, `length` f32.
     pub weight: u64,
-    /// Device address of the output vector, `length` f32.
+    /// Device address of the output vectors, `vectors length` f32.
     pub output: u64,
-    /// Elements; a nonzero multiple of [`DECODE_BLOCK`].
+    /// Elements of each vector; a nonzero multiple of [`DECODE_BLOCK`].
     pub length: u32,
     /// Bit pattern of the f32 `epsilon`.
     pub epsilon_bits: u32,
     /// Bit pattern of the f32 `1 / length`.
     pub inverse_length_bits: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Vectors, nonzero (zero in et-llm 0.5, where the field was reserved,
+    /// and now rejected).
+    pub vectors: u32,
 }
 
 // SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.

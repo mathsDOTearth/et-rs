@@ -9,8 +9,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 ## [Unreleased]
 
 The Q8_0 matrix-vector product, for GGUF Q8_0 weights uploaded without
-dequantisation (1.0625 bytes per weight, against 2 in f16). `decode-rs`
-gains operator 10, so it and the host crate must be of the same version.
+dequantisation (1.0625 bytes per weight, against 2 in f16), and the
+per-head RMS normalisation of the query and key vectors of Qwen3.
+`decode-rs` gains operator 10 and `RmsNormArgs` gains a field, so it and
+the host crate must be of the same version. `MatrixFormat` and
+`DecodeOperator` are now `#[non_exhaustive]`, so that further formats and
+operators can be added in minor releases.
 
 ### Added
 
@@ -45,8 +49,38 @@ gains operator 10, so it and the host crate must be of the same version.
   splits and split-width sweeps of the f16 cases, from tensors whose rows
   have only subnormal scales, the largest admitted scale or random normal
   scales, against an f64 product of the exact weights.
+- **`et-llm-rs`**: RMS normalisation of several vectors with one weight
+  vector, the per-head norm of Qwen3: `RmsNormArgs::vectors`,
+  `rms_norm_vectors_args`, `DecodeLauncher::rms_norm_vectors` and
+  `DecodeProgram::rms_norm_vectors`; the former functions normalise one
+  vector. In `decode-rs`, each worker normalises whole vectors in turn
+  when there are several, and the output may be the input.
+- **`et-llm-rs`**: `DecoderLayer::query_norm` and `DecoderLayer::key_norm`,
+  optional weights of `head_dim` f32 elements; when present,
+  `Decoder::layers` normalises each query and key head after the QKV
+  product, before the rotary embedding.
+- **`et-llm-rs`**: multi-vector RMS normalisation cases in the `decode`
+  example (16 heads of 128 in place, 8 heads of 128, 40 vectors of 16, and
+  2500 vectors of 64, more than one per worker), and wider split sweeps of
+  the Q8_0 shapes.
 
 ### Changed
+
+- **`et-llm-k-rs`**: the Q8_0 product loads ahead: the weights and inputs
+  of the next four columns, and at the end of a block the scales, weights
+  and inputs of the next block, are loaded into a second register bank
+  before the arithmetic of the current four columns, so that the latency
+  of each load overlaps the arithmetic rather than following it.
+- **`et-llm-rs`** (breaking): `MatrixFormat` and `DecodeOperator` are
+  `#[non_exhaustive]`; `DecodeOperator::ALL` is a slice rather than an
+  array of fixed length; the `totals` and `phase_totals` fields of
+  `LaunchProfile` are private (`LaunchProfile::total` and
+  `LaunchProfile::phase_total` give their entries).
+- **`et-llm-rs`** (breaking): the `reserved` field of `RmsNormArgs` is
+  `vectors`, the number of vectors normalised, which must be nonzero; zero,
+  the value of the reserved field in 0.5, is rejected by `decode-rs`.
+- **`et-llm-rs`** (breaking): `DecoderLayer` has the fields `query_norm`
+  and `key_norm` (`None` gives the former behaviour).
 
 - **`et-llm-rs`** (breaking): the matrices of `DecoderLayer` (`qkv`,
   `attention_output`, `gate_up`, `down`) and `DecoderWeights::output` are

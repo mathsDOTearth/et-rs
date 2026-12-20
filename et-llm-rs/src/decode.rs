@@ -33,7 +33,7 @@
 //! [`ProgramArgs`] and [`BARRIER_MAX_SHIRES`]). The barrier uses the
 //! synchronisation hardware of each shire, not memory; the launcher owns a
 //! device record in which the program accumulates the cycles of each kind of
-//! phase ([`LaunchProfile::phase_totals`]).
+//! phase ([`LaunchProfile::phase_total`]).
 //!
 //! A matrix-vector product with too few row groups of 16 to occupy the
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
@@ -314,8 +314,10 @@ pub(crate) fn check_q8_0_columns(name: &str, value: u32) -> Result<()> {
     Ok(())
 }
 
-/// Storage format of the weights of a matrix-vector product.
+/// Storage format of the weights of a matrix-vector product. Further formats
+/// may be added in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MatrixFormat {
     /// f16, packed by [`pack_f16_matrix`]; [`DECODE_OPERATOR_MATVEC_F16`].
     #[default]
@@ -914,13 +916,11 @@ pub enum MatvecSplitPolicy {
     Columns(u32),
 }
 
-/// Arguments of [`DECODE_OPERATOR_RMS_NORM`].
+/// Arguments of [`DECODE_OPERATOR_RMS_NORM`] for one vector of `length`
+/// elements: [`rms_norm_vectors_args`] with `vectors = 1`.
 ///
 /// # Errors
-/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
-/// nonzero multiple of [`DECODE_BLOCK`], `epsilon` is negative or not
-/// finite, a buffer is zero, unaligned or overflows, `output` overlaps
-/// `weight`, or `output` is neither `input` nor disjoint from it.
+/// As [`rms_norm_vectors_args`].
 pub fn rms_norm_args(
     n_shires: u32,
     input: u64,
@@ -929,17 +929,45 @@ pub fn rms_norm_args(
     length: u32,
     epsilon: f32,
 ) -> Result<RmsNormArgs> {
+    rms_norm_vectors_args(n_shires, input, weight, output, length, 1, epsilon)
+}
+
+/// Arguments of [`DECODE_OPERATOR_RMS_NORM`] for `vectors` consecutive
+/// vectors of `length` elements, each normalised by its own mean square and
+/// scaled by the one weight vector of `length` elements: with `length` the
+/// head dimension and `vectors` the head count, the normalisation of each
+/// query or key head that Qwen3 applies before the rotary embedding.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `vectors` is zero, `epsilon` is
+/// negative or not finite, a buffer is zero, unaligned or overflows,
+/// `output` overlaps `weight`, or `output` is neither `input` nor disjoint
+/// from it.
+pub fn rms_norm_vectors_args(
+    n_shires: u32,
+    input: u64,
+    weight: u64,
+    output: u64,
+    length: u32,
+    vectors: u32,
+    epsilon: f32,
+) -> Result<RmsNormArgs> {
     check_shires(n_shires)?;
     check_whole_lines("length", length)?;
+    if vectors == 0 {
+        return Err(limit("vectors must be nonzero".to_owned()));
+    }
     if !(epsilon.is_finite() && epsilon >= 0.0) {
         return Err(limit(format!(
             "epsilon ({epsilon}) must be finite and non-negative"
         )));
     }
     let bytes = u64::from(length) * 4;
-    let input_extent = Extent::new("input", input, bytes).check()?;
+    let vectors_bytes = bytes * u64::from(vectors);
+    let input_extent = Extent::new("input", input, vectors_bytes).check()?;
     let weight_extent = Extent::new("weight", weight, bytes).check()?;
-    let output_extent = Extent::new("output", output, bytes).check()?;
+    let output_extent = Extent::new("output", output, vectors_bytes).check()?;
     output_extent.check_same_or_disjoint(input_extent)?;
     output_extent.check_disjoint(weight_extent)?;
     Ok(RmsNormArgs {
@@ -951,7 +979,7 @@ pub fn rms_norm_args(
         length,
         epsilon_bits: epsilon.to_bits(),
         inverse_length_bits: (1.0 / length as f32).to_bits(),
-        reserved: 0,
+        vectors,
     })
 }
 
@@ -1235,8 +1263,9 @@ fn program_args(header: &ProgramArgs, phases: &[[u8; PROGRAM_PHASE_BYTES]]) -> V
 // ---------------------------------------------------------------------------
 
 /// The operators of the `decode-rs` image, for the accounting of device
-/// cycles.
+/// cycles. Further operators may be added in minor releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DecodeOperator {
     ConvertF16,
     MatvecF16,
@@ -1252,9 +1281,8 @@ pub enum DecodeOperator {
 }
 
 impl DecodeOperator {
-    /// Every operator, in the order of its code and of
-    /// [`LaunchProfile::totals`].
-    pub const ALL: [DecodeOperator; 11] = [
+    /// Every operator, in the order of its code.
+    pub const ALL: &'static [DecodeOperator] = &[
         DecodeOperator::ConvertF16,
         DecodeOperator::MatvecF16,
         DecodeOperator::RmsNorm,
@@ -1307,6 +1335,10 @@ impl DecodeOperator {
     }
 }
 
+/// Number of operators, and length of the tables of a [`LaunchProfile`].
+const OPERATOR_COUNT: usize = DecodeOperator::ALL.len();
+const _: () = assert!(OPERATOR_COUNT == crate::abi::DECODE_OPERATORS as usize);
+
 /// Launches and device execution cycles of one operator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OperatorTotal {
@@ -1329,15 +1361,16 @@ pub struct PhaseTotal {
 }
 
 /// Launches and device execution cycles of each operator, and the phases
-/// and cycles of each operator within programs.
+/// and cycles of each operator within programs; read through
+/// [`total`](Self::total) and [`phase_total`](Self::phase_total).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaunchProfile {
     /// Totals of the launches of each operator, indexed as
     /// [`DecodeOperator::ALL`]; the launches of programs are those of
     /// [`DecodeOperator::Program`].
-    pub totals: [OperatorTotal; DecodeOperator::ALL.len()],
+    totals: [OperatorTotal; OPERATOR_COUNT],
     /// Totals of the phases of programs, indexed as [`DecodeOperator::ALL`].
-    pub phase_totals: [PhaseTotal; DecodeOperator::ALL.len()],
+    phase_totals: [PhaseTotal; OPERATOR_COUNT],
 }
 
 impl LaunchProfile {
@@ -1470,7 +1503,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         let words = self
             .dev
             .download_slice::<u64>(self.record_address(), PROGRAM_RECORD_BYTES as usize / 8)?;
-        for operator in DecodeOperator::ALL {
+        for &operator in DecodeOperator::ALL {
             let word = program_record_offset(operator.code()) as usize / 8;
             profile.phase_totals[operator.index()] = PhaseTotal {
                 phases: words[word],
@@ -1678,9 +1711,34 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         length: u32,
         epsilon: f32,
     ) -> Result<LaunchResult> {
+        self.rms_norm_vectors(input, weight, output, length, 1, epsilon)
+    }
+
+    /// [`DECODE_OPERATOR_RMS_NORM`] of several vectors; see
+    /// [`rms_norm_vectors_args`].
+    ///
+    /// # Errors
+    /// As [`rms_norm_vectors_args`]; launch and transport errors.
+    pub fn rms_norm_vectors(
+        &self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        vectors: u32,
+        epsilon: f32,
+    ) -> Result<LaunchResult> {
         self.launch(
             DecodeOperator::RmsNorm,
-            &rms_norm_args(self.n_shires, input, weight, output, length, epsilon)?,
+            &rms_norm_vectors_args(
+                self.n_shires,
+                input,
+                weight,
+                output,
+                length,
+                vectors,
+                epsilon,
+            )?,
         )
     }
 
@@ -1892,12 +1950,31 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         length: u32,
         epsilon: f32,
     ) -> Result<()> {
-        let args = rms_norm_args(
+        self.rms_norm_vectors(input, weight, output, length, 1, epsilon)
+    }
+
+    /// Appends [`DECODE_OPERATOR_RMS_NORM`] of several vectors; see
+    /// [`rms_norm_vectors_args`].
+    ///
+    /// # Errors
+    /// As [`rms_norm_vectors_args`]; [`Error::Limit`] when the program is
+    /// full.
+    pub fn rms_norm_vectors(
+        &mut self,
+        input: u64,
+        weight: u64,
+        output: u64,
+        length: u32,
+        vectors: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        let args = rms_norm_vectors_args(
             self.launcher.n_shires,
             input,
             weight,
             output,
             length,
+            vectors,
             epsilon,
         )?;
         self.push(DecodeOperator::RmsNorm, &args)
@@ -1971,6 +2048,7 @@ pub(crate) trait OperatorQueue {
         weight: u64,
         output: u64,
         length: u32,
+        vectors: u32,
         epsilon: f32,
     ) -> Result<()>;
 
@@ -2011,9 +2089,11 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         weight: u64,
         output: u64,
         length: u32,
+        vectors: u32,
         epsilon: f32,
     ) -> Result<()> {
-        DecodeLauncher::rms_norm(*self, input, weight, output, length, epsilon).map(drop)
+        DecodeLauncher::rms_norm_vectors(*self, input, weight, output, length, vectors, epsilon)
+            .map(drop)
     }
 
     fn matvec(
@@ -2062,9 +2142,10 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         weight: u64,
         output: u64,
         length: u32,
+        vectors: u32,
         epsilon: f32,
     ) -> Result<()> {
-        DecodeProgram::rms_norm(self, input, weight, output, length, epsilon)
+        DecodeProgram::rms_norm_vectors(self, input, weight, output, length, vectors, epsilon)
     }
 
     fn matvec(
@@ -2117,7 +2198,7 @@ mod tests {
 
     #[test]
     fn profile_follows_operator_codes() {
-        for (index, operator) in DecodeOperator::ALL.into_iter().enumerate() {
+        for (index, &operator) in DecodeOperator::ALL.iter().enumerate() {
             assert_eq!(operator.code() as usize, index);
         }
         let mut profile = LaunchProfile::default();
@@ -2679,6 +2760,44 @@ mod tests {
             BASE + 0x2000,
             896,
             f32::NAN
+        )));
+        assert_eq!(args.vectors, 1);
+    }
+
+    #[test]
+    fn rms_norm_of_vectors_covers_every_vector() {
+        // Sixteen query heads of 128 normalised in place.
+        let args = rms_norm_vectors_args(1, BASE, BASE + 0x2000, BASE, 128, 16, 1e-6).unwrap();
+        assert_eq!((args.length, args.vectors), (128, 16));
+        assert_eq!(f32::from_bits(args.inverse_length_bits), 1.0 / 128.0);
+        assert!(is_limit(rms_norm_vectors_args(
+            1,
+            BASE,
+            BASE + 0x2000,
+            BASE,
+            128,
+            0,
+            1e-6
+        )));
+        // The weight inside the vectors, though beyond the first.
+        assert!(is_limit(rms_norm_vectors_args(
+            1,
+            BASE,
+            BASE + 0x1000,
+            BASE,
+            128,
+            16,
+            1e-6
+        )));
+        // An output that overlaps the input without equalling it.
+        assert!(is_limit(rms_norm_vectors_args(
+            1,
+            BASE,
+            BASE + 0x4000,
+            BASE + 0x200,
+            128,
+            16,
+            1e-6
         )));
     }
 

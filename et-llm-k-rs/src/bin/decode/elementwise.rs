@@ -69,23 +69,24 @@ impl LineShare {
 
 /// `DECODE_OPERATOR_RMS_NORM`.
 ///
-/// When `output` is disjoint from `input`, the output lines are dealt to
-/// the workers in turn, and every worker with a line computes the
-/// reciprocal square root from the whole input itself: the workers perform
-/// identical operations in an identical order, so they obtain identical
-/// factors and no worker waits for another. Each worker therefore makes one
-/// pass over the whole input, whose misses are serialised at about 150
-/// cycles per line, in place of the four passes over every line (input
-/// twice, weight and output) that one worker makes alone.
-/// When `output` equals `input`, a line written by one worker could be read
-/// by another that has not finished its sum, so worker 0 computes every
-/// line alone.
+/// A single vector is divided by lines. When `output` is disjoint from
+/// `input`, the output lines are dealt to the workers in turn, and every
+/// worker with a line computes the reciprocal square root from the whole
+/// input itself: the workers perform identical operations in an identical
+/// order, so they obtain identical factors and no worker waits for another.
+/// Each worker therefore makes one pass over the whole input, whose misses
+/// are serialised at about 150 cycles per line, in place of the four passes
+/// over every line (input twice, weight and output) that one worker makes
+/// alone. When `output` equals `input`, a line written by one worker could
+/// be read by another that has not finished its sum, so worker 0 computes
+/// every line alone.
 ///
-/// Registers: f0, f1 sum of squares; f2, f3 input; f4 mean square plus
-/// epsilon; f5 the reciprocal square root; f6..f9 constants and
-/// temporaries; f10..f13 the scaling pass.
+/// Several vectors are dealt whole to the workers in turn; each worker
+/// reads all of a vector before it writes any of it, and no other worker
+/// reads it, so `output` may equal `input`.
 pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length)
+        && args.vectors != 0
         && line_aligned(args.input)
         && line_aligned(args.weight)
         && line_aligned(args.output);
@@ -93,6 +94,48 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
         return STATUS_BAD_ARGUMENTS;
     }
     let lines = args.length as usize / 16;
+    let bytes = args.length as usize * 4;
+    let (input, weight, output) = (
+        args.input as usize,
+        args.weight as usize,
+        args.output as usize,
+    );
+    let mut line_buffer = LineBuffer::new();
+
+    if args.vectors > 1 {
+        let mut vectors = worker.items(args.vectors as usize).peekable();
+        if vectors.peek().is_none() {
+            return 0;
+        }
+        let share = LineShare {
+            first: 0,
+            step: 1,
+            lines,
+        };
+        // SAFETY: the launcher validated the input and output for `vectors`
+        // vectors and the weight for one, with `output` equal to or
+        // disjoint from `input`; this worker alone reads and writes the
+        // vectors dealt to it. The code between the PS instructions uses no
+        // floating point.
+        unsafe {
+            cache_invalidate(weight, bytes);
+            for vector in vectors {
+                let offset = vector * bytes;
+                cache_invalidate(input + offset, bytes);
+                normalise(
+                    args,
+                    input + offset,
+                    weight,
+                    output + offset,
+                    share,
+                    &mut line_buffer,
+                );
+                cache_writeback(output + offset, bytes);
+            }
+        }
+        return 0;
+    }
+
     let in_place = args.output == args.input;
     if (in_place && worker.index != 0) || worker.index >= lines {
         return 0;
@@ -110,13 +153,6 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
             lines,
         }
     };
-    let bytes = args.length as usize * 4;
-    let (input, weight, output) = (
-        args.input as usize,
-        args.weight as usize,
-        args.output as usize,
-    );
-    let mut line_buffer = LineBuffer::new();
     // SAFETY: the launcher validated the three vectors for `length`
     // elements, with `output` equal to or disjoint from `input`; this worker
     // alone writes the lines of its share, and when `output` equals `input`
@@ -125,10 +161,39 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     unsafe {
         cache_invalidate(input, bytes);
         share.maintain(weight, cache_invalidate);
+        normalise(args, input, weight, output, share, &mut line_buffer);
+        share.maintain(output, cache_writeback);
+    }
+    0
+}
 
+/// Writes the lines of `share` of the normalisation of the vector at
+/// `input` (of `share.lines` lines, scaled by the weight at `weight`) to
+/// `output`, with the epsilon and `1 / length` of `args`.
+///
+/// Registers: f0, f1 sum of squares; f2, f3 input; f4 mean square plus
+/// epsilon; f5 the reciprocal square root; f6..f9 constants and
+/// temporaries; f10..f13 the scaling pass.
+///
+/// # Safety
+/// The input lines and the weight and output lines of the share must be
+/// valid and current in this hart's caches, and the output lines belong to
+/// this hart alone; no FP register may hold a live value.
+#[inline(always)]
+unsafe fn normalise(
+    args: &RmsNormArgs,
+    input: usize,
+    weight: usize,
+    output: usize,
+    share: LineShare,
+    line_buffer: &mut LineBuffer,
+) {
+    // SAFETY: per the caller; the code between the PS instructions uses no
+    // floating point.
+    unsafe {
         broadcast_ps_bits(0, 0);
         broadcast_ps_bits(0, 1);
-        for line in 0..lines {
+        for line in 0..share.lines {
             let address = input + line * LINE;
             load_ps(2, address);
             load_ps(3, address + HIGH_HALF);
@@ -136,7 +201,7 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
             fmadd_ps::<1, 3, 3, 1>();
         }
         fadd_ps::<0, 0, 1>();
-        reduce_lanes_ps::<4, 0, 1, true>(&mut line_buffer);
+        reduce_lanes_ps::<4, 0, 1, true>(line_buffer);
 
         // f4 = sum / length + epsilon.
         broadcast_ps_bits(args.inverse_length_bits, 6);
@@ -171,9 +236,7 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
             store_ps(10, output + offset);
             store_ps(11, output + offset + HIGH_HALF);
         }
-        share.maintain(output, cache_writeback);
     }
-    0
 }
 
 /// `DECODE_OPERATOR_SWIGLU`: one output line at a time, dealt to the
