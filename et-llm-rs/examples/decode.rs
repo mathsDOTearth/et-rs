@@ -40,10 +40,13 @@
 //!   rotated queries and the caches must equal the host's bit for bit, and
 //!   cache positions not yet appended must remain untouched; the attention
 //!   operator is then run on the caches so produced;
-//! - attention over the cache, for grouped-query ratios 7:1, 4:1, 1:1 and
-//!   64:1 (two heads per Minion), `head_dim` 64 and 128, and position counts
-//!   that do and do not fill the last block of 16, with the unwritten cache
-//!   positions holding NaN;
+//! - attention over the cache, for grouped-query ratios 7:1, 6:1, 4:1, 1:1
+//!   and 64:1 (two heads per Minion), `head_dim` 64 and 128, and position
+//!   counts that do and do not fill the last block of 16, with the unwritten
+//!   cache positions holding NaN; each with the positions divided into
+//!   chunks by the launcher's policy and unsplit, and some with chosen
+//!   chunks of several blocks, a shorter last chunk, and fewer chunks than
+//!   output lines;
 //! - an unknown operator code, which the kernel must reject with a nonzero
 //!   status.
 //!
@@ -59,15 +62,15 @@ use std::env;
 
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, f16_matrix_bytes, key_cache_index, matvec_splits,
-    matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, decode_attention_chunks, f16_matrix_bytes,
+    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
 };
 use et_llm::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape, MatrixFormat,
-    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, f16_round, f32_from_f16_bits,
-    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q4_k_matrix,
-    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
-    rope_table,
+    AttentionSplitPolicy, DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape,
+    MatrixFormat, MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks,
+    f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
+    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min,
+    q6_k_block_quant, q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -550,22 +553,97 @@ fn main() -> Result<()> {
         outcomes.extend(rope_case(&bench, &case)?);
     }
 
-    for (name, query_heads, kv_heads, head_dim, context, positions) in [
-        ("attention 14:2 d 64, 1 position", 14, 2, 64, 64, 1),
-        ("attention 14:2 d 64, 37 positions", 14, 2, 64, 64, 37),
-        ("attention 32:8 d 128, 16 positions", 32, 8, 128, 128, 16),
-        ("attention 32:8 d 128, 100 positions", 32, 8, 128, 128, 100),
-        ("attention 16:16 d 64, 64 positions", 16, 16, 64, 64, 64),
-        ("attention 64:1 d 64, 33 positions", 64, 1, 64, 64, 33),
-        ("attention 14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000),
-    ] {
-        let shape = HeadShape {
-            query_heads,
-            kv_heads,
-            head_dim,
-            context,
-        };
-        outcomes.push(attention_case(&bench, name, &shape, positions)?);
+    // Each shape with the positions divided by the launcher's policy and
+    // unsplit, then chosen divisions: chunks of several blocks, a shorter
+    // last chunk, and output lines combined by fewer chunks than there are.
+    {
+        use AttentionSplitPolicy::{Auto, ChunkBlocks, Unsplit};
+        let mut attention_cases = Vec::new();
+        for (name, query_heads, kv_heads, head_dim, context, positions) in [
+            ("14:2 d 64, 1 position", 14, 2, 64, 64, 1),
+            ("14:2 d 64, 37 positions", 14, 2, 64, 64, 37),
+            ("32:8 d 128, 16 positions", 32, 8, 128, 128, 16),
+            ("32:8 d 128, 100 positions", 32, 8, 128, 128, 100),
+            ("16:16 d 64, 64 positions", 16, 16, 64, 64, 64),
+            ("64:1 d 64, 33 positions", 64, 1, 64, 64, 33),
+            ("14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000),
+            ("12:2 d 128, 32 of 1024", 12, 2, 128, 1024, 32),
+            ("12:2 d 128, 1000 of 1024", 12, 2, 128, 1024, 1000),
+        ] {
+            for policy in [Auto, Unsplit] {
+                attention_cases.push((
+                    name,
+                    query_heads,
+                    kv_heads,
+                    head_dim,
+                    context,
+                    positions,
+                    policy,
+                ));
+            }
+        }
+        attention_cases.extend([
+            (
+                "32:8 d 128, 100 positions",
+                32,
+                8,
+                128,
+                128,
+                100,
+                ChunkBlocks(3),
+            ),
+            (
+                "14:2 d 64, 1000 of 1024",
+                14,
+                2,
+                64,
+                1024,
+                1000,
+                ChunkBlocks(2),
+            ),
+            (
+                "14:2 d 64, 1000 of 1024",
+                14,
+                2,
+                64,
+                1024,
+                1000,
+                ChunkBlocks(4),
+            ),
+            (
+                "12:2 d 128, 1000 of 1024",
+                12,
+                2,
+                128,
+                1024,
+                1000,
+                ChunkBlocks(2),
+            ),
+        ]);
+        for (name, query_heads, kv_heads, head_dim, context, positions, policy) in attention_cases {
+            let shape = HeadShape {
+                query_heads,
+                kv_heads,
+                head_dim,
+                context,
+            };
+            let label = match policy {
+                Auto => {
+                    let chunk_blocks =
+                        decode_attention_chunk_blocks(query_heads, kv_heads, positions, n_shires);
+                    let chunks = decode_attention_chunks(positions, chunk_blocks);
+                    format!("attention {name}, {chunks} chunks")
+                }
+                Unsplit => format!("attention {name}, unsplit"),
+                ChunkBlocks(chunk_blocks) => {
+                    let chunks = decode_attention_chunks(positions, chunk_blocks);
+                    format!("attention {name}, {chunks} x {chunk_blocks} blocks")
+                }
+            };
+            bench.launcher.set_attention_split_policy(policy);
+            outcomes.push(attention_case(&bench, &label, &shape, positions)?);
+        }
+        bench.launcher.set_attention_split_policy(Auto);
     }
 
     outcomes.push(unknown_operator_case(&bench, &kernel, n_shires));

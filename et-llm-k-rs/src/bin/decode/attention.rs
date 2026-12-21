@@ -1,52 +1,91 @@
 //! Attention of one query per head over the key/value cache, for decoding.
 //!
-//! Query head `h` is computed by the worker that
-//! `et_llm::abi::decode_attention_worker` names, from key/value head
-//! `k = h / (query_heads / kv_heads)`, over positions `0 .. n`:
+//! The positions `0 .. n` are taken in blocks of 16, and the blocks in
+//! chunks of `chunk_blocks` (one chunk of every block when it is zero); there
+//! are `S` chunks (`et_llm::abi::decode_attention_chunks`). Each pair of a
+//! query head `h` and a chunk `c`, over positions `t0 .. t1`, is one item,
+//! computed by the worker that `et_llm::abi::decode_attention_worker` names,
+//! from key/value head `k = h / (query_heads / kv_heads)`:
 //!
 //! ```text
-//! q'      = q_h scale log2(e)                        workspace, head_dim f32
-//! s[t]    = q' . K_k[t]                              16 positions per block
-//! s[t]    = -inf                  for n <= t < 16 ceil(n / 16)
+//! s[t]    = (q_h . K_k[t]) scale log2(e)             16 positions per block
+//! s[t]    = -inf                  for t1 <= t < t0 + 16 (blocks of c)
 //! m       = max_t s[t]
 //! p[t]    = 2^(s[t] - m);  l = sum_t p[t]            FEXP.PS
-//! out_h   = (sum_t p[t] V_k[t]) FRCP(l)
+//! o       = sum_t p[t] V_k[t]
 //! ```
 //!
-//! The scores and probabilities occupy the remainder of the head's
-//! workspace region. Keys are stored transposed in blocks of 16 positions,
-//! so that block `b` contributes, for each dimension `j`, the product of the
-//! broadcast `q'[j]` with line `(b, j)`: the 16 scores of the block
+//! The scores and probabilities occupy the chunk's lines of the head's score
+//! region. Keys are stored transposed in blocks of 16 positions, so that
+//! block `b` contributes, for each dimension `j`, the product of the
+//! broadcast `q[j]` with line `(b, j)`: the 16 scores of the block
 //! accumulate in the lanes of one register pair, with no reduction across
-//! lanes. Values are stored by position; output line `r` accumulates
-//! `p[t]` (broadcast) times line `r` of value row `t`.
+//! lanes. Values are stored by position; output line `r` accumulates `p[t]`
+//! (broadcast) times line `r` of value row `t`.
 //!
-//! Registers: scores f0..f3 (two accumulator pairs, for even and odd
-//! dimensions), keys f4..f7, broadcast queries f8, f9; output f0..f3 (two
+//! With one chunk the item writes `o FRCP(l)` to the output. Otherwise it
+//! publishes `m`, `l` and `o` in its record, writes the record back to L3
+//! and then raises the record's flag (the launch epoch, also written back to
+//! L3). When every item of the worker has been published, the worker of item
+//! `(h, c)` combines output lines `r = c, c + S, ..` of head `h`: it polls
+//! the flags of the `S` records of the head in L3, invalidates the lines it
+//! reads, and accumulates over `c'`, with running maximum `M`, sum `L` and
+//! output line `O`,
+//!
+//! ```text
+//! M' = max(M, m_c');  L = L 2^(M - M') + l_c' 2^(m_c' - M');
+//! O = O 2^(M - M') + o_c',r 2^(m_c' - M');  M = M'
+//! ```
+//!
+//! starting from the record of chunk 0, and writes `O FRCP(L)`. No worker
+//! waits before it has published all of its items, so no wait is circular.
+//! A flag not seen within `COMBINE_TIMEOUT_CYCLES` leaves the worker's
+//! remaining output lines unwritten and the launch returns
+//! `STATUS_COMBINE_TIMEOUT`.
+//!
+//! Registers of an item: scores f0..f3 (two accumulator pairs, for even and
+//! odd dimensions), keys f4..f7, broadcast queries f8, f9; output f0..f3 (two
 //! pairs, for even and odd positions), broadcast probabilities f10, f11,
-//! values f12..f15; the scale f31; the maximum f20; the reciprocal of the
-//! sum f21.
+//! values f12..f15; the scale f31; the maximum f20; the sum f21, or its
+//! reciprocal. Registers of a combination: `O` f0, f1; `M` f20; `L` f21;
+//! `m_c'` f2; `l_c'` f3; `M'` f4; the factors `2^(M - M')` f5 and
+//! `2^(m_c' - M')` f6; `o_c',r` f7, f8.
 
-use core::ptr::write_volatile;
+use core::ptr::{read_volatile, write_volatile};
 
-use et_kernel::cache::{cache_invalidate, cache_writeback};
+use et_kernel::cache::{
+    CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback, cache_writeback_to,
+};
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, fmax_ps, fmul_ps, frcp_ps, fsub_ps, load_ps, store_ps,
 };
+use et_kernel::timestamp;
 use et_llm::abi::{
-    DecodeAttentionArgs, decode_attention_worker, decode_attention_workspace_bytes_per_head,
+    DECODE_BLOCK, DecodeAttentionArgs, DecodeAttentionItems, decode_attention_chunks,
+    decode_attention_record_lines, decode_attention_record_offset, decode_attention_scores_offset,
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
-use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, whole_lines};
+use crate::{
+    HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
+    whole_lines,
+};
 
 /// Bit pattern of f32 negative infinity.
 const NEGATIVE_INFINITY_BITS: u32 = 0xFF80_0000;
+/// Positions of one block, and lanes of one line.
+const BLOCK: usize = DECODE_BLOCK as usize;
+/// Cycles for which a combining worker polls the flag of a record before
+/// abandoning its output lines: about 3.6 s at 600 MHz. Every item is
+/// published without waiting, so the bound is reached only if a worker does
+/// not run.
+const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 
-/// `DECODE_OPERATOR_ATTENTION`: the query heads of this worker, one at a
-/// time.
+/// `DECODE_OPERATOR_ATTENTION`: the items of this worker, then, when the
+/// positions form more than one chunk, the output lines it combines.
 pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
-    let valid = args.kv_heads != 0
+    let valid = args.n_shires != 0
+        && args.kv_heads != 0
         && args.query_heads != 0
         && args.query_heads.is_multiple_of(args.kv_heads)
         && whole_lines(args.head_dim)
@@ -58,43 +97,77 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && line_aligned(args.value_cache)
         && line_aligned(args.output)
         && line_aligned(args.workspace);
-    if !valid {
+    let chunks = decode_attention_chunks(args.positions, args.chunk_blocks);
+    if !valid || (chunks > 1 && args.epoch == 0) {
         return STATUS_BAD_ARGUMENTS;
     }
-    for head in 0..args.query_heads {
-        let (shire, minion) =
-            decode_attention_worker(head, args.query_heads, args.kv_heads, args.n_shires);
-        if (shire, minion) == (worker.shire, worker.minion) {
-            // SAFETY: the launcher validated the buffers for the shape; the
-            // head's output and workspace belong to this worker alone.
-            unsafe { attend_one_head(args, head) };
+    if worker.shire >= args.n_shires {
+        return 0;
+    }
+    let items = DecodeAttentionItems::new(
+        worker.shire,
+        worker.minion,
+        chunks,
+        args.query_heads,
+        args.kv_heads,
+        args.n_shires,
+    );
+    for (head, chunk) in items.clone() {
+        // SAFETY: the launcher validated the buffers for the shape; the
+        // item's lines of the score region, its record and, with one chunk,
+        // the head's output belong to this worker alone.
+        unsafe { attend_one_chunk(args, head, chunk, chunks) };
+    }
+    if chunks == 1 {
+        return 0;
+    }
+    let output_lines = args.head_dim / DECODE_BLOCK;
+    for (head, chunk) in items {
+        if chunk < output_lines {
+            // SAFETY: as above; the output lines `chunk, chunk + chunks, ..`
+            // of the head are combined by this worker alone, and every record
+            // is published by its own worker without waiting.
+            if !unsafe { combine_output_lines(args, head, chunk, chunks) } {
+                return STATUS_COMBINE_TIMEOUT;
+            }
         }
     }
     0
 }
 
-/// Computes the output of query head `head`.
+/// Computes chunk `chunk` of query head `head`, of `chunks` chunks: with
+/// one chunk, the head's output; otherwise the chunk's record, published
+/// under the launch epoch.
 ///
 /// # Safety
 /// The buffers of `args` must be valid for its shape, and no other hart may
-/// access the head's output or workspace region.
-unsafe fn attend_one_head(args: &DecodeAttentionArgs, head: u32) {
+/// access the chunk's lines of the head's score region, its record or, with
+/// one chunk, the head's output.
+unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, chunks: u32) {
     let head_dim = args.head_dim as usize;
     let context = args.context as usize;
-    let positions = args.positions as usize;
-    let blocks = positions.div_ceil(16);
+    let all_blocks = (args.positions as usize).div_ceil(BLOCK);
+    let chunk_blocks = if chunks == 1 {
+        all_blocks
+    } else {
+        args.chunk_blocks as usize
+    };
+    let first_block = chunk as usize * chunk_blocks;
+    let blocks = chunk_blocks.min(all_blocks - first_block);
+    let first_position = first_block * BLOCK;
+    let positions = (args.positions as usize).min(first_position + blocks * BLOCK) - first_position;
     let group = args.query_heads / args.kv_heads;
     let kv_head = (head / group) as usize;
 
-    let query = args.query as usize + head as usize * head_dim * 4;
-    let output = args.output as usize + head as usize * head_dim * 4;
-    let keys = args.key_cache as usize + kv_head * context * head_dim * 4;
-    let values = args.value_cache as usize + kv_head * context * head_dim * 4;
-    let region_bytes = decode_attention_workspace_bytes_per_head(args.head_dim, args.context);
-    let scaled_query = args.workspace as usize + head as usize * region_bytes as usize;
-    let scores = scaled_query + head_dim * 4;
-    let workspace_bytes = (head_dim + blocks * 16) * 4;
     let row_bytes = head_dim * 4;
+    let query = args.query as usize + head as usize * row_bytes;
+    let keys =
+        args.key_cache as usize + kv_head * context * row_bytes + first_block * head_dim * LINE;
+    let values = args.value_cache as usize + (kv_head * context + first_position) * row_bytes;
+    let scores = args.workspace as usize
+        + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
+        + first_position * 4;
+    let scores_bytes = blocks * LINE;
     let mut line_buffer = LineBuffer::new();
 
     // SAFETY: the caller guarantees the buffers; the code between the PS
@@ -103,32 +176,27 @@ unsafe fn attend_one_head(args: &DecodeAttentionArgs, head: u32) {
         cache_invalidate(query, row_bytes);
         cache_invalidate(keys, blocks * head_dim * LINE);
         cache_invalidate(values, positions * row_bytes);
-        cache_invalidate(scaled_query, workspace_bytes);
+        cache_invalidate(scores, scores_bytes);
 
-        // q' = q scale log2(e).
+        // s = (q . K) scale log2(e), 16 positions at a time.
         broadcast_ps_bits(args.scale_log2_bits, 31);
-        for chunk in 0..head_dim / 8 {
-            load_ps(0, query + 32 * chunk);
-            fmul_ps::<0, 0, 31>();
-            store_ps(0, scaled_query + 32 * chunk);
-        }
-
-        // Scores, 16 positions at a time.
         for block in 0..blocks {
             for register in 0..4 {
                 broadcast_ps_bits(0, register);
             }
             let block_keys = keys + block * head_dim * LINE;
             for dimension in (0..head_dim).step_by(2) {
-                score_two_dimensions(block_keys + dimension * LINE, scaled_query + dimension * 4);
+                score_two_dimensions(block_keys + dimension * LINE, query + dimension * 4);
             }
             fadd_ps::<0, 0, 2>();
             fadd_ps::<1, 1, 3>();
+            fmul_ps::<0, 0, 31>();
+            fmul_ps::<1, 1, 31>();
             store_ps(0, scores + block * LINE);
             store_ps(1, scores + block * LINE + HIGH_HALF);
         }
         // Positions beyond the last of the final block are excluded.
-        for position in positions..blocks * 16 {
+        for position in positions..blocks * BLOCK {
             write_volatile((scores + position * 4) as *mut u32, NEGATIVE_INFINITY_BITS);
         }
 
@@ -144,7 +212,8 @@ unsafe fn attend_one_head(args: &DecodeAttentionArgs, head: u32) {
         fmax_ps::<0, 0, 1>();
         reduce_lanes_ps::<20, 0, 1, false>(&mut line_buffer);
 
-        // p[t] = 2^(s[t] - m), in place; l = sum_t p[t]; f21 = 1 / l.
+        // p[t] = 2^(s[t] - m), in place; l = sum_t p[t], into every lane of
+        // f21.
         broadcast_ps_bits(0, 4);
         broadcast_ps_bits(0, 5);
         for block in 0..blocks {
@@ -162,10 +231,20 @@ unsafe fn attend_one_head(args: &DecodeAttentionArgs, head: u32) {
         }
         fadd_ps::<4, 4, 5>();
         reduce_lanes_ps::<21, 4, 5, true>(&mut line_buffer);
-        frcp_ps(21);
 
-        // out = (sum_t p[t] V[t]) / l, one output line at a time.
-        for line in 0..head_dim / 16 {
+        // One chunk: out = o / l, to the output. Several: o, after the
+        // statistics line, to the record.
+        let (destination, record) = if chunks == 1 {
+            frcp_ps(21);
+            (args.output as usize + head as usize * row_bytes, 0)
+        } else {
+            let record = args.workspace as usize
+                + decode_attention_record_offset(head, chunk, args.head_dim, args.context) as usize;
+            store_ps(20, record);
+            store_ps(21, record + HIGH_HALF);
+            (record + LINE, record)
+        };
+        for line in 0..head_dim / BLOCK {
             for register in 0..4 {
                 broadcast_ps_bits(0, register);
             }
@@ -184,19 +263,121 @@ unsafe fn attend_one_head(args: &DecodeAttentionArgs, head: u32) {
             }
             fadd_ps::<0, 0, 2>();
             fadd_ps::<1, 1, 3>();
-            fmul_ps::<0, 0, 21>();
-            fmul_ps::<1, 1, 21>();
-            store_ps(0, output + line * LINE);
-            store_ps(1, output + line * LINE + HIGH_HALF);
+            if chunks == 1 {
+                fmul_ps::<0, 0, 21>();
+                fmul_ps::<1, 1, 21>();
+            }
+            store_ps(0, destination + line * LINE);
+            store_ps(1, destination + line * LINE + HIGH_HALF);
         }
 
-        cache_writeback(output, row_bytes);
-        cache_writeback(scaled_query, workspace_bytes);
+        cache_writeback(scores, scores_bytes);
+        if chunks == 1 {
+            cache_writeback(destination, row_bytes);
+        } else {
+            // The statistics and output lines reach L3 before the flag.
+            let flag = record + (decode_attention_record_lines(args.head_dim) as usize - 1) * LINE;
+            cache_writeback_to(CacheDest::L3, record, flag - record);
+            write_volatile(flag as *mut u32, args.epoch);
+            cache_writeback_to(CacheDest::L3, flag, LINE);
+        }
     }
 }
 
+/// Combines output lines `first_line, first_line + chunks, ..` of query head
+/// `head` from the records of its `chunks` chunks, and writes them to the
+/// output. Returns `false` if a flag does not hold the launch epoch within
+/// [`COMBINE_TIMEOUT_CYCLES`].
+///
+/// # Safety
+/// The buffers of `args` must be valid for its shape, the output lines must
+/// be written by no other hart, and every record of the head must be
+/// published, without waiting, by its own worker.
+unsafe fn combine_output_lines(
+    args: &DecodeAttentionArgs,
+    head: u32,
+    first_line: u32,
+    chunks: u32,
+) -> bool {
+    let output_lines = (args.head_dim / DECODE_BLOCK) as usize;
+    let record_lines = decode_attention_record_lines(args.head_dim) as usize;
+    let record = |chunk: u32| {
+        args.workspace as usize
+            + decode_attention_record_offset(head, chunk, args.head_dim, args.context) as usize
+    };
+    let output = args.output as usize + head as usize * args.head_dim as usize * 4;
+    let lines = (first_line as usize..output_lines).step_by(chunks as usize);
+
+    // SAFETY: the caller guarantees the buffers. Each record is written
+    // back to L3 before its flag is raised, and is invalidated only after
+    // the flag is seen, so invalidation discards no data. The code between
+    // the PS instructions uses no floating point.
+    unsafe {
+        for chunk in 0..chunks {
+            let flag = record(chunk) + (record_lines - 1) * LINE;
+            let start = timestamp();
+            loop {
+                cache_invalidate_to(CacheDest::L3, flag, LINE);
+                if read_volatile(flag as *const u32) == args.epoch {
+                    break;
+                }
+                // timestamp() guards against the late carry of hpmcounter3;
+                // the difference saturates regardless.
+                if timestamp().saturating_sub(start) > COMBINE_TIMEOUT_CYCLES {
+                    return false;
+                }
+            }
+            let base = record(chunk);
+            cache_invalidate_to(CacheDest::L3, base, LINE);
+            for line in lines.clone() {
+                cache_invalidate_to(CacheDest::L3, base + (1 + line) * LINE, LINE);
+            }
+        }
+
+        for line in lines {
+            let base = record(0);
+            load_ps(20, base);
+            load_ps(21, base + HIGH_HALF);
+            load_ps(0, base + (1 + line) * LINE);
+            load_ps(1, base + (1 + line) * LINE + HIGH_HALF);
+            for chunk in 1..chunks {
+                let base = record(chunk);
+                load_ps(2, base);
+                load_ps(3, base + HIGH_HALF);
+                load_ps(7, base + (1 + line) * LINE);
+                load_ps(8, base + (1 + line) * LINE + HIGH_HALF);
+                // M' = max(M, m_c'); f5 = 2^(M - M'); f6 = 2^(m_c' - M').
+                fmax_ps::<4, 20, 2>();
+                fsub_ps::<5, 20, 4>();
+                fsub_ps::<6, 2, 4>();
+                fexp_ps(5);
+                fexp_ps(6);
+                fmax_ps::<20, 20, 2>();
+                // L = L f5 + l_c' f6; O = O f5 + o_c',r f6.
+                fmul_ps::<21, 21, 5>();
+                fmul_ps::<3, 3, 6>();
+                fadd_ps::<21, 21, 3>();
+                fmul_ps::<0, 0, 5>();
+                fmul_ps::<1, 1, 5>();
+                fmul_ps::<7, 7, 6>();
+                fmul_ps::<8, 8, 6>();
+                fadd_ps::<0, 0, 7>();
+                fadd_ps::<1, 1, 8>();
+            }
+            frcp_ps(21);
+            fmul_ps::<0, 0, 21>();
+            fmul_ps::<1, 1, 21>();
+            let destination = output + line * LINE;
+            store_ps(0, destination);
+            store_ps(1, destination + HIGH_HALF);
+            cache_writeback(destination, LINE);
+        }
+    }
+    true
+}
+
 /// Accumulates dimensions `j` and `j + 1` of a key block into the scores:
-/// `f0, f1 += K[j] q'[j]`, `f2, f3 += K[j + 1] q'[j + 1]`.
+/// `f0, f1 += K[j] q[j]`, `f2, f3 += K[j + 1] q[j + 1]`.
 ///
 /// # Safety
 /// `keys` must address two readable lines and `query` two readable f32;

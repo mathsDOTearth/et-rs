@@ -561,13 +561,40 @@ const _: () = assert!(core::mem::size_of::<SwigluArgs>() == 32);
 ///
 /// over cache positions `0 .. positions`.
 ///
+/// # Work items
+/// The positions are taken in blocks of [`DECODE_BLOCK`], and the blocks in
+/// chunks of `chunk_blocks`, the last chunk possibly shorter;
+/// [`decode_attention_chunks`] gives their number `S`, which is 1 when
+/// `chunk_blocks` is zero or covers every block. Each pair of a query head
+/// and a chunk is one work item, computed by the worker that
+/// [`decode_attention_worker`] names; [`DecodeAttentionItems`] enumerates
+/// the items of a worker.
+///
 /// # Algorithm
-/// Each query head is computed by one worker ([`decode_attention_worker`]),
-/// in three passes over its workspace region: the scores of all positions,
-/// 16 at a time from the transposed key blocks; the maximum, then the
-/// exponentials and their sum (FEXP.PS); finally the weighted sum of the
-/// value rows, normalised by FRCP.PS of the sum. The scale is applied to the
-/// query, with the factor `log2(e)` that FEXP.PS (`2^x`) requires.
+/// An item computes the scores of its positions, 16 at a time from the
+/// transposed key blocks, as the product of the query with the keys
+/// multiplied by `scale log2(e)` (the factor `log2(e)` because FEXP.PS
+/// computes `2^x`). It then forms their maximum `m`, the exponentials
+/// `p = 2^(s - m)` (FEXP.PS) and their sum `l`, and the weighted sum `o`
+/// of the value rows. The scores and exponentials occupy the item's lines
+/// of the head's score region ([`decode_attention_scores_offset`]).
+///
+/// When `S = 1` the item writes `o FRCP(l)` to the output. Otherwise it
+/// publishes `m`, `l` and `o` in its record
+/// ([`decode_attention_record_offset`]), writes the record back to L3 and
+/// then raises the record's flag, the nonzero launch `epoch`, also written
+/// back to L3. After every item of a worker has been published, the worker
+/// of item `(h, c)` combines the output lines `r = c, c + S, ..` of head
+/// `h`: it waits for the flags of all `S` records of the head and forms
+///
+/// ```text
+/// M = max_c m_c,   L = sum_c l_c 2^(m_c - M),   O_r = sum_c o_c,r 2^(m_c - M)
+/// output line r = O_r FRCP(L)
+/// ```
+///
+/// incrementally over `c = 0, 1, ..`, rescaling the running sums whenever
+/// the running maximum rises. Every worker publishes all of its items
+/// before it waits for any flag, so no wait is circular.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeAttentionArgs {
@@ -599,11 +626,17 @@ pub struct DecodeAttentionArgs {
     pub context: u32,
     /// Bit pattern of the f32 `scale log2(e)`.
     pub scale_log2_bits: u32,
+    /// Blocks of [`DECODE_BLOCK`] positions in each chunk; zero for one
+    /// chunk of every position.
+    pub chunk_blocks: u32,
+    /// Launch epoch, distinct from that of the previous use of the
+    /// workspace; nonzero when there is more than one chunk.
+    pub epoch: u32,
 }
 
-// SAFETY: repr(C), two u32, five u64 and six u32 fields, no padding.
+// SAFETY: repr(C), two u32, five u64 and eight u32 fields, no padding.
 unsafe impl DeviceArgs for DecodeAttentionArgs {}
-const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 72);
+const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 80);
 
 /// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
 /// `[address, address + bytes)` from its L1 and L2 caches and from L3, its
@@ -1294,11 +1327,33 @@ pub const fn rope_table_index(position: u32, pair: u32, rotated_dimensions: u32)
     (position as u64 * (rotated_dimensions as u64 / 2) + pair as u64) * 2
 }
 
+/// Chunks of the positions `0 .. positions` of
+/// [`DECODE_OPERATOR_ATTENTION`] when each holds `chunk_blocks` blocks of
+/// [`DECODE_BLOCK`] positions: 1 when `chunk_blocks` is zero.
+pub const fn decode_attention_chunks(positions: u32, chunk_blocks: u32) -> u32 {
+    if chunk_blocks == 0 {
+        1
+    } else {
+        positions.div_ceil(DECODE_BLOCK).div_ceil(chunk_blocks)
+    }
+}
+
+/// Lines of one record of [`DECODE_OPERATOR_ATTENTION`] for heads of
+/// dimension `head_dim`: the statistics line (the maximum `m` in lanes
+/// `0 .. 8`, the sum `l` in lanes `8 .. 16`), the `head_dim / 16` lines of
+/// the unnormalised output `o`, and the flag line, whose first word holds
+/// the epoch of the launch that published the record.
+pub const fn decode_attention_record_lines(head_dim: u32) -> u32 {
+    head_dim / DECODE_BLOCK + 2
+}
+
 /// Bytes of the workspace region of one query head of
-/// [`DECODE_OPERATOR_ATTENTION`]: the scaled query (`head_dim` f32) and the
-/// scores of every position (`context` f32).
+/// [`DECODE_OPERATOR_ATTENTION`]: the score region (`context` f32), then
+/// one record ([`decode_attention_record_lines`]) for each of the at most
+/// `context / 16` chunks.
 pub const fn decode_attention_workspace_bytes_per_head(head_dim: u32, context: u32) -> u64 {
-    (head_dim as u64 + context as u64) * 4
+    let records = (context / DECODE_BLOCK) as u64;
+    context as u64 * 4 + records * decode_attention_record_lines(head_dim) as u64 * 64
 }
 
 /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`]: one
@@ -1312,27 +1367,146 @@ pub const fn decode_attention_workspace_bytes(
     query_heads as u64 * decode_attention_workspace_bytes_per_head(head_dim, context)
 }
 
-/// Shire and Minion that compute query head `query_head` in
-/// [`DECODE_OPERATOR_ATTENTION`].
+/// Byte offset, within the workspace of [`DECODE_OPERATOR_ATTENTION`], of
+/// the score region of query head `query_head`; the scores of position `t`
+/// lie at `4 t` from it, so that chunks occupy disjoint lines.
+pub const fn decode_attention_scores_offset(query_head: u32, head_dim: u32, context: u32) -> u64 {
+    query_head as u64 * decode_attention_workspace_bytes_per_head(head_dim, context)
+}
+
+/// Byte offset, within the workspace of [`DECODE_OPERATOR_ATTENTION`], of
+/// the record of chunk `chunk` of query head `query_head`.
+pub const fn decode_attention_record_offset(
+    query_head: u32,
+    chunk: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    decode_attention_scores_offset(query_head, head_dim, context)
+        + context as u64 * 4
+        + chunk as u64 * decode_attention_record_lines(head_dim) as u64 * 64
+}
+
+/// Pairs of a key/value head and a chunk that one shire of
+/// [`DECODE_OPERATOR_ATTENTION`] holds at a time, for `group` (nonzero)
+/// query heads per key/value head: the Minions of a shire take whole
+/// groups, at least one group even when it exceeds the 32 Minions.
+pub const fn decode_attention_pairs_per_shire(group: u32) -> u32 {
+    if group >= MINIONS_PER_SHIRE {
+        1
+    } else {
+        MINIONS_PER_SHIRE / group
+    }
+}
+
+/// Shire and Minion that compute chunk `chunk` of query head `query_head`
+/// in [`DECODE_OPERATOR_ATTENTION`], when the positions form `chunks`
+/// chunks ([`decode_attention_chunks`]).
 ///
-/// The query heads of key/value head `k` share its keys and values, so they
-/// are placed together on shire `k % n_shires`, where they are served by
-/// one L2 cache; groups that share a shire occupy consecutive Minions. A
-/// Minion may receive more than one head when a shire holds more than 32.
+/// The query heads of key/value head `k` read the same keys and values, so
+/// for each chunk `c` they are placed together, on Minions `q group ..
+/// (q + 1) group` of one shire, where they are served by one L2 cache. Pair
+/// `p = k chunks + c` lies on shire `p % n_shires`, in place `q = (p /
+/// n_shires) % (32 / group)`: consecutive pairs occupy consecutive shires,
+/// and a shire holds `32 / group` pairs before any Minion receives a second
+/// item. When `group` exceeds 32, a shire holds one pair, query head `i`
+/// of the group falling on Minion `i % 32`.
 ///
-/// `kv_heads` and `n_shires` must be nonzero and `query_heads` a multiple of
-/// `kv_heads`.
+/// `query_heads`, `kv_heads`, `chunks` and `n_shires` must be nonzero, and
+/// `query_heads` a multiple of `kv_heads`.
 pub const fn decode_attention_worker(
     query_head: u32,
+    chunk: u32,
+    chunks: u32,
     query_heads: u32,
     kv_heads: u32,
     n_shires: u32,
 ) -> (u32, u32) {
     let group = query_heads / kv_heads;
-    let kv_head = query_head / group;
-    let shire = kv_head % n_shires;
-    let slot = (kv_head / n_shires) * group + query_head % group;
-    (shire, slot % MINIONS_PER_SHIRE)
+    let pair = (query_head / group) * chunks + chunk;
+    let place = (pair / n_shires) % decode_attention_pairs_per_shire(group);
+    let head_in_group = query_head % group;
+    let minion = if group >= MINIONS_PER_SHIRE {
+        head_in_group % MINIONS_PER_SHIRE
+    } else {
+        place * group + head_in_group
+    };
+    (pair % n_shires, minion)
+}
+
+/// The work items `(query head, chunk)` of [`DECODE_OPERATOR_ATTENTION`]
+/// that [`decode_attention_worker`] assigns to one Minion, in ascending
+/// order of pair and, within a pair, of query head.
+#[derive(Clone, Debug)]
+pub struct DecodeAttentionItems {
+    group: u32,
+    chunks: u32,
+    pairs: u32,
+    /// Distance between the successive pairs of the Minion.
+    pair_stride: u32,
+    /// Distance between the successive query heads of a pair that the
+    /// Minion computes, and the first of them.
+    head_stride: u32,
+    first_head_in_group: u32,
+    pair: u32,
+    head_in_group: u32,
+}
+
+impl DecodeAttentionItems {
+    /// The items of Minion `minion` of shire `shire`, under the
+    /// requirements of [`decode_attention_worker`]; `shire` must be below
+    /// `n_shires` and `minion` below 32.
+    pub const fn new(
+        shire: u32,
+        minion: u32,
+        chunks: u32,
+        query_heads: u32,
+        kv_heads: u32,
+        n_shires: u32,
+    ) -> Self {
+        let group = query_heads / kv_heads;
+        let pairs = kv_heads * chunks;
+        let pairs_per_shire = decode_attention_pairs_per_shire(group);
+        let (place, first_head_in_group, head_stride) = if group >= MINIONS_PER_SHIRE {
+            (0, minion, MINIONS_PER_SHIRE)
+        } else {
+            (minion / group, minion % group, group)
+        };
+        // A Minion beyond the last whole group of its shire holds nothing.
+        let pair = if place < pairs_per_shire {
+            place * n_shires + shire
+        } else {
+            pairs
+        };
+        Self {
+            group,
+            chunks,
+            pairs,
+            pair_stride: pairs_per_shire * n_shires,
+            head_stride,
+            first_head_in_group,
+            pair,
+            head_in_group: first_head_in_group,
+        }
+    }
+}
+
+impl Iterator for DecodeAttentionItems {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<(u32, u32)> {
+        while self.pair < self.pairs {
+            if self.head_in_group < self.group {
+                let query_head = (self.pair / self.chunks) * self.group + self.head_in_group;
+                let chunk = self.pair % self.chunks;
+                self.head_in_group += self.head_stride;
+                return Some((query_head, chunk));
+            }
+            self.pair = self.pair.saturating_add(self.pair_stride);
+            self.head_in_group = self.first_head_in_group;
+        }
+        None
+    }
 }
 
 /// Index of the 32-bit word, and the half within it (`false` for the low
@@ -1673,28 +1847,99 @@ mod tests {
     }
 
     #[test]
-    fn attention_workers_cover_every_head_once_per_shire_and_minion() {
+    fn attention_items_cover_every_head_and_chunk_once() {
         for (query_heads, kv_heads, n_shires) in [
             (14, 2, 32),
+            (12, 2, 32),
             (32, 8, 32),
             (32, 8, 3),
             (64, 64, 1),
             (14, 2, 1),
+            (64, 1, 2),
+            (40, 1, 3),
+            (24, 1, 5),
         ] {
             let group = query_heads / kv_heads;
-            let mut load = std::collections::HashMap::new();
-            for head in 0..query_heads {
-                let (shire, minion) =
-                    decode_attention_worker(head, query_heads, kv_heads, n_shires);
-                assert!(shire < n_shires && minion < MINIONS_PER_SHIRE);
-                assert_eq!(shire, (head / group) % n_shires);
-                *load.entry((shire, minion)).or_insert(0) += 1;
+            for chunks in [1, 2, 3, 7, 64] {
+                let mut seen = std::collections::HashMap::new();
+                for shire in 0..n_shires {
+                    for minion in 0..MINIONS_PER_SHIRE {
+                        let items: Vec<_> = DecodeAttentionItems::new(
+                            shire,
+                            minion,
+                            chunks,
+                            query_heads,
+                            kv_heads,
+                            n_shires,
+                        )
+                        .collect();
+                        for &(head, chunk) in &items {
+                            assert!(head < query_heads && chunk < chunks);
+                            assert_eq!(
+                                decode_attention_worker(
+                                    head,
+                                    chunk,
+                                    chunks,
+                                    query_heads,
+                                    kv_heads,
+                                    n_shires
+                                ),
+                                (shire, minion),
+                                "{query_heads}:{kv_heads} on {n_shires} shires, {chunks} chunks"
+                            );
+                            assert!(seen.insert((head, chunk), (shire, minion)).is_none());
+                        }
+                        // No Minion holds more items than the rounds of
+                        // pairs on its shire require.
+                        let pairs = kv_heads * chunks;
+                        let per_shire = decode_attention_pairs_per_shire(group);
+                        let rounds = pairs.div_ceil(n_shires).div_ceil(per_shire);
+                        let heads = group.div_ceil(MINIONS_PER_SHIRE);
+                        assert!(items.len() as u32 <= rounds * heads);
+                    }
+                }
+                assert_eq!(seen.len() as u32, query_heads * chunks);
+                // The query heads of a pair share one shire.
+                for (&(head, chunk), &(shire, _)) in &seen {
+                    let first = head - head % group;
+                    assert_eq!(seen[&(first, chunk)].0, shire);
+                }
             }
-            // No Minion holds a second head while another Minion of its
-            // shire is idle, unless the shire holds more than 32 heads.
-            let most = load.values().copied().max().unwrap();
-            let per_shire_max = kv_heads.div_ceil(n_shires) * group;
-            assert!(most <= per_shire_max.div_ceil(MINIONS_PER_SHIRE));
+        }
+    }
+
+    #[test]
+    fn attention_chunks_cover_the_blocks() {
+        assert_eq!(decode_attention_chunks(1000, 0), 1);
+        assert_eq!(decode_attention_chunks(1, 1), 1);
+        assert_eq!(decode_attention_chunks(16, 1), 1);
+        assert_eq!(decode_attention_chunks(17, 1), 2);
+        assert_eq!(decode_attention_chunks(1000, 1), 63);
+        assert_eq!(decode_attention_chunks(1000, 2), 32);
+        assert_eq!(decode_attention_chunks(1000, 63), 1);
+        assert_eq!(decode_attention_chunks(1000, 100), 1);
+    }
+
+    #[test]
+    fn attention_workspace_regions_tile_the_workspace() {
+        for (query_heads, head_dim, context) in [(14, 64, 1024), (12, 128, 64), (1, 16, 16)] {
+            let record_bytes = u64::from(decode_attention_record_lines(head_dim)) * 64;
+            let mut end = 0;
+            for head in 0..query_heads {
+                let scores = decode_attention_scores_offset(head, head_dim, context);
+                assert_eq!(scores, end);
+                assert_eq!(scores % 64, 0);
+                end = scores + u64::from(context) * 4;
+                for chunk in 0..context / DECODE_BLOCK {
+                    let record = decode_attention_record_offset(head, chunk, head_dim, context);
+                    assert_eq!(record, end);
+                    end = record + record_bytes;
+                }
+            }
+            assert_eq!(
+                end,
+                decode_attention_workspace_bytes(query_heads, head_dim, context)
+            );
         }
     }
 }

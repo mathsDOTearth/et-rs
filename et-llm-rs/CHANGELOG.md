@@ -65,6 +65,27 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   out of place, in launches and in programs, unless
   `DecodeLauncher::set_cooperative_rms_norm(false)` selects the former
   normalisation. The `decode` example times both.
+- **`et-llm-k-rs`**: attention split over positions in
+  `DECODE_OPERATOR_ATTENTION`. The positions are divided into chunks of
+  whole blocks of 16, and each pair of a query head and a chunk is one item:
+  the item publishes its maximum, sum and unnormalised output in a record of
+  the workspace, written back to L3 under the launch epoch, and the worker
+  of item `(h, c)` then combines output lines `c, c + S, ..` of head `h`
+  from the `S` records, rescaling incrementally to the running maximum. The
+  scale is now applied to each block of scores rather than to the query.
+  One chunk reproduces the former computation, writing the output
+  directly.
+- **`et-llm-rs`**: `decode_attention_chunks`,
+  `decode_attention_record_lines`, `decode_attention_scores_offset`,
+  `decode_attention_record_offset`, `decode_attention_pairs_per_shire` and
+  the item iterator `DecodeAttentionItems`; `AttentionSplitPolicy`,
+  `decode_attention_chunk_blocks` (the automatic policy: the fewest blocks
+  per chunk for which no worker receives a second item) and
+  `split_decode_attention_args`; `DecodeLauncher::attention_split_policy`
+  and `set_attention_split_policy`, applied to launches and to program
+  phases, each under a fresh epoch. The `decode` example times each
+  attention shape split and unsplit, and adds the shapes of Qwen2.5 1.5B
+  (12:2, head dimension 128) at 32 and 1000 positions.
 
 ### Changed
 
@@ -79,6 +100,15 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   split.
 - **`et-llm-rs`**: `RmsNormArgs` is 56 bytes, with the workspace address
   as its last field (zero selects the normalisation without it).
+- **`et-llm-rs`**: `DecodeAttentionArgs` is 80 bytes, gaining
+  `chunk_blocks` (zero for one chunk) and `epoch`;
+  `decode_attention_args` leaves the positions unsplit.
+  `decode_attention_worker` takes the chunk and the number of chunks, and
+  places the query heads of a key/value head and chunk on whole groups of
+  Minions of one shire. The workspace of each head holds the scores of
+  every position followed by one record of `head_dim / 16 + 2` lines for
+  each block of 16 cache positions, in place of the scaled query and the
+  scores, so `decode_attention_workspace_bytes` is larger.
 - **`et-llm-k-rs`**: in a split product, the first `whole_groups` items of
   `MATVEC_*` are whole row groups, and workspace slots are indexed from the
   first split row group.

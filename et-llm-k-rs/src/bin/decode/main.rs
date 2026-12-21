@@ -12,7 +12,7 @@
 //! | `DECODE_OPERATOR_RMS_NORM` | [`elementwise`] | all: one output line each in turn (worker 0 when in place), the shires with an output line summing the input together through a workspace when one is given; or one vector each in turn when there are several |
 //! | `DECODE_OPERATOR_ROPE_APPEND` | [`rope`] | all, one query head, key dimension or value line each in turn |
 //! | `DECODE_OPERATOR_SWIGLU` | [`elementwise`] | all, one line each in turn |
-//! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one per query head |
+//! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one (query head, chunk of positions) item each, then the output lines of their heads that they combine |
 //! | `DECODE_OPERATOR_EVICT` | this module | all, on every shire |
 //! | `DECODE_OPERATOR_STREAM_PROBE` | [`probe`] | one hart per stream |
 //! | `DECODE_OPERATOR_BARRIER_PROBE` | [`barrier`] | all |

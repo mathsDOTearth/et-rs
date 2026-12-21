@@ -97,12 +97,13 @@ use crate::abi::{
     PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
     ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs,
-    decode_attention_workspace_bytes, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
-    matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
-    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
-    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
-    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_chunks,
+    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
+    program_args_bytes, program_phase_allowed, program_record_offset, q4_k_chunk_word_offset,
+    q4_k_matrix_bytes, q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes,
+    q6_k_quant_word_offset, q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset,
+    q8_0_scale_byte_offset, rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1557,6 +1558,93 @@ pub fn decode_attention_args(
         positions,
         context: shape.context,
         scale_log2_bits: scale_log2.to_bits(),
+        chunk_blocks: 0,
+        epoch: 0,
+    })
+}
+
+/// How [`DecodeLauncher::attention`] divides the positions of an attention
+/// among workers (see [`DecodeAttentionArgs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionSplitPolicy {
+    /// [`decode_attention_chunk_blocks`].
+    #[default]
+    Auto,
+    /// No split: one worker per query head, as in et-llm 0.6.
+    Unsplit,
+    /// Chunks of this many blocks of [`DECODE_BLOCK`] positions; zero for
+    /// no split.
+    ChunkBlocks(u32),
+}
+
+/// Blocks of [`DECODE_BLOCK`] positions in each chunk of an attention of
+/// `query_heads` query and `kv_heads` key/value heads over `positions`
+/// positions on `n_shires` shires, or zero for no split: the fewest blocks
+/// for which no worker receives a second item. A shire holds
+/// [`decode_attention_pairs_per_shire`] pairs of a key/value head and a
+/// chunk at a time (see [`decode_attention_worker`](crate::abi::decode_attention_worker)), so a head may have up
+/// to `n_shires` times that, divided by `kv_heads`, chunks.
+///
+/// An item reads `2 head_dim` lines of keys and values per block, and the
+/// worker that combines an output line reads three lines per chunk (flag,
+/// statistics and output line), so with chunks of one block combining
+/// reads no more lines than computing while a head has at most
+/// `2 head_dim / 3` chunks.
+///
+/// `query_heads` must be a nonzero multiple of `kv_heads`.
+pub fn decode_attention_chunk_blocks(
+    query_heads: u32,
+    kv_heads: u32,
+    positions: u32,
+    n_shires: u32,
+) -> u32 {
+    let blocks = positions.div_ceil(DECODE_BLOCK);
+    let group = query_heads / kv_heads.max(1);
+    let pairs = n_shires.saturating_mul(decode_attention_pairs_per_shire(group.max(1)));
+    let chunks = (pairs / kv_heads.max(1)).max(1);
+    let chunk_blocks = blocks.div_ceil(chunks);
+    if chunk_blocks >= blocks {
+        0
+    } else {
+        chunk_blocks
+    }
+}
+
+/// `args` (from [`decode_attention_args`]) with the positions divided into
+/// chunks of `chunk_blocks` blocks of [`DECODE_BLOCK`] positions, the
+/// partial results being combined through the workspace under `epoch` (see
+/// [`DecodeAttentionArgs`]). A division into one chunk, including
+/// `chunk_blocks = 0`, leaves the arguments unsplit.
+///
+/// # Errors
+/// [`Error::Limit`] when `args.operator` is not
+/// [`DECODE_OPERATOR_ATTENTION`], or the positions form more than one chunk
+/// and `epoch` is zero.
+pub fn split_decode_attention_args(
+    args: DecodeAttentionArgs,
+    chunk_blocks: u32,
+    epoch: u32,
+) -> Result<DecodeAttentionArgs> {
+    if args.operator != DECODE_OPERATOR_ATTENTION {
+        return Err(limit(format!(
+            "operator {} is not an attention",
+            args.operator
+        )));
+    }
+    if decode_attention_chunks(args.positions, chunk_blocks) <= 1 {
+        return Ok(DecodeAttentionArgs {
+            chunk_blocks: 0,
+            epoch: 0,
+            ..args
+        });
+    }
+    if epoch == 0 {
+        return Err(limit("a split attention requires a nonzero epoch".into()));
+    }
+    Ok(DecodeAttentionArgs {
+        chunk_blocks,
+        epoch,
+        ..args
     })
 }
 
@@ -1830,6 +1918,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     matvec_split_policy: Cell<MatvecSplitPolicy>,
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
+    attention_split_policy: Cell<AttentionSplitPolicy>,
     profile: Cell<LaunchProfile>,
     /// The program record.
     program_record: DeviceRegion,
@@ -1885,6 +1974,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
+            attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
         })
@@ -2221,7 +2311,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
-    /// [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
+    /// [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`]. The
+    /// positions are divided as the
+    /// [`attention_split_policy`](Self::attention_split_policy) directs.
     ///
     /// # Errors
     /// As [`decode_attention_args`]; launch and transport errors.
@@ -2232,10 +2324,39 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         scale: f32,
         buffers: &DecodeAttentionBuffers,
     ) -> Result<LaunchResult> {
+        let args = decode_attention_args(self.n_shires, shape, positions, scale, buffers)?;
         self.launch(
             DecodeOperator::Attention,
-            &decode_attention_args(self.n_shires, shape, positions, scale, buffers)?,
+            &self.attention_launch_args(args)?,
         )
+    }
+
+    /// The division of the positions of subsequent attentions, by
+    /// [`attention`](Self::attention) or in a program;
+    /// [`AttentionSplitPolicy::Auto`] unless changed by
+    /// [`set_attention_split_policy`](Self::set_attention_split_policy).
+    pub fn attention_split_policy(&self) -> AttentionSplitPolicy {
+        self.attention_split_policy.get()
+    }
+
+    /// Sets the division of the positions of subsequent attentions.
+    pub fn set_attention_split_policy(&self, policy: AttentionSplitPolicy) {
+        self.attention_split_policy.set(policy);
+    }
+
+    /// `args` divided as the policy directs, under a fresh epoch.
+    fn attention_launch_args(&self, args: DecodeAttentionArgs) -> Result<DecodeAttentionArgs> {
+        let chunk_blocks = match self.attention_split_policy.get() {
+            AttentionSplitPolicy::Auto => decode_attention_chunk_blocks(
+                args.query_heads,
+                args.kv_heads,
+                args.positions,
+                self.n_shires,
+            ),
+            AttentionSplitPolicy::Unsplit => 0,
+            AttentionSplitPolicy::ChunkBlocks(chunk_blocks) => chunk_blocks,
+        };
+        split_decode_attention_args(args, chunk_blocks, next_launch_epoch())
     }
 
     /// [`DECODE_OPERATOR_EVICT`]; see [`evict_args`]. Run once over every
@@ -2457,6 +2578,9 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     }
 
     /// Appends [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
+    /// The positions are divided as the launcher's
+    /// [`attention_split_policy`](DecodeLauncher::attention_split_policy)
+    /// directs, under an epoch distinct from that of every other phase.
     ///
     /// # Errors
     /// As [`decode_attention_args`]; [`Error::Limit`] when the program is
@@ -2469,6 +2593,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         buffers: &DecodeAttentionBuffers,
     ) -> Result<()> {
         let args = decode_attention_args(self.launcher.n_shires, shape, positions, scale, buffers)?;
+        let args = self.launcher.attention_launch_args(args)?;
         self.push(DecodeOperator::Attention, &args)
     }
 
@@ -3826,6 +3951,45 @@ mod tests {
         let mut small = buffers;
         small.workspace.size -= 4;
         assert!(is_limit(decode_attention_args(4, &shape, 1, 0.125, &small)));
+
+        // Unsplit by default; a split needs a nonzero epoch, and one chunk
+        // leaves the arguments unsplit.
+        assert_eq!((args.chunk_blocks, args.epoch), (0, 0));
+        let split = split_decode_attention_args(args, 1, 7).unwrap();
+        assert_eq!((split.chunk_blocks, split.epoch), (1, 7));
+        assert!(is_limit(split_decode_attention_args(args, 1, 0)));
+        assert_eq!(split_decode_attention_args(args, 3, 0).unwrap(), args);
+        assert_eq!(split_decode_attention_args(args, 0, 7).unwrap(), args);
+        let rms = rms_norm_args(4, BASE, BASE + 0x1000, BASE + 0x2000, 64, 1e-6).unwrap();
+        let mut not_attention = args;
+        not_attention.operator = rms.operator;
+        assert!(is_limit(split_decode_attention_args(not_attention, 1, 7)));
+    }
+
+    #[test]
+    fn attention_chunks_give_each_worker_at_most_one_item() {
+        for (query_heads, kv_heads, n_shires) in [(12, 2, 32), (14, 2, 32), (32, 8, 32), (64, 1, 4)]
+        {
+            for positions in [1, 16, 17, 37, 100, 1000, 4096, 32768] {
+                let chunk_blocks =
+                    decode_attention_chunk_blocks(query_heads, kv_heads, positions, n_shires);
+                let chunks = decode_attention_chunks(positions, chunk_blocks);
+                let blocks = positions.div_ceil(DECODE_BLOCK);
+                assert!(chunk_blocks < blocks || chunk_blocks == 0);
+                let group = query_heads / kv_heads;
+                let capacity = n_shires * decode_attention_pairs_per_shire(group);
+                assert!(chunks == 1 || kv_heads * chunks <= capacity);
+                // One block fewer per chunk would exceed the capacity.
+                if chunk_blocks > 1 {
+                    let finer = decode_attention_chunks(positions, chunk_blocks - 1);
+                    assert!(kv_heads * finer > capacity);
+                }
+            }
+        }
+        // Qwen2.5 1.5B on 32 shires: one block per chunk up to 80 chunks.
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 1000, 32), 1);
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 16, 32), 0);
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 4096, 32), 4);
     }
 
     #[test]
