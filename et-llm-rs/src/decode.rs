@@ -1171,7 +1171,10 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 /// aifoundry3 (2026-12-21), the 96 row groups that a Q4_K 17920 x 1536
 /// product has beyond the 1024 of one round cost 80 k cycles unsplit
 /// (274.1 k against 194.3 k for 16384 x 1536), whilst even splits of every
-/// row group saved at most 7% (2 splits of 768: 255.6 k).
+/// row group saved at most 7% (2 splits of 768: 255.6 k). With 1024 whole
+/// row groups and the 96 others in 6 splits of 256 the product took 230.6 k
+/// cycles against 275.3 k unsplit, and the Q6_K one 267.6 k against
+/// 314.9 k (best even split 302.3 k).
 ///
 /// `rows` and `cols` must be multiples of 16 and `n_shires` nonzero, as the
 /// argument builders require; other values return `cols`.
