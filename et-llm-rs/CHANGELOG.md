@@ -144,12 +144,13 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   64-byte entry in place of 80, and a chunk 622 in place of 686. Each byte
   of a value word is shifted once for both of its nibbles, which FANDI.PI
   (opcode 0x3f) isolates with the masks 15 and 240; the high nibble is
-  thereby held as 16 times its value, the scale of the low sub-block and
-  both minima are extracted at 16 times their values to match, and the
-  sums `T` and `U` are scaled back by `2^-4` together with the factor
-  bias. The accumulation order is unchanged and the scaling is by powers
-  of two, so the partial sums are bitwise identical to those of the
-  previous kernel outside the f32 subnormal range.
+  thereby held as 16 times its value, the scale of the low sub-block is
+  extracted at 16 times its value to match, the minimum factor `n'` is
+  multiplied by 16 once per super-block, and the partial sums are scaled
+  back by `2^-4` together with the factor bias. The accumulation order is
+  unchanged and the scaling is by powers of two, so the partial sums are
+  bitwise identical to those of the previous kernel outside the f32
+  subnormal range.
 
 ## [0.6.0] - 2026-12-20
 

@@ -39,11 +39,15 @@
 //! The two nibbles of a byte are taken by one shift of the word, `w >> 8
 //! b`, shared by both, and a FANDI.PI each: with 15 for the low nibble,
 //! `q`, and with 240 for the high nibble, which gives `16 q`. `A_b` is thus
-//! accumulated as `16 A_b`, and the chunk-word step takes `16 sc_a`, `16
-//! m_a` and `16 m_b` from the chunk words (by a right shift four bits
-//! shorter) and `sc_b` as it is, so that `T`, `U` and the partial sums are
-//! 16 times their values, a factor removed with that of the f16 factors at
-//! the end. A rounded product or sum scaled by a power of two is the
+//! accumulated as `16 A_b`, and the chunk-word step takes `16 sc_a` from
+//! the chunk words (by a right shift four bits shorter, the bits below the
+//! field being zero after the left shift) and the other fields as they are,
+//! so that `T` is 16 times its value. The end of the super-block multiplies
+//! `n'` by 16 to match, so that the partial sums are 16 times their values,
+//! a factor removed with that of the f16 factors at the end. The minima are
+//! not taken at 16 times their values in the same way, since the four bits
+//! below them after the left shift belong to the next lower field. A
+//! rounded product or sum scaled by a power of two is the
 //! rounding of the scaled operation, so that every intermediate value is
 //! that of the unscaled evaluation, scaled, and the result is identical,
 //! unless a value lies within a factor of 16 of the f32 subnormal range,
@@ -85,13 +89,16 @@ use crate::isa::fp_asm;
 const ENTRY_BYTES: usize = 64;
 /// Bytes of the inputs of one super-block.
 const SUPER_BLOCK_INPUT_BYTES: usize = Q4_K_BLOCK_COLUMNS as usize * 4;
-/// Exponent of the factor 16 by which the Q4_K kernel's sums `T` and `U`,
-/// and hence its partial sums, exceed their true values (see the module
+/// Exponent of the factor 16 by which the Q4_K kernel's sum `T`, factor
+/// `n'` and hence partial sums exceed their true values (see the module
 /// documentation).
 const Q4_K_SUM_SCALE_EXPONENT: u32 = 4;
 /// Bit pattern of the f32 `2^-(Q4_K_FACTOR_EXPONENT_BIAS + 4)`, which
 /// removes both the factor of the f16 factors and that of the sums.
 const Q4_K_UNBIAS_BITS: u32 = (127 - Q4_K_FACTOR_EXPONENT_BIAS - Q4_K_SUM_SCALE_EXPONENT) << 23;
+/// Bit pattern of the f32 `2^Q4_K_SUM_SCALE_EXPONENT`, by which `n'` is
+/// multiplied.
+const Q4_K_SUM_SCALE_BITS: u32 = (127 + Q4_K_SUM_SCALE_EXPONENT) << 23;
 /// Bit pattern of the f32 `2^-Q6_K_FACTOR_EXPONENT_BIAS`.
 const Q6_K_UNBIAS_BITS: u32 = (127 - Q6_K_FACTOR_EXPONENT_BIAS) << 23;
 /// Byte offset of the factor block within a Q6_K super-block.
@@ -381,8 +388,8 @@ unsafe fn q4_k_chunk_words<
             ".insn i 0x07, 5, f{next_lo}, 0({next})",
             ".insn i 0x07, 5, f{next_hi}, 32({next})",
             // Field k (sc_a, sc_b, m_a, m_b): w << (26 - 6 k), shifted
-            // right by 26 for sc_b and by 22, giving 16 times the field,
-            // for the others.
+            // right by 22 for sc_a, giving 16 sc_a (the bits below it being
+            // zero), and by 26 for the others.
             ".insn r 0x7b, 1, 39, f22, f{lo}, f26",
             ".insn r 0x7b, 1, 39, f23, f{hi}, f26",
             ".insn r 0x7b, 1, 39, f24, f{lo}, f20",
@@ -395,10 +402,10 @@ unsafe fn q4_k_chunk_words<
             ".insn r 0x7b, 5, 39, f23, f23, f22",
             ".insn r 0x7b, 5, 39, f24, f24, f26",
             ".insn r 0x7b, 5, 39, f25, f25, f26",
-            ".insn r 0x7b, 5, 39, f26, f26, f22",
-            ".insn r 0x7b, 5, 39, f27, f27, f22",
-            ".insn r 0x7b, 5, 39, f28, f28, f22",
-            ".insn r 0x7b, 5, 39, f29, f29, f22",
+            ".insn r 0x7b, 5, 39, f26, f26, f26",
+            ".insn r 0x7b, 5, 39, f27, f27, f26",
+            ".insn r 0x7b, 5, 39, f28, f28, f26",
+            ".insn r 0x7b, 5, 39, f29, f29, f26",
             ".insn r 0x7b, 0, 104, f22, f22, f0",
             ".insn r 0x7b, 0, 104, f23, f23, f0",
             ".insn r 0x7b, 0, 104, f24, f24, f0",
@@ -407,7 +414,7 @@ unsafe fn q4_k_chunk_words<
             ".insn r 0x7b, 0, 104, f27, f27, f0",
             ".insn r 0x7b, 0, 104, f28, f28, f0",
             ".insn r 0x7b, 0, 104, f29, f29, f0",
-            // T += 16 sc_a A_a + sc_b (16 A_b); U += 16 (m_a X_a + m_b X_b).
+            // T += 16 sc_a A_a + sc_b (16 A_b); U += m_a X_a + m_b X_b.
             ".insn r4 0x5b, 0, 0, f8, f22, f2, f8",
             ".insn r4 0x5b, 0, 0, f9, f23, f3, f9",
             ".insn r4 0x5b, 0, 0, f10, f26, f6, f10",
@@ -441,7 +448,7 @@ unsafe fn q4_k_chunk_words<
     }
 }
 
-/// Adds `d' T + n' U` to the partial sums, `d'` and `n'` being the f16
+/// Adds `d' T + 16 n' U` to the partial sums, `d'` and `n'` being the f16
 /// halves of the factor words in `D`, and clears `T`, `U` and `D`.
 ///
 /// # Safety
@@ -470,7 +477,11 @@ unsafe fn q4_k_super_block_end() {
             ".insn r 0x7b, 0, 104, f25, f25, f10",
             ".insn r 0x7b, 0, 104, f26, f26, f10",
             ".insn r 0x7b, 0, 104, f28, f28, f10",
-            // P += d' T + n' U.
+            // n' *= 16, exactly.
+            ".insn i 0x0b, 3, f18, {scale}, 0",
+            ".insn r 0x7b, 0, 8, f26, f26, f18",
+            ".insn r 0x7b, 0, 8, f28, f28, f18",
+            // P += d' T + (16 n') U.
             ".insn r4 0x5b, 0, 0, f0, f23, f8, f0",
             ".insn r4 0x5b, 0, 0, f1, f25, f9, f1",
             ".insn r4 0x5b, 0, 0, f0, f26, f10, f0",
@@ -482,6 +493,7 @@ unsafe fn q4_k_super_block_end() {
             ".insn i 0x0b, 3, f11, x0, 0",
             ".insn i 0x0b, 3, f12, x0, 0",
             ".insn i 0x0b, 3, f13, x0, 0",
+            scale = in(reg) Q4_K_SUM_SCALE_BITS as u64,
             options(nostack),
         )
     }
