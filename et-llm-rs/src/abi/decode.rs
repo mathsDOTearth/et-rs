@@ -265,24 +265,33 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// quantised matrices (see the module documentation).
 ///
 /// # Distribution
-/// The columns are divided into [`matvec_splits`] consecutive *splits* of
-/// `split_columns` columns (the last may be shorter). Item `i` of the
-/// `rows / 16 x splits` items is row group `i / splits` (rows `16 g .. 16 g +
-/// 16`) over split `i % splits`, and is computed by worker
-/// `i % (32 n_shires)`. With one split the worker of a group writes its
-/// output line directly. With more, the worker of split `s > 0` *publishes*
-/// its 16 partial sums: it writes them to the group's slot `s - 1` of the
-/// workspace ([`matvec_partial_offset`]), writes the slot back to L3, then
-/// writes `epoch` to the slot's flag line and writes that back. The worker
-/// of split 0 *combines*: it adds the partial sums of splits `1, 2, ..` in
-/// that order to its own, once each flag holds `epoch`, adds the addend and
-/// writes the output line. The order of summation is fixed, so the result
-/// does not depend on the order of arrival.
+/// The first `whole_groups` row groups (rows `16 g .. 16 g + 16`) are
+/// *whole*: each is one item over every column. The columns of each further
+/// row group are divided into [`matvec_splits`] consecutive *splits* of
+/// `split_columns` columns (the last may be shorter). With `W = whole_groups`
+/// and `S` splits, item `i < W` is whole row group `i`, and item `i >= W`
+/// is row group `W + (i - W) / S` over split `(i - W) % S`; item `i` is
+/// computed by worker `i % (32 n_shires)`. With one split every row group
+/// is whole. The worker of a whole row group writes its output line
+/// directly. Of a split row group, the worker of split `s > 0` *publishes*
+/// its 16 partial sums: it writes them to slot `s - 1` of split row group
+/// `g - W` in the workspace ([`matvec_partial_offset`]), writes the slot
+/// back to L3, then writes `epoch` to the slot's flag line and writes that
+/// back. The worker of split 0 *combines*: it adds the partial sums of
+/// splits `1, 2, ..` in that order to its own, once each flag holds
+/// `epoch`, adds the addend and writes the output line. The order of
+/// summation is fixed, so the result does not depend on the order of
+/// arrival.
 ///
-/// Every worker publishes all of its items of a split `s > 0` before it
-/// combines any item of split 0, so that no worker waits on one that is
-/// itself waiting: the schedule is free of deadlock for any number of items
-/// per worker.
+/// Every worker computes its whole items and publishes all of its items of
+/// a split `s > 0` before it combines any item of split 0, so that no
+/// worker waits on one that is itself waiting: the schedule is free of
+/// deadlock for any number of items per worker.
+///
+/// Whole row groups serve products of more row groups than workers: the
+/// rounds in which every worker has a row group are left whole, and only
+/// the row groups of the last, partial round are split, so that its items
+/// are shorter and occupy more workers.
 ///
 /// # Aliasing
 /// `addend` may equal `output` (an in-place residual addition); `input` must
@@ -322,15 +331,21 @@ pub struct MatvecArgs {
     /// and distinct from that of the previous launch that used the
     /// workspace. Ignored with one split.
     pub epoch: u32,
-    /// Device address of the workspace, [`matvec_workspace_bytes`] bytes;
-    /// zero, and ignored, with one split.
+    /// Device address of the workspace, [`matvec_workspace_bytes`] bytes
+    /// for the `rows - 16 whole_groups` rows of the split row groups; zero,
+    /// and ignored, with one split.
     pub workspace: u64,
+    /// Row groups computed whole ahead of the split ones; at most `rows /
+    /// 16`. Ignored with one split.
+    pub whole_groups: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, four u64, four u32 and one u64 fields, no
-// padding.
+// SAFETY: repr(C), two u32, four u64, four u32, one u64 and two u32
+// fields, no padding.
 unsafe impl DeviceArgs for MatvecArgs {}
-const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 64);
+const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 72);
 
 /// The name of [`MatvecArgs`] before et-llm 0.6, when it served the f16
 /// product alone.
@@ -356,8 +371,9 @@ pub const fn matvec_workspace_bytes(rows: u32, splits: u32) -> u64 {
 pub const MATVEC_SLOT_BYTES: u64 = 128;
 
 /// Byte offset, within the workspace, of the partial sums that split `split`
-/// (at least 1) of row group `group` publishes; its flag is the line that
-/// follows.
+/// (at least 1) of split row group `group` publishes, row groups being
+/// counted from the first split one (see [`MatvecArgs`]); its flag is the
+/// line that follows.
 pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
     (group as u64 * (splits as u64 - 1) + split as u64 - 1) * MATVEC_SLOT_BYTES
 }

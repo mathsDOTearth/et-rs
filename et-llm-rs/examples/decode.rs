@@ -13,8 +13,10 @@
 //!   row group to the 9728-row gate/up projection of a 0.5B-parameter
 //!   model, against an f64 product of the f16-rounded weights; the default
 //!   column split, an uneven split, a split with two items per worker on 32
-//!   shires, and sweeps of the split width over the shapes of that model
-//!   (each product checked; the cycle counts calibrate the split policy);
+//!   shires, a product of more row groups than 32 shires have workers
+//!   (whole row groups for the complete rounds, the rest split), and sweeps
+//!   of the split width over the shapes of that model (each product
+//!   checked; the cycle counts calibrate the split policy);
 //! - the Q8_0 matrix-vector product over the same shapes and splits (the
 //!   split widths multiples of 32), from GGUF Q8_0 tensors whose rows have
 //!   subnormal scales only, the largest admitted scale, or random normal
@@ -253,6 +255,14 @@ fn main() -> Result<()> {
         ),
         ("matvec 9728 x 896", F16, 9728, 896, Addend::None, Auto),
         (
+            "matvec 17920 x 896, whole groups",
+            F16,
+            17920,
+            896,
+            Addend::Separate,
+            Auto,
+        ),
+        (
             "matvec 48 x 80, uneven splits",
             F16,
             48,
@@ -295,6 +305,14 @@ fn main() -> Result<()> {
         ),
         ("matvec 9728 x 896", Q8_0, 9728, 896, Addend::None, Auto),
         (
+            "matvec 17920 x 1536, whole groups",
+            Q8_0,
+            17920,
+            1536,
+            Addend::Separate,
+            Auto,
+        ),
+        (
             "matvec 48 x 160, uneven splits",
             Q8_0,
             48,
@@ -336,6 +354,13 @@ fn main() -> Result<()> {
             ),
             ("matvec 8960 x 1536", 8960, 1536, Addend::None, Auto),
             ("matvec 4096 x 4096", 4096, 4096, Addend::Separate, Auto),
+            (
+                "matvec 17920 x 1536, whole groups, in place",
+                17920,
+                1536,
+                Addend::InPlace,
+                Auto,
+            ),
             (
                 "matvec 48 x 768, uneven splits",
                 48,
@@ -806,13 +831,15 @@ fn matvec_case(
     bench.launcher.set_matvec_split_policy(policy);
     let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
     let splits = matvec_splits(cols, split_columns);
-    let split = if splits == 1 {
-        "unsplit".to_string()
-    } else {
-        format!("{splits} splits of {split_columns}")
+    let whole_groups = bench.launcher.matvec_whole_groups(rows);
+    let split_groups = rows / 16 - whole_groups;
+    let split = match (splits, whole_groups) {
+        (1, _) => "unsplit".to_string(),
+        (_, 0) => format!("{splits} splits of {split_columns}"),
+        _ => format!("{whole_groups} whole + {split_groups} x {splits} splits of {split_columns}"),
     };
     let capacity = matvec_split_workspace_capacity(bench.launcher.n_shires());
-    if matvec_workspace_bytes(rows, splits) > capacity {
+    if splits > 1 && matvec_workspace_bytes(16 * split_groups, splits) > capacity {
         println!("SKIP {name}: {split} needs more than the {capacity}-byte workspace");
         return Ok(true);
     }

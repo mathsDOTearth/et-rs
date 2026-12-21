@@ -65,16 +65,20 @@
 //! # Column splits
 //!
 //! When the arguments divide the columns into more than one split (see
-//! `et_llm::abi::MatvecArgs`), item `i` is row group `i / splits` over
-//! split `i % splits`, for every weight format. The worker of a split
-//! `s > 0` publishes its partial sums, f0 and f1, to the group's workspace
-//! slot, writes the slot back to L3 and then raises the slot's flag (the
-//! launch epoch, also written back to L3). The worker of split 0 computes its own partial sums, then, for
-//! `s = 1, 2, ..`, polls the flag of slot `s` in L3, invalidates the slot
-//! and adds it, and finally adds the addend and writes the output line. A
-//! worker publishes all of its items before it combines any, so no wait is
-//! circular. A flag not seen within `COMBINE_TIMEOUT_CYCLES` leaves the
-//! output line NaN and the launch returns `STATUS_COMBINE_TIMEOUT`.
+//! `et_llm::abi::MatvecArgs`), the first `W = whole_groups` items are row
+//! groups `0 .. W` over every column, and item `i >= W` is row group `W +
+//! (i - W) / splits` over split `(i - W) % splits`, for every weight
+//! format. The worker of a split `s > 0` publishes its partial sums, f0
+//! and f1, to the workspace slot of the group (indexed from the first
+//! split group), writes the slot back to L3 and then raises the slot's
+//! flag (the launch epoch, also written back to L3). The worker of split
+//! 0 computes its own partial sums, then, for `s = 1, 2, ..`, polls the
+//! flag of slot `s` in L3, invalidates the slot and adds it, and finally
+//! adds the addend and writes the output line. A worker computes its whole
+//! items and publishes all of its split items before it combines any, so
+//! no wait is circular. A flag not seen within `COMBINE_TIMEOUT_CYCLES`
+//! leaves the output line NaN and the launch returns
+//! `STATUS_COMBINE_TIMEOUT`.
 //!
 use core::ptr::{read_volatile, write_volatile};
 
@@ -209,9 +213,9 @@ pub fn convert_f16(args: &ConvertF16Args, worker: Worker) -> i64 {
     0
 }
 
-/// `DECODE_OPERATOR_MATVEC_F16` and `DECODE_OPERATOR_MATVEC_Q8_0`: `output =
-/// W input (+ addend)`, one item (a row group of 16 over one column split)
-/// at a time, with weights in `format`.
+/// The matrix-vector product operators (f16, Q8_0, Q4_K and Q6_K weights):
+/// `output = W input (+ addend)`, one item (a row group of 16 over every
+/// column or over one column split) at a time, with weights in `format`.
 pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
     let granularity = format.columns_granularity();
     let valid = whole_lines(args.rows)
@@ -239,6 +243,10 @@ pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
         splits: splits as usize,
     };
     let groups = args.rows as usize / 16;
+    let whole_groups = args.whole_groups as usize;
+    if splits > 1 && whole_groups > groups {
+        return STATUS_BAD_ARGUMENTS;
+    }
 
     if splits == 1 {
         let mut groups_of_worker = worker.items(groups).peekable();
@@ -251,35 +259,61 @@ pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
             // SAFETY: the launcher validated every buffer for the shape; the
             // output line of the group belongs to this worker alone.
             unsafe {
-                product.partial_sums(group, 0);
+                product.partial_sums(group, product.all_columns());
                 product.finish(group);
             }
         }
         return 0;
     }
 
-    let items = groups * product.splits;
+    // Item `whole_groups + j` is split row group `j / splits` (row group
+    // `whole_groups + j / splits`) over split `j % splits`.
+    let items = whole_groups + (groups - whole_groups) * product.splits;
+    let mut input_current = false;
     for item in worker.items(items) {
-        let (group, split) = (item / product.splits, item % product.splits);
-        if split != 0 {
-            // SAFETY: as above; the slot of (group, split) is written by this
+        if item < whole_groups {
+            // SAFETY: as above; the output line of the group belongs to this
             // worker alone.
             unsafe {
-                product.invalidate_input(split);
-                product.partial_sums(group, split);
-                product.publish(group, split);
+                if !input_current {
+                    product.invalidate_input(product.all_columns());
+                    input_current = true;
+                }
+                product.partial_sums(item, product.all_columns());
+                product.finish(item);
+            }
+            continue;
+        }
+        let (split_group, split) = (
+            (item - whole_groups) / product.splits,
+            (item - whole_groups) % product.splits,
+        );
+        if split != 0 {
+            // SAFETY: as above; the slot of (split_group, split) is written
+            // by this worker alone.
+            unsafe {
+                product.invalidate_input(product.columns(split));
+                product.partial_sums(whole_groups + split_group, product.columns(split));
+                product.publish(split_group, split);
             }
         }
     }
     let mut status = 0;
     for item in worker.items(items) {
-        let (group, split) = (item / product.splits, item % product.splits);
+        if item < whole_groups {
+            continue;
+        }
+        let (split_group, split) = (
+            (item - whole_groups) / product.splits,
+            (item - whole_groups) % product.splits,
+        );
         if split == 0 {
+            let group = whole_groups + split_group;
             // SAFETY: as above; the slots of the group are only read.
             unsafe {
-                product.invalidate_input(0);
-                product.partial_sums(group, 0);
-                if !product.combine(group) {
+                product.invalidate_input(product.columns(0));
+                product.partial_sums(group, product.columns(0));
+                if !product.combine(split_group) {
                     broadcast_ps_bits(QUIET_NAN_BITS, 0);
                     broadcast_ps_bits(QUIET_NAN_BITS, 1);
                     status = STATUS_COMBINE_TIMEOUT;
@@ -307,24 +341,29 @@ impl Product<'_> {
         (first, self.split_columns.min(self.cols - first))
     }
 
-    /// Invalidates the lines of the input that split `split` reads.
+    /// First column and number of columns of the whole product.
+    fn all_columns(&self) -> (usize, usize) {
+        (0, self.cols)
+    }
+
+    /// Invalidates the lines of the input in the column range `(first,
+    /// count)`.
     ///
     /// # Safety
     /// The input vector must have `cols` f32.
-    unsafe fn invalidate_input(&self, split: usize) {
-        let (first, count) = self.columns(split);
+    unsafe fn invalidate_input(&self, (first, count): (usize, usize)) {
         // SAFETY: per the caller; `first` and `count` are multiples of 16.
         unsafe { cache_invalidate(self.args.input as usize + first * 4, count * 4) };
     }
 
     /// Leaves in f0 and f1 the partial sums of rows `16 group .. 16 group +
-    /// 16` over the columns of split `split`.
+    /// 16` over the column range `(first, count)`, whose bounds are
+    /// multiples of the format's granularity.
     ///
     /// # Safety
     /// The weights and input must be valid for the shape, and the input lines
-    /// of the split current in this hart's caches.
-    unsafe fn partial_sums(&self, group: usize, split: usize) {
-        let (first, count) = self.columns(split);
+    /// of the range current in this hart's caches.
+    unsafe fn partial_sums(&self, group: usize, (first, count): (usize, usize)) {
         let mut weights =
             self.args.weights as usize + self.format.weights_offset(group, first, self.cols);
         let mut input = self.args.input as usize + first * 4;
@@ -374,22 +413,23 @@ impl Product<'_> {
         }
     }
 
-    /// Address of the workspace slot of split `split` (at least 1) of row
-    /// group `group`; its flag is the following line.
-    fn slot(&self, group: usize, split: usize) -> usize {
+    /// Address of the workspace slot of split `split` (at least 1) of split
+    /// row group `split_group`, counted from the first split row group; its
+    /// flag is the following line.
+    fn slot(&self, split_group: usize, split: usize) -> usize {
         self.args.workspace as usize
-            + matvec_partial_offset(group as u32, split as u32, self.splits as u32) as usize
+            + matvec_partial_offset(split_group as u32, split as u32, self.splits as u32) as usize
     }
 
-    /// Writes f0 and f1 to the slot of `(group, split)` and makes the slot
+    /// Writes f0 and f1 to the slot of `(split_group, split)` and makes the slot
     /// visible in L3, then raises its flag. Each write-back completes before
     /// the next store issues, so a reader that observes the flag in L3 finds
     /// the partial sums there.
     ///
     /// # Safety
     /// The slot must lie in the workspace and be written by this hart alone.
-    unsafe fn publish(&self, group: usize, split: usize) {
-        let slot = self.slot(group, split);
+    unsafe fn publish(&self, split_group: usize, split: usize) {
+        let slot = self.slot(split_group, split);
         // SAFETY: per the caller.
         unsafe {
             store_ps(0, slot);
@@ -400,17 +440,17 @@ impl Product<'_> {
         }
     }
 
-    /// Adds to f0 and f1 the partial sums of splits `1 .. splits` of row
-    /// group `group`, in that order, waiting for each flag to hold the
+    /// Adds to f0 and f1 the partial sums of splits `1 .. splits` of split
+    /// row group `split_group`, in that order, waiting for each flag to hold the
     /// epoch. Returns `false` if a flag does not arrive within
     /// [`COMBINE_TIMEOUT_CYCLES`].
     ///
     /// # Safety
     /// The slots of the group must lie in the workspace, and are not
     /// written by this hart.
-    unsafe fn combine(&self, group: usize) -> bool {
+    unsafe fn combine(&self, split_group: usize) -> bool {
         for split in 1..self.splits {
-            let slot = self.slot(group, split);
+            let slot = self.slot(split_group, split);
             let flag = slot + LINE;
             // SAFETY: per the caller; this hart never writes the slot, so
             // invalidating it discards no data. The polling code uses no

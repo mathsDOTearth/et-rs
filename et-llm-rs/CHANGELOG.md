@@ -35,12 +35,32 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - **`et-llm-rs`**: Q4_K and Q6_K cases and split-width sweeps in the
   `decode` example, over the shapes of 1.5B-parameter and 8B-parameter
   models.
+- **`et-llm-rs`**: whole row groups. A product of more row groups than
+  workers computes the row groups of its complete rounds over every column
+  and splits only those of the last, partial round, which otherwise occupy
+  a fraction of the workers for the time of a full round. `MatvecArgs`
+  gains `whole_groups` (and a reserved word), `MatvecSplit` gains
+  `whole_groups`, and `matvec_whole_groups` and
+  `DecodeLauncher::matvec_whole_groups` give the number chosen by the
+  automatic policy: whole rounds of the workers. On aifoundry3 the 96 row
+  groups after the 1024 of the first round of the 17920 x 1536 Q4_K
+  product (the gate and up projection of Qwen2.5 1.5B) cost 80k of its
+  274k cycles unsplit.
 
 ### Changed
 
 - **`et-llm-rs`**: `DECODE_OPERATORS` is 13, so `PROGRAM_RECORD_BYTES`
   grows accordingly; `decode-rs` and the host crate must be of the same
   version.
+- **`et-llm-rs`**: `MatvecArgs` is 72 bytes; the workspace of a split
+  product covers its split row groups only, and the split policy
+  (`matvec_split_columns`, `MatrixFormat::split_columns`) considers only
+  the row groups after the whole ones, so that products of at least one
+  row group per worker, formerly always unsplit, have their last round
+  split.
+- **`et-llm-k-rs`**: in a split product, the first `whole_groups` items of
+  `MATVEC_*` are whole row groups, and workspace slots are indexed from the
+  first split row group.
 
 ## [0.6.0] - 2026-12-20
 

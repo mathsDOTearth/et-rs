@@ -39,7 +39,10 @@
 //! workers, or to saturate the DRAM bandwidth, would leave most Minions
 //! idle; [`DecodeLauncher::matvec`] therefore divides its columns into
 //! splits ([`MatrixFormat::split_columns`]), whose partial sums are combined
-//! in a workspace that the launcher allocates (see [`MatvecArgs`]).
+//! in a workspace that the launcher allocates (see [`MatvecArgs`]). A product
+//! of more row groups than workers leaves the row groups of its full rounds
+//! whole and splits those of the last, partial round
+//! ([`matvec_whole_groups`]).
 //!
 //! # Weight formats
 //!
@@ -632,7 +635,8 @@ impl MatrixFormat {
 
     /// Columns of each split of a `rows x cols` product in this format on
     /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for
-    /// an unsplit product. As [`matvec_split_columns`], with splits of
+    /// an unsplit product. Only the row groups after the
+    /// [`matvec_whole_groups`] are split. As [`matvec_split_columns`], with splits of
     /// whole column blocks of [`columns_granularity`](Self::columns_granularity)
     /// columns (16 in f16, 32 in Q8_0, 256 in Q4_K and Q6_K) and the same
     /// combining cost in columns.
@@ -991,22 +995,28 @@ pub fn matvec_args(
         split_columns: cols,
         epoch: 0,
         workspace: 0,
+        whole_groups: 0,
+        reserved: 0,
     })
 }
 
-/// The column split of a matrix-vector product: the columns of each split,
-/// the launch epoch and the workspace that holds the published partial sums
-/// (see [`MatvecArgs`]).
+/// The column split of a matrix-vector product: the row groups left whole,
+/// the columns of each split of the others, the launch epoch and the
+/// workspace that holds the published partial sums (see [`MatvecArgs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatvecSplit {
+    /// Row groups computed whole ahead of the split ones; at most `rows /
+    /// 16`, all of which leaves the product unsplit.
+    pub whole_groups: u32,
     /// Columns of each split: a nonzero multiple of the format's
     /// [`columns_granularity`](MatrixFormat::columns_granularity). A value
     /// of at least `cols` leaves the product unsplit.
     pub columns: u32,
     /// Launch epoch; nonzero (see [`next_launch_epoch`]).
     pub epoch: u32,
-    /// Workspace of at least [`matvec_workspace_bytes`] bytes, used by no
-    /// other buffer of the launch and by no concurrent launch.
+    /// Workspace of at least [`matvec_workspace_bytes`] bytes for the rows
+    /// of the split row groups, used by no other buffer of the launch and
+    /// by no concurrent launch.
     pub workspace: DeviceRegion,
 }
 
@@ -1019,15 +1029,17 @@ pub fn split_matvec_f16_args(args: MatvecArgs, split: MatvecSplit) -> Result<Mat
 }
 
 /// `args` (from [`matvec_args`]) with its columns divided as `split`
-/// describes. A split of one leaves `args` unsplit, without a workspace.
+/// describes. A split of one, or whole row groups covering every row
+/// group, leaves `args` unsplit, without a workspace.
 ///
 /// # Errors
 /// [`Error::Limit`] when `args.operator` is not a matrix-vector product,
 /// `split.columns` is not a nonzero multiple of the format's
-/// [`columns_granularity`](MatrixFormat::columns_granularity), and, for more
-/// than one split, when `split.epoch` is zero or the workspace is zero,
-/// unaligned, smaller than [`matvec_workspace_bytes`] or overlaps a buffer
-/// of `args`.
+/// [`columns_granularity`](MatrixFormat::columns_granularity),
+/// `split.whole_groups` exceeds the row groups, and, for more than one
+/// split, when `split.epoch` is zero or the workspace is zero, unaligned,
+/// smaller than [`matvec_workspace_bytes`] of the split row groups or
+/// overlaps a buffer of `args`.
 pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecArgs> {
     let format = MatrixFormat::of_operator(args.operator).ok_or_else(|| {
         limit(format!(
@@ -1036,25 +1048,34 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
         ))
     })?;
     format.check_columns("split columns", split.columns)?;
+    let groups = args.rows / DECODE_BLOCK;
+    if split.whole_groups > groups {
+        return Err(limit(format!(
+            "{} whole row groups of {groups}",
+            split.whole_groups
+        )));
+    }
     let split_columns = split.columns.min(args.cols);
     let splits = matvec_splits(args.cols, split_columns);
-    if splits == 1 {
+    if splits == 1 || split.whole_groups == groups {
         return Ok(MatvecArgs {
-            split_columns,
+            split_columns: args.cols,
             epoch: 0,
             workspace: 0,
+            whole_groups: 0,
             ..args
         });
     }
     if split.epoch == 0 {
         return Err(limit("epoch must be nonzero".into()));
     }
-    let required = matvec_workspace_bytes(args.rows, splits);
+    let split_rows = args.rows - split.whole_groups * DECODE_BLOCK;
+    let required = matvec_workspace_bytes(split_rows, splits);
     if split.workspace.size < required {
         return Err(limit(format!(
             "workspace of {} bytes is smaller than the {required} bytes of {splits} splits \
-             of {} rows",
-            split.workspace.size, args.rows
+             of {split_rows} rows",
+            split.workspace.size
         )));
     }
     let workspace = Extent::new("workspace", split.workspace.addr, required).check()?;
@@ -1078,6 +1099,7 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
         split_columns,
         epoch: split.epoch,
         workspace: split.workspace.addr,
+        whole_groups: split.whole_groups,
         ..args
     })
 }
@@ -1140,17 +1162,45 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 /// columns: 216.7 k cycles, against 119.2 k in 16 splits of 304). Products
 /// with at least `min(W, MATVEC_SATURATION_GROUPS)` row groups are not
 /// split: they occupy every worker or already draw close to the DRAM
-/// bandwidth. `rows` and `cols` must be multiples of 16 and `n_shires`
-/// nonzero, as the argument builders require; other values return `cols`.
+/// bandwidth.
+///
+/// A product of `G >= W` row groups leaves the [`matvec_whole_groups`] of
+/// its full rounds whole, and `G` above is the number of the remaining row
+/// groups, those of its last, partial round; when there are none, or at
+/// least `MATVEC_SATURATION_GROUPS`, the product is unsplit. Measured on
+/// aifoundry3 (2026-12-21), the 96 row groups that a Q4_K 17920 x 1536
+/// product has beyond the 1024 of one round cost 80 k cycles unsplit
+/// (274.1 k against 194.3 k for 16384 x 1536), whilst even splits of every
+/// row group saved at most 7% (2 splits of 768: 255.6 k).
+///
+/// `rows` and `cols` must be multiples of 16 and `n_shires` nonzero, as the
+/// argument builders require; other values return `cols`.
 pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
     split_columns_in_blocks(DECODE_BLOCK, rows, cols, n_shires)
+}
+
+/// Row groups of a `rows`-row matrix-vector product on `n_shires` shires
+/// that [`DecodeLauncher::matvec`] computes whole, ahead of the split ones
+/// (see [`MatvecArgs`]): those of the full rounds of `32 n_shires` row
+/// groups, zero when the product has fewer row groups than workers. The
+/// columns of the remaining row groups are split as
+/// [`MatrixFormat::split_columns`] gives; if that leaves them unsplit, the
+/// whole product is.
+pub fn matvec_whole_groups(rows: u32, n_shires: u32) -> u32 {
+    let workers = n_shires.saturating_mul(MINIONS_PER_SHIRE);
+    let groups = rows / DECODE_BLOCK;
+    if workers == 0 {
+        return 0;
+    }
+    groups / workers * workers
 }
 
 /// The policy of [`matvec_split_columns`] with column blocks of `block`
 /// columns, the estimated critical path being `block c + (S - 1) k`;
 /// `cols` must be a multiple of `block`.
 fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u32 {
-    let groups = u64::from(rows / DECODE_BLOCK);
+    let split_groups = rows / DECODE_BLOCK - matvec_whole_groups(rows, n_shires);
+    let groups = u64::from(split_groups);
     let blocks = cols / block;
     let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
     let unsplit_groups = workers.min(u64::from(MATVEC_SATURATION_GROUPS));
@@ -1843,6 +1893,16 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         }
     }
 
+    /// Row groups of a split `rows`-row product computed whole under the
+    /// current policy: [`matvec_whole_groups`] under
+    /// [`MatvecSplitPolicy::Auto`], otherwise zero (every row group split).
+    pub fn matvec_whole_groups(&self, rows: u32) -> u32 {
+        match self.matvec_split_policy.get() {
+            MatvecSplitPolicy::Auto => matvec_whole_groups(rows, self.n_shires),
+            MatvecSplitPolicy::Unsplit | MatvecSplitPolicy::Columns(_) => 0,
+        }
+    }
+
     fn launch<A: DeviceArgs>(&self, operator: DecodeOperator, args: &A) -> Result<LaunchResult> {
         self.launch_bytes(operator, args.as_bytes().to_vec())
     }
@@ -1857,7 +1917,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     }
 
     /// The arguments of a matrix-vector product, split as
-    /// [`matvec_split_columns`](Self::matvec_split_columns) gives, with a
+    /// [`matvec_whole_groups`](Self::matvec_whole_groups) and
+    /// [`matvec_split_columns`](Self::matvec_split_columns) give, with a
     /// fresh epoch.
     fn split_product_args(
         &self,
@@ -1870,6 +1931,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     ) -> Result<MatvecArgs> {
         let args = matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?;
         let split = MatvecSplit {
+            whole_groups: self.matvec_whole_groups(rows),
             columns: self.matvec_split_columns(weights.format, rows, cols),
             epoch: next_launch_epoch(),
             workspace: self.matvec_workspace,
@@ -3038,9 +3100,12 @@ mod tests {
         // Below the threshold: as many splits as fit one round.
         assert_eq!(matvec_split_columns(16 * 511, 896, 32), 448);
         assert_eq!(matvec_split_columns(16 * 300, 896, 32), 304);
-        // At least one row group per worker: unsplit.
-        assert_eq!(matvec_split_columns(151_936, 896, 32), 896);
+        // Whole rounds of row groups: unsplit.
+        assert_eq!(matvec_split_columns(16 * 1024, 896, 32), 896);
         assert_eq!(matvec_split_columns(512, 896, 1), 896);
+        // More row groups than workers: the 280 groups after the 9216
+        // whole ones are split three ways.
+        assert_eq!(matvec_split_columns(151_936, 896, 32), 304);
         // Invalid shapes are left to the argument builders.
         assert_eq!(matvec_split_columns(0, 896, 32), 896);
         assert_eq!(matvec_split_columns(896, 896, 0), 896);
@@ -3062,11 +3127,12 @@ mod tests {
                     let columns = format.split_columns(rows, cols, n_shires);
                     assert!(columns.is_multiple_of(32) && columns > 0 && columns <= cols);
                     let splits = matvec_splits(cols, columns);
+                    let split_rows = rows - 16 * matvec_whole_groups(rows, n_shires);
                     if splits > 1 {
-                        assert!((rows / 16) * splits <= workers);
+                        assert!((split_rows / 16) * splits <= workers);
                     }
                     assert!(
-                        matvec_workspace_bytes(rows, splits)
+                        matvec_workspace_bytes(split_rows, splits)
                             <= matvec_split_workspace_capacity(n_shires)
                     );
                 }
@@ -3082,8 +3148,9 @@ mod tests {
                         let columns = format.split_columns(rows, cols, n_shires);
                         assert!(columns.is_multiple_of(256) && columns > 0 && columns <= cols);
                         let splits = matvec_splits(cols, columns);
+                        let split_rows = rows - 16 * matvec_whole_groups(rows, n_shires);
                         if splits > 1 {
-                            assert!((rows / 16) * splits <= workers);
+                            assert!((split_rows / 16) * splits <= workers);
                         }
                     }
                 }
@@ -3145,6 +3212,7 @@ mod tests {
             size: matvec_workspace_bytes(rows, 3),
         };
         let split = MatvecSplit {
+            whole_groups: 0,
             columns: 32,
             epoch: 7,
             workspace,
@@ -3215,6 +3283,7 @@ mod tests {
                 size: matvec_workspace_bytes(rows, 2),
             };
             let split = MatvecSplit {
+                whole_groups: 0,
                 columns: 256,
                 epoch: 7,
                 workspace,
@@ -3240,17 +3309,90 @@ mod tests {
                     let columns = matvec_split_columns(rows, cols, n_shires);
                     assert!(columns.is_multiple_of(16) && columns > 0 && columns <= cols);
                     let splits = matvec_splits(cols, columns);
+                    let split_rows = rows - 16 * matvec_whole_groups(rows, n_shires);
                     if splits > 1 {
-                        assert!(rows / 16 < workers.min(MATVEC_SATURATION_GROUPS));
-                        assert!((rows / 16) * splits <= workers);
+                        assert!(split_rows / 16 < workers.min(MATVEC_SATURATION_GROUPS));
+                        assert!((split_rows / 16) * splits <= workers);
                     }
                     assert!(
-                        matvec_workspace_bytes(rows, splits)
+                        matvec_workspace_bytes(split_rows, splits)
                             <= matvec_split_workspace_capacity(n_shires)
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn whole_groups_fill_complete_rounds() {
+        assert_eq!(matvec_whole_groups(16 * 1023, 32), 0);
+        assert_eq!(matvec_whole_groups(16 * 1024, 32), 1024);
+        assert_eq!(matvec_whole_groups(17_920, 32), 1024);
+        assert_eq!(matvec_whole_groups(151_936, 32), 9216);
+        assert_eq!(matvec_whole_groups(16 * 100, 1), 96);
+        assert_eq!(matvec_whole_groups(17_920, 0), 0);
+        // The Qwen2.5 1.5B gate and up projection on 32 shires: 1024 whole
+        // row groups, then 96 split six ways, a cost of 256 + 16 columns
+        // against 512 + 32 for three splits.
+        assert_eq!(MatrixFormat::Q4_K.split_columns(17_920, 1536, 32), 256);
+        assert_eq!(MatrixFormat::Q6_K.split_columns(17_920, 1536, 32), 256);
+        assert_eq!(MatrixFormat::Q4_K.split_columns(16_384, 1536, 32), 1536);
+    }
+
+    #[test]
+    fn split_arguments_size_the_workspace_for_the_split_row_groups() {
+        let (rows, cols) = (160, 96);
+        let (weights, input, output) = (BASE, BASE + 0x10000, BASE + 0x20000);
+        let args = matvec_f16_args(2, weights, input, Some(output), output, rows, cols).unwrap();
+        // Eight whole row groups, then two split three ways.
+        let workspace = DeviceRegion {
+            addr: BASE + 0x30000,
+            size: matvec_workspace_bytes(32, 3),
+        };
+        let split = MatvecSplit {
+            whole_groups: 8,
+            columns: 32,
+            epoch: 7,
+            workspace,
+        };
+        let split_args = split_matvec_f16_args(args, split).unwrap();
+        assert_eq!(
+            (
+                split_args.whole_groups,
+                split_args.split_columns,
+                split_args.workspace
+            ),
+            (8, 32, workspace.addr)
+        );
+        // Three split row groups need more workspace.
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                whole_groups: 7,
+                ..split
+            }
+        )));
+        // More whole groups than row groups are rejected; all of them is
+        // the unsplit product.
+        assert!(is_limit(split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                whole_groups: 11,
+                ..split
+            }
+        )));
+        let whole = split_matvec_f16_args(
+            args,
+            MatvecSplit {
+                whole_groups: 10,
+                ..split
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (whole.whole_groups, whole.split_columns, whole.workspace),
+            (0, cols, 0)
+        );
     }
 
     #[test]
@@ -3267,6 +3409,7 @@ mod tests {
             size: matvec_workspace_bytes(rows, 3),
         };
         let split = MatvecSplit {
+            whole_groups: 0,
             columns: 32,
             epoch: 7,
             workspace,
@@ -3284,6 +3427,7 @@ mod tests {
         let whole = split_matvec_f16_args(
             args,
             MatvecSplit {
+                whole_groups: 0,
                 columns: 128,
                 epoch: 0,
                 workspace: DeviceRegion { addr: 0, size: 0 },
