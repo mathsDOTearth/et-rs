@@ -54,9 +54,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `RMS_NORM_FLB_SHIRE` and a credit to every Minion of the shire) each
   Minion with output lines adds the 32 partial sums of its shire in Minion
   order. Each worker thus misses on one input line in 32 rather than on
-  every line. The normalisation of a 1536-element vector, about 40k cycles
-  in each of the 57 RMS phases of a Qwen2.5 1.5B token, is expected to
-  fall several-fold.
+  every line. On aifoundry3 single launches of the normalisation take
+  44.6k cycles for 1536 elements (76.7k with each worker reading the whole
+  input), 47.6k for 896 (59.9k) and 50.7k for 4864 (140.0k), against about
+  37k for a launch of negligible work: about 8k cycles of work in place of
+  40k for the width of Qwen2.5 1.5B, of which each token has 57 phases.
 - **`et-llm-rs`**: `RMS_NORM_FLB_SHIRE`, `rms_norm_workspace_bytes`,
   `rms_norm_partial_offset` and `cooperative_rms_norm_args`; the
   `DecodeLauncher` allocates the workspace and uses it for single vectors
