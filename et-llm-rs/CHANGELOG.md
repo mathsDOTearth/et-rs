@@ -95,6 +95,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   phases, each under a fresh epoch. The `decode` example times each
   attention shape split and unsplit, and adds the shapes of Qwen2.5 1.5B
   (12:2, head dimension 128) at 32 and 1000 positions.
+- **`et-llm-rs`**: `qkv_products` and `QkvProduct` in `decoder`: the
+  matrix-vector products by which `Decoder` computes the QKV projection of
+  a layer, one for each maximal run of the query, key and value matrices
+  in which each matrix has the format of its predecessor and begins where
+  the packed rows of its predecessor end.
 
 ### Changed
 
@@ -121,6 +126,15 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - **`et-llm-k-rs`**: in a split product, the first `whole_groups` items of
   `MATVEC_*` are whole row groups, and workspace slots are indexed from the
   first split row group.
+- **`et-llm-rs`** (breaking): `DecoderLayer::qkv` is replaced by `query`,
+  `key` and `value`, which need not share a format, so that a layer of a
+  K-quant mixture whose value matrix is held at a higher precision than
+  its query and key matrices (in a Q4_K_M file, Q6_K against Q4_K) keeps
+  every matrix in its stored format rather than converting the
+  concatenation to f16. `Decoder` computes the projection as the products
+  of `qkv_products`, each adding its rows of the bias and writing its rows
+  of the output; a layer whose three matrices are packed as their
+  concatenation in one format costs one product, as before.
 
 ## [0.6.0] - 2026-12-20
 

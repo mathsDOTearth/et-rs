@@ -7,7 +7,8 @@
 //!
 //! ```text
 //! RMS_NORM     x -> h               attention norm
-//! MATVEC       h -> qkv  (+ bias)   concatenated Q, K, V rows
+//! MATVEC       h -> qkv  (+ bias)   Q, K and V rows, one product per
+//!                                   run of adjacent matrices of a format
 //! ROPE_APPEND  qkv -> caches        rotates q in place, appends k and v
 //! ATTENTION    q, caches -> a       grouped-query, positions 0 ..= t
 //! MATVEC       a -> x    (+ x)      output projection and residual
@@ -26,6 +27,16 @@
 //! some 200 launches of about 100 us by one launch and as many device-wide
 //! barriers. Each `MATVEC` is `MATVEC_F16`, `MATVEC_Q8_0`, `MATVEC_Q4_K`
 //! or `MATVEC_Q6_K`, according to the format of its matrix.
+//!
+//! The query, key and value matrices of a layer ([`DecoderLayer::query`],
+//! [`key`](DecoderLayer::key) and [`value`](DecoderLayer::value)) need not
+//! share a format: in llama.cpp's K-quant mixtures the value matrix of some
+//! layers is held at a higher precision than the query and key matrices.
+//! Consecutive matrices of one format placed adjacently, each beginning
+//! where the packed rows of the previous one end, form one product, so that
+//! a layer whose three matrices share a format and are packed as their
+//! concatenation costs one `MATVEC`; each further run of matrices costs
+//! another (see [`qkv_products`]).
 //!
 //! The placement of the weights is the caller's: [`DecoderWeights`] holds
 //! their device addresses, as [`DeviceMatrix`] values for the matrices, each
@@ -123,9 +134,18 @@ impl DecoderShape {
 pub struct DecoderLayer {
     /// Attention norm weight, `embedding_length` f32.
     pub attention_norm: u64,
-    /// Packed rows of Q, K and V, in that order:
-    /// [`DecoderShape::qkv_length`] rows of `embedding_length` columns.
-    pub qkv: DeviceMatrix,
+    /// Packed query projection: [`HeadShape::query_elements`] rows of
+    /// `embedding_length` columns.
+    pub query: DeviceMatrix,
+    /// Packed key projection: [`HeadShape::kv_elements`] rows of
+    /// `embedding_length` columns. When it has the format of
+    /// [`query`](Self::query) and begins where the packed rows of `query`
+    /// end, the two form one product.
+    pub key: DeviceMatrix,
+    /// Packed value projection: [`HeadShape::kv_elements`] rows of
+    /// `embedding_length` columns, forming one product with
+    /// [`key`](Self::key) under the same condition.
+    pub value: DeviceMatrix,
     /// Concatenated Q, K and V biases, [`DecoderShape::qkv_length`] f32,
     /// zero where a bias is absent; `None` when the model has none.
     pub qkv_bias: Option<u64>,
@@ -389,15 +409,18 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             1,
             shape.rms_norm_epsilon,
         )?;
-        queue.matvec(
-            layer.qkv,
-            normalised,
-            layer.qkv_bias,
-            qkv,
-            shape.qkv_length(),
-            shape.embedding_length,
-        )?;
         let heads = &shape.heads;
+        for product in qkv_products(layer, heads, shape.embedding_length) {
+            let offset = u64::from(product.first_row) * 4;
+            queue.matvec(
+                product.weights,
+                normalised,
+                layer.qkv_bias.map(|bias| bias + offset),
+                qkv + offset,
+                product.rows,
+                shape.embedding_length,
+            )?;
+        }
         if let Some(query_norm) = layer.query_norm {
             queue.rms_norm(
                 qkv,
@@ -513,9 +536,63 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     }
 }
 
+/// One matrix-vector product of the QKV projection of a layer: `rows`
+/// rows of the concatenated Q, K and V outputs from `first_row`, whose
+/// packed weights begin at `weights`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QkvProduct {
+    /// Packed weights of the rows.
+    pub weights: DeviceMatrix,
+    /// First row within the concatenated Q, K and V outputs.
+    pub first_row: u32,
+    /// Number of rows.
+    pub rows: u32,
+}
+
+/// The products by which [`Decoder`] computes the QKV projection of
+/// `layer` for heads `heads` and `cols` input columns: one for each maximal
+/// run of [`DecoderLayer::query`], [`key`](DecoderLayer::key) and
+/// [`value`](DecoderLayer::value) in which every matrix has the format of
+/// its predecessor and begins at the address at which the packed rows of
+/// its predecessor end ([`MatrixFormat::matrix_bytes`]). The products are
+/// in row order and cover the [`HeadShape::qkv_elements`] rows once.
+///
+/// [`MatrixFormat::matrix_bytes`]: crate::decode::MatrixFormat::matrix_bytes
+pub fn qkv_products(layer: &DecoderLayer, heads: &HeadShape, cols: u32) -> Vec<QkvProduct> {
+    let query_rows = heads.query_elements() as u32;
+    let kv_rows = heads.kv_elements() as u32;
+    let matrices = [
+        (layer.query, query_rows),
+        (layer.key, kv_rows),
+        (layer.value, kv_rows),
+    ];
+    let mut products: Vec<QkvProduct> = Vec::with_capacity(matrices.len());
+    let mut first_row = 0;
+    for (weights, rows) in matrices {
+        match products.last_mut() {
+            Some(run)
+                if weights
+                    == run
+                        .weights
+                        .offset(run.weights.format.matrix_bytes(run.rows, cols)) =>
+            {
+                run.rows += rows;
+            }
+            _ => products.push(QkvProduct {
+                weights,
+                first_row,
+                rows,
+            }),
+        }
+        first_row += rows;
+    }
+    products
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::MatrixFormat;
     use et_soc1::Error;
 
     fn qwen2_shape() -> DecoderShape {
@@ -542,6 +619,66 @@ mod tests {
         assert_eq!(shape.qkv_length(), 1152);
         assert_eq!(shape.attention_length(), 896);
         assert!(shape.validate().is_ok());
+    }
+
+    #[test]
+    fn adjacent_matrices_of_one_format_form_one_product() {
+        let heads = qwen2_shape().heads;
+        let cols = 1536;
+        let (query_rows, kv_rows) = (896, 128);
+        let query_bytes = |format: MatrixFormat| format.matrix_bytes(query_rows, cols);
+        let kv_bytes = |format: MatrixFormat| format.matrix_bytes(kv_rows, cols);
+        let layer = |query: DeviceMatrix, key: DeviceMatrix, value: DeviceMatrix| DecoderLayer {
+            attention_norm: 0,
+            query,
+            key,
+            value,
+            qkv_bias: None,
+            query_norm: None,
+            key_norm: None,
+            attention_output: query,
+            feed_forward_norm: 0,
+            gate_up: query,
+            down: query,
+            key_cache: 0,
+            value_cache: 0,
+        };
+        let product = |weights, first_row, rows| QkvProduct {
+            weights,
+            first_row,
+            rows,
+        };
+
+        // One packed concatenation: one product.
+        let query = DeviceMatrix::q8_0(0x1000);
+        let key = query.offset(query_bytes(MatrixFormat::Q8_0));
+        let value = key.offset(kv_bytes(MatrixFormat::Q8_0));
+        assert_eq!(
+            qkv_products(&layer(query, key, value), &heads, cols),
+            [product(query, 0, 1152)]
+        );
+
+        // The value matrix in another format: two products.
+        let query = DeviceMatrix::q4_k(0x1000);
+        let key = query.offset(query_bytes(MatrixFormat::Q4_K));
+        let value = DeviceMatrix::q6_k(0x10_0000);
+        assert_eq!(
+            qkv_products(&layer(query, key, value), &heads, cols),
+            [product(query, 0, 1024), product(value, 1024, 128)]
+        );
+
+        // Adjacent addresses but differing formats, and one format at
+        // separate addresses: three products.
+        let key = DeviceMatrix::q6_k(query.address + query_bytes(MatrixFormat::Q4_K));
+        let value = DeviceMatrix::q4_k(key.address + kv_bytes(MatrixFormat::Q6_K) + 64);
+        assert_eq!(
+            qkv_products(&layer(query, key, value), &heads, cols),
+            [
+                product(query, 0, 896),
+                product(key, 896, 128),
+                product(value, 1024, 128)
+            ]
+        );
     }
 
     #[test]
