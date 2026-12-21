@@ -150,7 +150,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   back by `2^-4` together with the factor bias. The accumulation order is
   unchanged and the scaling is by powers of two, so the partial sums are
   bitwise identical to those of the previous kernel outside the f32
-  subnormal range.
+  subnormal range. On aifoundry3, in the decode example, 17920 x 1536 in
+  whole row groups takes 212.9k cycles against 219.0k, 8960 x 1536 132.3k
+  against 136.1k and 4096 x 4096 147.2k against 156.4k; the Q6_K products,
+  unchanged, vary by up to 2% between the two runs.
 
 ## [0.6.0] - 2026-12-20
 
