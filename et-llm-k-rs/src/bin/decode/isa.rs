@@ -1,8 +1,8 @@
 //! Wrappers for the PS and packed-integer instructions that `et_kernel::simd`
 //! does not provide.
 //!
-//! Encodings follow the ET-SoC-1 PRM instruction tables; all but FBC.PS use
-//! the custom-3 opcode 0x7b.
+//! Encodings follow the ET-SoC-1 PRM instruction tables; all but FBC.PS and
+//! FANDI.PI use the custom-3 opcode 0x7b.
 //!
 //! | Instruction | Format | Fields |
 //! |---|---|---|
@@ -11,6 +11,7 @@
 //! | `fslli.pi fd, fs1, imm5` | R | funct5 01001, fmt 11 (funct7 39), rs2 = imm5, funct3 1 |
 //! | `fsrli.pi fd, fs1, imm5` | R | funct7 39, rs2 = imm5, funct3 5 |
 //! | `for.pi fd, fs1, fs2` | R | funct5 00000, fmt 11 (funct7 3), funct3 6 |
+//! | `fandi.pi fd, fs1, imm10` | R | opcode 0x3f, funct7 `imm[9:5] << 2 \| 2`, rs2 = `imm[4:0]`, funct3 1; the immediate is sign-extended |
 //!
 //! A register-number field that carries a constant (the rs2 selector of
 //! FCVT.PS.F16, the shift amount) is written as the FP register of that

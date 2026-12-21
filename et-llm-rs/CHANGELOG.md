@@ -140,6 +140,16 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   cycles) and a Q6_K product of 256 x 1536 (22.7k) in place of an f16
   product of 2048 x 1536 (73.4k): 41.5 tokens/s against 40.5, 12.97M
   cycles per token against 13.36M, and 62 MB less weight memory.
+- **`et-llm-k-rs`**: the value step of `MATVEC_Q4_K` is 72 instructions per
+  64-byte entry in place of 80, and a chunk 622 in place of 686. Each byte
+  of a value word is shifted once for both of its nibbles, which FANDI.PI
+  (opcode 0x3f) isolates with the masks 15 and 240; the high nibble is
+  thereby held as 16 times its value, the scale of the low sub-block and
+  both minima are extracted at 16 times their values to match, and the
+  sums `T` and `U` are scaled back by `2^-4` together with the factor
+  bias. The accumulation order is unchanged and the scaling is by powers
+  of two, so the partial sums are bitwise identical to those of the
+  previous kernel outside the f32 subnormal range.
 
 ## [0.6.0] - 2026-12-20
 

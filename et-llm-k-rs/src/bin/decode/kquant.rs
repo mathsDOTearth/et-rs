@@ -9,11 +9,13 @@
 //! current entry, in the other bank, executes. The last entry of a split
 //! reloads itself rather than read beyond the split.
 //!
-//! Values are extracted from the packed words by FSLLI.PI followed by
-//! FSRLI.PI (unsigned) or FSRAI.PI (signed) and converted by FCVT.PS.PW,
-//! which is exact for them. Shift amounts are encoded as the FP register of
-//! that number (`f28` for 28), and the rs2 selector of FCVT.PS.PW, zero, as
-//! `f0`. FBCX.PS from `x0` clears a register.
+//! Fields are extracted from the packed words by FSLLI.PI followed by
+//! FSRLI.PI (unsigned) or FSRAI.PI (signed), the 4-bit values of Q4_K by
+//! FSRLI.PI and FANDI.PI (see below), and converted by FCVT.PS.PW, which is
+//! exact for them. Shift amounts are encoded as the FP register of that
+//! number (`f28` for 28), as are the low five bits of the FANDI.PI
+//! immediate (`f15` for 15, `f16` for 240), and the rs2 selector of
+//! FCVT.PS.PW, zero, as `f0`. FBCX.PS from `x0` clears a register.
 //!
 //! # Q4_K
 //!
@@ -33,6 +35,19 @@
 //! chunk's terms to `T` and `U` and collects byte `c` of the factor word
 //! into `D`; the end of the super-block converts `d'` and `n'` from `D` and
 //! adds `d' T + n' U` to the partial sum.
+//!
+//! The two nibbles of a byte are taken by one shift of the word, `w >> 8
+//! b`, shared by both, and a FANDI.PI each: with 15 for the low nibble,
+//! `q`, and with 240 for the high nibble, which gives `16 q`. `A_b` is thus
+//! accumulated as `16 A_b`, and the chunk-word step takes `16 sc_a`, `16
+//! m_a` and `16 m_b` from the chunk words (by a right shift four bits
+//! shorter) and `sc_b` as it is, so that `T`, `U` and the partial sums are
+//! 16 times their values, a factor removed with that of the f16 factors at
+//! the end. A rounded product or sum scaled by a power of two is the
+//! rounding of the scaled operation, so that every intermediate value is
+//! that of the unscaled evaluation, scaled, and the result is identical,
+//! unless a value lies within a factor of 16 of the f32 subnormal range,
+//! which is flushed to zero.
 //!
 //! Registers: partial sums f0, f1; `A_a` f2, f3; `A_b` f4, f5; `X_a` f6;
 //! `X_b` f7; `T` f8, f9; `U` f10, f11; `D` f12, f13; banks f14, f15 and
@@ -70,8 +85,13 @@ use crate::isa::fp_asm;
 const ENTRY_BYTES: usize = 64;
 /// Bytes of the inputs of one super-block.
 const SUPER_BLOCK_INPUT_BYTES: usize = Q4_K_BLOCK_COLUMNS as usize * 4;
-/// Bit pattern of the f32 `2^-Q4_K_FACTOR_EXPONENT_BIAS`.
-const Q4_K_UNBIAS_BITS: u32 = (127 - Q4_K_FACTOR_EXPONENT_BIAS) << 23;
+/// Exponent of the factor 16 by which the Q4_K kernel's sums `T` and `U`,
+/// and hence its partial sums, exceed their true values (see the module
+/// documentation).
+const Q4_K_SUM_SCALE_EXPONENT: u32 = 4;
+/// Bit pattern of the f32 `2^-(Q4_K_FACTOR_EXPONENT_BIAS + 4)`, which
+/// removes both the factor of the f16 factors and that of the sums.
+const Q4_K_UNBIAS_BITS: u32 = (127 - Q4_K_FACTOR_EXPONENT_BIAS - Q4_K_SUM_SCALE_EXPONENT) << 23;
 /// Bit pattern of the f32 `2^-Q6_K_FACTOR_EXPONENT_BIAS`.
 const Q6_K_UNBIAS_BITS: u32 = (127 - Q6_K_FACTOR_EXPONENT_BIAS) << 23;
 /// Byte offset of the factor block within a Q6_K super-block.
@@ -234,6 +254,11 @@ unsafe fn q4_k_chunk<
 /// `input + 128`; first loads the entry at `next` into `(f{NEXT_LO},
 /// f{NEXT_HI})`.
 ///
+/// Bytes 0 and 1 of each word are taken from the word and from `w >> 8`,
+/// bytes 2 and 3 from `w >> 16` and `w >> 24`: the low nibble of a byte by
+/// FANDI.PI with 15 (`q`), the high nibble by FANDI.PI with 240 (`16 q`).
+/// The terms of every sub-block are accumulated in ascending byte order.
+///
 /// # Safety
 /// As [`q4_k_partial_sums`], whose register state is assumed.
 #[inline(always)]
@@ -246,87 +271,80 @@ unsafe fn q4_k_values<const LO: u8, const HI: u8, const NEXT_LO: u8, const NEXT_
         fp_asm!(
             ".insn i 0x07, 5, f{next_lo}, 0({next})",
             ".insn i 0x07, 5, f{next_hi}, 32({next})",
-            // Sub-block a: low nibble of byte b, (w << (28 - 8 b)) >> 28.
+            // Bytes 0 and 1: inputs of sub-blocks a and b.
             ".insn i 0x0b, 0, f18, 0({input})",
-            ".insn i 0x0b, 0, f19, 4({input})",
-            ".insn i 0x0b, 0, f20, 8({input})",
-            ".insn i 0x0b, 0, f21, 12({input})",
-            ".insn r 0x7b, 1, 39, f22, f{lo}, f28",
-            ".insn r 0x7b, 1, 39, f23, f{hi}, f28",
-            ".insn r 0x7b, 1, 39, f24, f{lo}, f20",
-            ".insn r 0x7b, 1, 39, f25, f{hi}, f20",
-            ".insn r 0x7b, 1, 39, f26, f{lo}, f12",
-            ".insn r 0x7b, 1, 39, f27, f{hi}, f12",
-            ".insn r 0x7b, 1, 39, f28, f{lo}, f4",
-            ".insn r 0x7b, 1, 39, f29, f{hi}, f4",
-            ".insn r 0x7b, 5, 39, f22, f22, f28",
-            ".insn r 0x7b, 5, 39, f23, f23, f28",
-            ".insn r 0x7b, 5, 39, f24, f24, f28",
-            ".insn r 0x7b, 5, 39, f25, f25, f28",
-            ".insn r 0x7b, 5, 39, f26, f26, f28",
-            ".insn r 0x7b, 5, 39, f27, f27, f28",
-            ".insn r 0x7b, 5, 39, f28, f28, f28",
-            ".insn r 0x7b, 5, 39, f29, f29, f28",
-            ".insn r 0x7b, 0, 104, f22, f22, f0",
-            ".insn r 0x7b, 0, 104, f23, f23, f0",
+            ".insn i 0x0b, 0, f19, 128({input})",
+            ".insn i 0x0b, 0, f20, 4({input})",
+            ".insn i 0x0b, 0, f21, 132({input})",
+            // w >> 8, and w >> 16 for bytes 2 and 3.
+            ".insn r 0x7b, 5, 39, f22, f{lo}, f8",
+            ".insn r 0x7b, 5, 39, f23, f{hi}, f8",
+            ".insn r 0x7b, 5, 39, f30, f{lo}, f16",
+            ".insn r 0x7b, 5, 39, f31, f{hi}, f16",
+            // q (sub-block a) and 16 q (sub-block b) of bytes 0 and 1.
+            ".insn r 0x3f, 1, 2, f24, f{lo}, f15",
+            ".insn r 0x3f, 1, 2, f25, f{hi}, f15",
+            ".insn r 0x3f, 1, 30, f26, f{lo}, f16",
+            ".insn r 0x3f, 1, 30, f27, f{hi}, f16",
+            ".insn r 0x3f, 1, 2, f28, f22, f15",
+            ".insn r 0x3f, 1, 2, f29, f23, f15",
+            ".insn r 0x3f, 1, 30, f22, f22, f16",
+            ".insn r 0x3f, 1, 30, f23, f23, f16",
             ".insn r 0x7b, 0, 104, f24, f24, f0",
             ".insn r 0x7b, 0, 104, f25, f25, f0",
             ".insn r 0x7b, 0, 104, f26, f26, f0",
             ".insn r 0x7b, 0, 104, f27, f27, f0",
             ".insn r 0x7b, 0, 104, f28, f28, f0",
             ".insn r 0x7b, 0, 104, f29, f29, f0",
-            // A_a += q x; X_a += x.
-            ".insn r4 0x5b, 0, 0, f2, f22, f18, f2",
-            ".insn r4 0x5b, 0, 0, f3, f23, f18, f3",
+            ".insn r 0x7b, 0, 104, f22, f22, f0",
+            ".insn r 0x7b, 0, 104, f23, f23, f0",
+            // A_a += q x; A_b += 16 q x; X_a, X_b += x.
+            ".insn r4 0x5b, 0, 0, f2, f24, f18, f2",
+            ".insn r4 0x5b, 0, 0, f3, f25, f18, f3",
             ".insn r 0x7b, 0, 0, f6, f6, f18",
-            ".insn r4 0x5b, 0, 0, f2, f24, f19, f2",
-            ".insn r4 0x5b, 0, 0, f3, f25, f19, f3",
-            ".insn r 0x7b, 0, 0, f6, f6, f19",
-            ".insn r4 0x5b, 0, 0, f2, f26, f20, f2",
-            ".insn r4 0x5b, 0, 0, f3, f27, f20, f3",
+            ".insn r4 0x5b, 0, 0, f4, f26, f19, f4",
+            ".insn r4 0x5b, 0, 0, f5, f27, f19, f5",
+            ".insn r 0x7b, 0, 0, f7, f7, f19",
+            ".insn r4 0x5b, 0, 0, f2, f28, f20, f2",
+            ".insn r4 0x5b, 0, 0, f3, f29, f20, f3",
             ".insn r 0x7b, 0, 0, f6, f6, f20",
-            ".insn r4 0x5b, 0, 0, f2, f28, f21, f2",
-            ".insn r4 0x5b, 0, 0, f3, f29, f21, f3",
-            ".insn r 0x7b, 0, 0, f6, f6, f21",
-            // Sub-block b: high nibble of byte b, (w << (24 - 8 b)) >> 28.
-            ".insn i 0x0b, 0, f18, 128({input})",
-            ".insn i 0x0b, 0, f19, 132({input})",
-            ".insn i 0x0b, 0, f20, 136({input})",
+            ".insn r4 0x5b, 0, 0, f4, f22, f21, f4",
+            ".insn r4 0x5b, 0, 0, f5, f23, f21, f5",
+            ".insn r 0x7b, 0, 0, f7, f7, f21",
+            // Bytes 2 and 3.
+            ".insn i 0x0b, 0, f18, 8({input})",
+            ".insn i 0x0b, 0, f19, 136({input})",
+            ".insn i 0x0b, 0, f20, 12({input})",
             ".insn i 0x0b, 0, f21, 140({input})",
-            ".insn r 0x7b, 1, 39, f22, f{lo}, f24",
-            ".insn r 0x7b, 1, 39, f23, f{hi}, f24",
-            ".insn r 0x7b, 1, 39, f24, f{lo}, f16",
-            ".insn r 0x7b, 1, 39, f25, f{hi}, f16",
-            ".insn r 0x7b, 1, 39, f26, f{lo}, f8",
-            ".insn r 0x7b, 1, 39, f27, f{hi}, f8",
-            ".insn r 0x7b, 5, 39, f22, f22, f28",
-            ".insn r 0x7b, 5, 39, f23, f23, f28",
-            ".insn r 0x7b, 5, 39, f24, f24, f28",
-            ".insn r 0x7b, 5, 39, f25, f25, f28",
-            ".insn r 0x7b, 5, 39, f26, f26, f28",
-            ".insn r 0x7b, 5, 39, f27, f27, f28",
-            ".insn r 0x7b, 5, 39, f28, f{lo}, f28",
-            ".insn r 0x7b, 5, 39, f29, f{hi}, f28",
-            ".insn r 0x7b, 0, 104, f22, f22, f0",
-            ".insn r 0x7b, 0, 104, f23, f23, f0",
+            ".insn r 0x7b, 5, 39, f22, f{lo}, f24",
+            ".insn r 0x7b, 5, 39, f23, f{hi}, f24",
+            ".insn r 0x3f, 1, 2, f24, f30, f15",
+            ".insn r 0x3f, 1, 2, f25, f31, f15",
+            ".insn r 0x3f, 1, 30, f26, f30, f16",
+            ".insn r 0x3f, 1, 30, f27, f31, f16",
+            ".insn r 0x3f, 1, 2, f28, f22, f15",
+            ".insn r 0x3f, 1, 2, f29, f23, f15",
+            ".insn r 0x3f, 1, 30, f22, f22, f16",
+            ".insn r 0x3f, 1, 30, f23, f23, f16",
             ".insn r 0x7b, 0, 104, f24, f24, f0",
             ".insn r 0x7b, 0, 104, f25, f25, f0",
             ".insn r 0x7b, 0, 104, f26, f26, f0",
             ".insn r 0x7b, 0, 104, f27, f27, f0",
             ".insn r 0x7b, 0, 104, f28, f28, f0",
             ".insn r 0x7b, 0, 104, f29, f29, f0",
-            // A_b += q x; X_b += x.
-            ".insn r4 0x5b, 0, 0, f4, f22, f18, f4",
-            ".insn r4 0x5b, 0, 0, f5, f23, f18, f5",
-            ".insn r 0x7b, 0, 0, f7, f7, f18",
-            ".insn r4 0x5b, 0, 0, f4, f24, f19, f4",
-            ".insn r4 0x5b, 0, 0, f5, f25, f19, f5",
+            ".insn r 0x7b, 0, 104, f22, f22, f0",
+            ".insn r 0x7b, 0, 104, f23, f23, f0",
+            ".insn r4 0x5b, 0, 0, f2, f24, f18, f2",
+            ".insn r4 0x5b, 0, 0, f3, f25, f18, f3",
+            ".insn r 0x7b, 0, 0, f6, f6, f18",
+            ".insn r4 0x5b, 0, 0, f4, f26, f19, f4",
+            ".insn r4 0x5b, 0, 0, f5, f27, f19, f5",
             ".insn r 0x7b, 0, 0, f7, f7, f19",
-            ".insn r4 0x5b, 0, 0, f4, f26, f20, f4",
-            ".insn r4 0x5b, 0, 0, f5, f27, f20, f5",
-            ".insn r 0x7b, 0, 0, f7, f7, f20",
-            ".insn r4 0x5b, 0, 0, f4, f28, f21, f4",
-            ".insn r4 0x5b, 0, 0, f5, f29, f21, f5",
+            ".insn r4 0x5b, 0, 0, f2, f28, f20, f2",
+            ".insn r4 0x5b, 0, 0, f3, f29, f20, f3",
+            ".insn r 0x7b, 0, 0, f6, f6, f20",
+            ".insn r4 0x5b, 0, 0, f4, f22, f21, f4",
+            ".insn r4 0x5b, 0, 0, f5, f23, f21, f5",
             ".insn r 0x7b, 0, 0, f7, f7, f21",
             lo = const LO,
             hi = const HI,
@@ -362,7 +380,9 @@ unsafe fn q4_k_chunk_words<
         fp_asm!(
             ".insn i 0x07, 5, f{next_lo}, 0({next})",
             ".insn i 0x07, 5, f{next_hi}, 32({next})",
-            // Field k (sc_a, sc_b, m_a, m_b): (w << (26 - 6 k)) >> 26.
+            // Field k (sc_a, sc_b, m_a, m_b): w << (26 - 6 k), shifted
+            // right by 26 for sc_b and by 22, giving 16 times the field,
+            // for the others.
             ".insn r 0x7b, 1, 39, f22, f{lo}, f26",
             ".insn r 0x7b, 1, 39, f23, f{hi}, f26",
             ".insn r 0x7b, 1, 39, f24, f{lo}, f20",
@@ -371,14 +391,14 @@ unsafe fn q4_k_chunk_words<
             ".insn r 0x7b, 1, 39, f27, f{hi}, f14",
             ".insn r 0x7b, 1, 39, f28, f{lo}, f8",
             ".insn r 0x7b, 1, 39, f29, f{hi}, f8",
-            ".insn r 0x7b, 5, 39, f22, f22, f26",
-            ".insn r 0x7b, 5, 39, f23, f23, f26",
+            ".insn r 0x7b, 5, 39, f22, f22, f22",
+            ".insn r 0x7b, 5, 39, f23, f23, f22",
             ".insn r 0x7b, 5, 39, f24, f24, f26",
             ".insn r 0x7b, 5, 39, f25, f25, f26",
-            ".insn r 0x7b, 5, 39, f26, f26, f26",
-            ".insn r 0x7b, 5, 39, f27, f27, f26",
-            ".insn r 0x7b, 5, 39, f28, f28, f26",
-            ".insn r 0x7b, 5, 39, f29, f29, f26",
+            ".insn r 0x7b, 5, 39, f26, f26, f22",
+            ".insn r 0x7b, 5, 39, f27, f27, f22",
+            ".insn r 0x7b, 5, 39, f28, f28, f22",
+            ".insn r 0x7b, 5, 39, f29, f29, f22",
             ".insn r 0x7b, 0, 104, f22, f22, f0",
             ".insn r 0x7b, 0, 104, f23, f23, f0",
             ".insn r 0x7b, 0, 104, f24, f24, f0",
@@ -387,7 +407,7 @@ unsafe fn q4_k_chunk_words<
             ".insn r 0x7b, 0, 104, f27, f27, f0",
             ".insn r 0x7b, 0, 104, f28, f28, f0",
             ".insn r 0x7b, 0, 104, f29, f29, f0",
-            // T += sc_a A_a + sc_b A_b; U += m_a X_a + m_b X_b.
+            // T += 16 sc_a A_a + sc_b (16 A_b); U += 16 (m_a X_a + m_b X_b).
             ".insn r4 0x5b, 0, 0, f8, f22, f2, f8",
             ".insn r4 0x5b, 0, 0, f9, f23, f3, f9",
             ".insn r4 0x5b, 0, 0, f10, f26, f6, f10",
