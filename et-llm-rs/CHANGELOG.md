@@ -74,7 +74,16 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   from the `S` records, rescaling incrementally to the running maximum. The
   scale is now applied to each block of scores rather than to the query.
   One chunk reproduces the former computation, writing the output
-  directly.
+  directly. On aifoundry3 single launches over 1000 of 1024 cached
+  positions take 174.9k cycles for 12:2 heads of dimension 128 (the shape
+  of Qwen2.5 1.5B), against 3405.6k unsplit, and 128.7k for 14:2 heads of
+  dimension 64, against 1766.4k; at 32 positions the 12:2 shape takes
+  107.4k against 154.0k, and 32:8 heads of dimension 128 at 100 positions
+  110.6k against 400.3k. Chunks of two or four blocks were slower than the
+  single-block chunks of the automatic policy (193.4k and 131.0k, 166.6k at
+  1000 positions). In `et-llama`, Qwen2.5 1.5B Q4_K_M generates 40.4
+  tokens/s against 38.1, attention taking 1.58M cycles per token against
+  2.16M within prompts of about 32 positions.
 - **`et-llm-rs`**: `decode_attention_chunks`,
   `decode_attention_record_lines`, `decode_attention_scores_offset`,
   `decode_attention_record_offset`, `decode_attention_pairs_per_shire` and
