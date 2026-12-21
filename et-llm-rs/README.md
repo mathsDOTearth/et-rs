@@ -132,7 +132,8 @@ from DRAM under each loading scheme of the `STREAM_PROBE` operator, from one
 stream to one per hart, checking every product. `cols` (default 2048) sets
 the bytes per stream (`32 cols`); `modes` restricts the sweep to a
 comma-separated subset of `load`, `matvec`, `pipelined`, `touch`,
-`companion`, `l2scp`, `tensor` and `tensor-pipelined`:
+`companion`, `l2scp`, `tensor`, `tensor-pipelined`, `prefetch-l1`,
+`prefetch-l2` and `prefetch-l3`:
 
 ```bash
 cargo run --release -p et-llm-rs --example stream_probe -- $L/decode-rs [n_shires] [cols] [modes]

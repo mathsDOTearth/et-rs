@@ -20,11 +20,16 @@
 //! - `l2scp`: TensorLoadL2Scp copies into the shire's L2 scratchpad, one
 //!   copy in flight ahead of the arithmetic;
 //! - `tensor`: TensorLoadB and TensorFMA16A32, waiting for each FMA;
-//! - `tensor-pipelined`: as `tensor`, without waiting between chunks.
+//! - `tensor-pipelined`: as `tensor`, without waiting between chunks;
+//! - `prefetch-l1`: the matrix-vector loop with a PrefetchVA to L1 of the two
+//!   lines `lead` bytes ahead before each block of four columns;
+//! - `prefetch-l2`, `prefetch-l3`: that loop with a PrefetchVA to L2 or L3 of
+//!   the 16 lines (1 KB) `lead` bytes ahead before each 1 KB.
 //!
 //! The streams are placed `packed` (filling one shire before the next) or
 //! `spread` (one Minion of every shire before a second of any), with one
-//! stream per Minion or, in the first four modes, two (`h2`, one per hart).
+//! stream per Minion or, in the first four modes and the prefetch modes,
+//! two (`h2`, one per hart).
 //!
 //! For each configuration the report gives the per-stream durations
 //! (minimum, median and maximum device cycles, from the cycle counter of the
@@ -50,12 +55,13 @@ use et_abi::MINIONS_PER_SHIRE;
 use et_llm::abi::{
     DECODE_BLOCK, DECODE_OPERATOR_STREAM_PROBE, STREAM_PROBE_COLUMNS, STREAM_PROBE_LOAD,
     STREAM_PROBE_MATVEC, STREAM_PROBE_MATVEC_COMPANION, STREAM_PROBE_MATVEC_L2SCP,
-    STREAM_PROBE_MATVEC_PIPELINED, STREAM_PROBE_MATVEC_TOUCH, STREAM_PROBE_PACKED,
-    STREAM_PROBE_PADDING_BYTES, STREAM_PROBE_RECORD_BYTES, STREAM_PROBE_RECORD_END,
-    STREAM_PROBE_RECORD_LINES_TOUCHED, STREAM_PROBE_RECORD_START, STREAM_PROBE_RECORD_TENSOR_ERROR,
-    STREAM_PROBE_RECORD_TIMED_OUT, STREAM_PROBE_RECORD_WAITS, STREAM_PROBE_SPREAD,
-    STREAM_PROBE_TENSOR, STREAM_PROBE_TENSOR_PIPELINED, StreamProbeArgs, f16_matrix_word_index,
-    stream_probe_tensor_word_index,
+    STREAM_PROBE_MATVEC_PIPELINED, STREAM_PROBE_MATVEC_PREFETCH_L1,
+    STREAM_PROBE_MATVEC_PREFETCH_L2, STREAM_PROBE_MATVEC_PREFETCH_L3, STREAM_PROBE_MATVEC_TOUCH,
+    STREAM_PROBE_PACKED, STREAM_PROBE_PADDING_BYTES, STREAM_PROBE_RECORD_BYTES,
+    STREAM_PROBE_RECORD_END, STREAM_PROBE_RECORD_LINES_TOUCHED, STREAM_PROBE_RECORD_START,
+    STREAM_PROBE_RECORD_TENSOR_ERROR, STREAM_PROBE_RECORD_TIMED_OUT, STREAM_PROBE_RECORD_WAITS,
+    STREAM_PROBE_SPREAD, STREAM_PROBE_TENSOR, STREAM_PROBE_TENSOR_PIPELINED, StreamProbeArgs,
+    f16_matrix_word_index, stream_probe_tensor_word_index,
 };
 use et_llm::decode::{evict_args, f16_bits_flushed, f32_from_f16_bits};
 use et_soc1::{Device, DeviceBuffer, Error, LoadedKernel, Result};
@@ -67,6 +73,15 @@ const DEFAULT_COLUMNS: u32 = 2048;
 
 /// The `lead` distances of the `touch` and `companion` modes, in bytes.
 const LEADS: [u32; 2] = [1024, 8192];
+
+/// The `lead` distances of the `prefetch-l1` mode, in bytes: two and four
+/// blocks of four columns, within the eight lines that the L1 data cache of
+/// a hart may hold.
+const PREFETCH_L1_LEADS: [u32; 2] = [256, 512];
+
+/// The `lead` distances of the `prefetch-l2` and `prefetch-l3` modes, in
+/// bytes: one, four and sixteen prefetches ahead.
+const PREFETCH_LEADS: [u32; 3] = [1024, 4096, 16384];
 
 /// Unit roundoff of f32.
 const F32_UNIT_ROUNDOFF: f64 = 1.0 / (1u64 << 24) as f64;
@@ -91,68 +106,89 @@ struct Mode {
     name: &'static str,
     /// Whether two streams per Minion (one per hart) are admitted.
     two_harts: bool,
-    /// Whether the mode reads `lead_bytes`.
-    has_lead: bool,
+    /// The `lead_bytes` of the sweep; empty if the mode does not read it.
+    leads: &'static [u32],
     /// Whether the mode reads the tensor layout and the f16 input.
     tensor: bool,
 }
 
-const MODES: [Mode; 8] = [
+const MODES: [Mode; 11] = [
     Mode {
         code: STREAM_PROBE_LOAD,
         name: "load",
         two_harts: true,
-        has_lead: false,
+        leads: &[],
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_MATVEC,
         name: "matvec",
         two_harts: true,
-        has_lead: false,
+        leads: &[],
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_MATVEC_PIPELINED,
         name: "pipelined",
         two_harts: true,
-        has_lead: false,
+        leads: &[],
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_MATVEC_TOUCH,
         name: "touch",
         two_harts: true,
-        has_lead: true,
+        leads: &LEADS,
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_MATVEC_COMPANION,
         name: "companion",
         two_harts: false,
-        has_lead: true,
+        leads: &LEADS,
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_MATVEC_L2SCP,
         name: "l2scp",
         two_harts: false,
-        has_lead: false,
+        leads: &[],
         tensor: false,
     },
     Mode {
         code: STREAM_PROBE_TENSOR,
         name: "tensor",
         two_harts: false,
-        has_lead: false,
+        leads: &[],
         tensor: true,
     },
     Mode {
         code: STREAM_PROBE_TENSOR_PIPELINED,
         name: "tensor-pipelined",
         two_harts: false,
-        has_lead: false,
+        leads: &[],
         tensor: true,
+    },
+    Mode {
+        code: STREAM_PROBE_MATVEC_PREFETCH_L1,
+        name: "prefetch-l1",
+        two_harts: true,
+        leads: &PREFETCH_L1_LEADS,
+        tensor: false,
+    },
+    Mode {
+        code: STREAM_PROBE_MATVEC_PREFETCH_L2,
+        name: "prefetch-l2",
+        two_harts: true,
+        leads: &PREFETCH_LEADS,
+        tensor: false,
+    },
+    Mode {
+        code: STREAM_PROBE_MATVEC_PREFETCH_L3,
+        name: "prefetch-l3",
+        two_harts: true,
+        leads: &PREFETCH_LEADS,
+        tensor: false,
     },
 ];
 
@@ -278,7 +314,7 @@ impl Config {
         } else {
             "packed"
         };
-        let lead = if self.mode.has_lead {
+        let lead = if !self.mode.leads.is_empty() {
             format!("lead {}", self.lead_bytes)
         } else {
             String::new()
@@ -419,6 +455,7 @@ impl Bench<'_> {
         let mut earliest_start = u64::MAX;
         let mut latest_end = 0;
         let mut tensor_errors = 0;
+        let mut first_tensor_error = 0;
         let mut lines_touched = Vec::new();
         let mut waits = Vec::new();
         let mut timed_out = 0;
@@ -433,6 +470,9 @@ impl Bench<'_> {
             earliest_start = earliest_start.min(start);
             latest_end = latest_end.max(end);
             if record[STREAM_PROBE_RECORD_TENSOR_ERROR] != 0 {
+                if tensor_errors == 0 {
+                    first_tensor_error = record[STREAM_PROBE_RECORD_TENSOR_ERROR];
+                }
                 tensor_errors += 1;
             }
             if config.mode.code == STREAM_PROBE_MATVEC_COMPANION {
@@ -480,7 +520,9 @@ impl Bench<'_> {
             notes.push(format!("{missing_records} records missing"));
         }
         if tensor_errors > 0 {
-            notes.push(format!("{tensor_errors} tensor errors"));
+            notes.push(format!(
+                "{tensor_errors} tensor errors, first {first_tensor_error:#x}"
+            ));
         }
         if config.mode.code == STREAM_PROBE_MATVEC_COMPANION {
             lines_touched.sort_unstable();
@@ -594,7 +636,11 @@ fn main() -> Result<()> {
     let mut outcomes = Vec::new();
     for &mode in &modes {
         let hart_options: &[u32] = if mode.two_harts { &[1, 2] } else { &[1] };
-        let leads: &[u32] = if mode.has_lead { &LEADS } else { &[0] };
+        let leads: &[u32] = if mode.leads.is_empty() {
+            &[0]
+        } else {
+            mode.leads
+        };
         for &harts in hart_options {
             for &lead_bytes in leads {
                 for placement in [STREAM_PROBE_PACKED, STREAM_PROBE_SPREAD] {

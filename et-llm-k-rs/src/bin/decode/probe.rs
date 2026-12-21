@@ -18,6 +18,9 @@
 //! | `MATVEC_L2SCP` | one TensorLoadL2Scp of 16 lines ahead of the arithmetic |
 //! | `TENSOR` | one TensorLoadB of 16 lines, then its TensorFMA16A32 |
 //! | `TENSOR_PIPELINED` | up to 16 TensorLoadB and TensorFMA16A32 pairs |
+//! | `MATVEC_PREFETCH_L1` | as `MATVEC`, with PrefetchVA of two lines to L1 |
+//! | `MATVEC_PREFETCH_L2` | as `MATVEC`, with PrefetchVA of 16 lines to L2 |
+//! | `MATVEC_PREFETCH_L3` | as `MATVEC`, with PrefetchVA of 16 lines to L3 |
 //!
 //! # Registers
 //!
@@ -46,12 +49,25 @@
 //! waits for chunk `i`. No cache operation is applied to the scratchpad; if
 //! ordinary loads of it are cached in L1 and a line survives until its
 //! buffer is reused, the output is wrong and the host reports it.
+//!
+//! # Prefetch
+//!
+//! The prefetch modes issue PrefetchVA (CSR 0x81F, PRM Section 8.4) with x31
+//! holding stride 64 and ID 0, as the cache operations of
+//! `et_kernel::cache` do. The lines are read by ordinary loads without an
+//! intervening TensorWait: a prefetch moves no data that the stream writes,
+//! so a load that overtakes it reads the same values, and only the rate is
+//! affected. Neither does the hart wait for its prefetches at the end: a
+//! prefetch still in flight when the next launch evicts the weights moves
+//! unchanged data, and a TensorWait on an event that the hardware does not
+//! signal would hang the launch.
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use et_abi::MINIONS_PER_SHIRE;
 use et_kernel::cache::{cache_invalidate, cache_writeback};
+use et_kernel::cache_encoding::{CACHE_OP_X31, CacheDest, cache_op_value};
 use et_kernel::simd::{fadd_ps, store_ps};
 use et_kernel::tensor::{
     TensorEvent, fma16a32_xs, tensor_error, tensor_fma16a32, tensor_load, tensor_load_b,
@@ -60,12 +76,14 @@ use et_kernel::tensor::{
 use et_kernel::{fence, scp_shire_base, timestamp};
 use et_llm::abi::{
     STREAM_PROBE_COLUMNS, STREAM_PROBE_LOAD, STREAM_PROBE_MATVEC, STREAM_PROBE_MATVEC_COMPANION,
-    STREAM_PROBE_MATVEC_L2SCP, STREAM_PROBE_MATVEC_PIPELINED, STREAM_PROBE_MATVEC_TOUCH,
+    STREAM_PROBE_MATVEC_L2SCP, STREAM_PROBE_MATVEC_PIPELINED, STREAM_PROBE_MATVEC_PREFETCH_L1,
+    STREAM_PROBE_MATVEC_PREFETCH_L2, STREAM_PROBE_MATVEC_PREFETCH_L3, STREAM_PROBE_MATVEC_TOUCH,
     STREAM_PROBE_MAX_LEAD_BYTES, STREAM_PROBE_MODES, STREAM_PROBE_RECORD_BYTES,
     STREAM_PROBE_RECORD_END, STREAM_PROBE_RECORD_LINES_TOUCHED, STREAM_PROBE_RECORD_PROGRESS,
     STREAM_PROBE_RECORD_START, STREAM_PROBE_RECORD_TENSOR_ERROR, STREAM_PROBE_RECORD_TIMED_OUT,
     STREAM_PROBE_RECORD_WAITS, STREAM_PROBE_SPREAD, STREAM_PROBE_TENSOR,
-    STREAM_PROBE_TENSOR_PIPELINED, StreamProbeArgs, stream_probe_stream,
+    STREAM_PROBE_TENSOR_PIPELINED, StreamProbeArgs, stream_probe_prefetch_bytes,
+    stream_probe_stream,
 };
 
 use crate::isa::fp_asm;
@@ -133,12 +151,21 @@ pub fn stream_probe(args: &StreamProbeArgs, shire: u32, minion: u32, odd: bool) 
 /// Whether the arguments satisfy the conditions of `StreamProbeArgs`.
 fn valid(args: &StreamProbeArgs) -> bool {
     let mode = args.mode;
-    let has_lead = mode == STREAM_PROBE_MATVEC_TOUCH || mode == STREAM_PROBE_MATVEC_COMPANION;
+    let prefetch_bytes = stream_probe_prefetch_bytes(mode);
+    let lead_granule = if prefetch_bytes != 0 {
+        prefetch_bytes
+    } else {
+        LINE as u32
+    };
+    let has_lead = mode == STREAM_PROBE_MATVEC_TOUCH
+        || mode == STREAM_PROBE_MATVEC_COMPANION
+        || prefetch_bytes != 0;
     let tensor = mode == STREAM_PROBE_TENSOR || mode == STREAM_PROBE_TENSOR_PIPELINED;
     let two_harts = mode == STREAM_PROBE_LOAD
         || mode == STREAM_PROBE_MATVEC
         || mode == STREAM_PROBE_MATVEC_PIPELINED
-        || mode == STREAM_PROBE_MATVEC_TOUCH;
+        || mode == STREAM_PROBE_MATVEC_TOUCH
+        || prefetch_bytes != 0;
     let harts = args
         .n_shires
         .saturating_mul(MINIONS_PER_SHIRE)
@@ -152,7 +179,7 @@ fn valid(args: &StreamProbeArgs) -> bool {
         && args.cols.is_multiple_of(STREAM_PROBE_COLUMNS)
         && (!has_lead
             || (args.lead_bytes != 0
-                && args.lead_bytes.is_multiple_of(LINE as u32)
+                && args.lead_bytes.is_multiple_of(lead_granule)
                 && args.lead_bytes <= STREAM_PROBE_MAX_LEAD_BYTES))
         && line_aligned(args.weights)
         && line_aligned(args.input)
@@ -206,6 +233,7 @@ impl<'a> Stream<'a> {
         let args = self.args;
         let cols = args.cols as usize;
         let tensor = args.mode == STREAM_PROBE_TENSOR || args.mode == STREAM_PROBE_TENSOR_PIPELINED;
+        let prefetch = stream_probe_prefetch_bytes(args.mode) != 0;
         // SAFETY: per the caller. The code between the PS and tensor
         // instructions uses no floating point, so f0 and f1 survive it.
         unsafe {
@@ -229,13 +257,20 @@ impl<'a> Stream<'a> {
                 STREAM_PROBE_MATVEC_TOUCH => self.matvec_touch(),
                 STREAM_PROBE_MATVEC_COMPANION => self.matvec_publishing(),
                 STREAM_PROBE_MATVEC_L2SCP => self.matvec_scratchpad(shire, minion),
+                STREAM_PROBE_MATVEC_PREFETCH_L1 => self.matvec_prefetch(CacheDest::L1),
+                STREAM_PROBE_MATVEC_PREFETCH_L2 => self.matvec_prefetch(CacheDest::L2),
+                STREAM_PROBE_MATVEC_PREFETCH_L3 => self.matvec_prefetch(CacheDest::L3),
                 _ => self.tensor(args.mode == STREAM_PROBE_TENSOR_PIPELINED),
             }
             store_ps(0, self.output);
             store_ps(1, self.output + HIGH_HALF);
             cache_writeback(self.output, LINE);
             let end = timestamp();
-            let error = if tensor { tensor_error() } else { 0 };
+            let error = if tensor || prefetch {
+                tensor_error()
+            } else {
+                0
+            };
             write_volatile(self.record_word(STREAM_PROBE_RECORD_START), start);
             write_volatile(self.record_word(STREAM_PROBE_RECORD_END), end);
             write_volatile(self.record_word(STREAM_PROBE_RECORD_TENSOR_ERROR), error);
@@ -536,6 +571,46 @@ impl<'a> Stream<'a> {
         }
     }
 
+    /// The prefetch modes: the inner loop of the matrix-vector product, with
+    /// one PrefetchVA to `destination` of the `prefetch_bytes` that lie
+    /// `lead_bytes` ahead before every `prefetch_bytes` of the stream. The
+    /// first `lead_bytes` are prefetched before the first block, and no line
+    /// beyond the stream is prefetched.
+    ///
+    /// # Safety
+    /// As for [`Stream::run`].
+    unsafe fn matvec_prefetch(&self, destination: CacheDest) {
+        let prefetch_bytes = stream_probe_prefetch_bytes(self.args.mode) as usize;
+        let lines = prefetch_bytes / LINE;
+        let blocks_per_prefetch = prefetch_bytes / BLOCK_BYTES;
+        let end = self.weights + self.bytes;
+        let mut weights = self.weights;
+        let mut input = self.args.input as usize;
+        // Address of the next prefetch; at the start of the stream's
+        // `g`-th `prefetch_bytes` it is `weights + lead_bytes + g
+        // prefetch_bytes`.
+        let mut next = self.weights;
+        let primed = (self.weights + self.args.lead_bytes as usize).min(end);
+        // SAFETY: per the caller; every prefetch lies within the stream.
+        unsafe {
+            while next < primed {
+                prefetch_va(destination, next, lines);
+                next += prefetch_bytes;
+            }
+            zero_accumulators();
+            for block in 0..self.bytes / BLOCK_BYTES {
+                if block % blocks_per_prefetch == 0 && next < end {
+                    prefetch_va(destination, next, lines);
+                    next += prefetch_bytes;
+                }
+                accumulate_four_columns(weights, input);
+                weights += BLOCK_BYTES;
+                input += COLUMNS_PER_BLOCK * 4;
+            }
+            sum_accumulators();
+        }
+    }
+
     /// `STREAM_PROBE_TENSOR` and `STREAM_PROBE_TENSOR_PIPELINED`: for each
     /// batch of up to 16 chunks, TensorLoad places the f16 input of the
     /// batch, one 64-byte row per chunk, in L1 scratchpad lines 0..15; then
@@ -594,5 +669,28 @@ impl<'a> Stream<'a> {
             }
             tensor_wait(TensorEvent::Fma);
         }
+    }
+}
+
+/// Issues one PrefetchVA (CSR 0x81F) of `lines` lines, 1 to 16, from the
+/// line at `address` to `destination`, with stride 64 and ID 0 in x31.
+///
+/// # Safety
+/// `address` must be 64-byte aligned, and the lines must lie in cacheable
+/// memory that the hart may read.
+#[inline(always)]
+unsafe fn prefetch_va(destination: CacheDest, address: usize, lines: usize) {
+    let value = cache_op_value(destination, address as u64, lines as u64 - 1);
+    // SAFETY: per the caller. The hardware reads x31 at the CSR write; the
+    // asm is not `nomem`, so the compiler moves no memory access across it.
+    unsafe {
+        asm!(
+            "mv t6, {stride}",
+            "csrw 0x81f, {value}",
+            stride = in(reg) CACHE_OP_X31,
+            value = in(reg) value,
+            out("x31") _,
+            options(nostack, preserves_flags),
+        );
     }
 }

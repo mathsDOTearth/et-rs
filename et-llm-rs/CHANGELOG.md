@@ -100,6 +100,20 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   a layer, one for each maximal run of the query, key and value matrices
   in which each matrix has the format of its predecessor and begins where
   the packed rows of its predecessor end.
+- **`et-llm-k-rs`**: stream probe modes `MATVEC_PREFETCH_L1`,
+  `MATVEC_PREFETCH_L2` and `MATVEC_PREFETCH_L3` (codes 8 to 10): the
+  matrix-vector loop with PrefetchVA (CSR 0x81F) of the lines `lead_bytes`
+  ahead, two lines per block of four columns to L1 or 16 lines per 1 KB to
+  L2 or L3, one or two streams per Minion. The tensor error status is
+  recorded in these modes, since a prefetch of uncacheable or unreadable
+  memory sets its bit 7.
+- **`et-llm-rs`**: `STREAM_PROBE_MATVEC_PREFETCH_L1`,
+  `STREAM_PROBE_MATVEC_PREFETCH_L2`, `STREAM_PROBE_MATVEC_PREFETCH_L3`,
+  `STREAM_PROBE_PREFETCH_L1_LINES`, `STREAM_PROBE_PREFETCH_LINES` and
+  `stream_probe_prefetch_bytes`; `STREAM_PROBE_MODES` is 11. The
+  `stream_probe` example sweeps the new modes as `prefetch-l1` (leads 256
+  and 512 bytes), `prefetch-l2` and `prefetch-l3` (leads 1, 4 and 16 KB),
+  and reports the first nonzero tensor error status.
 
 ### Changed
 

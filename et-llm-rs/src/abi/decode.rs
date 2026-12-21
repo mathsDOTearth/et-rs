@@ -704,8 +704,43 @@ pub const STREAM_PROBE_TENSOR: u32 = 6;
 /// for the preceding FMA. Whether the hardware accepts this is part of what
 /// is measured: a wrong result or a nonzero tensor error status refutes it.
 pub const STREAM_PROBE_TENSOR_PIPELINED: u32 = 7;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_MATVEC`], with a PrefetchVA
+/// (CSR 0x81F) to the L1 data cache of [`STREAM_PROBE_PREFETCH_L1_LINES`]
+/// lines `lead_bytes` ahead issued before each block of four columns. The
+/// first `lead_bytes` of the stream are prefetched before the first block;
+/// no line beyond the stream is prefetched.
+pub const STREAM_PROBE_MATVEC_PREFETCH_L1: u32 = 8;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_MATVEC_PREFETCH_L1`], with
+/// PrefetchVA to the shire's L2 cache of [`STREAM_PROBE_PREFETCH_LINES`] lines
+/// issued before each 1 KB of the stream.
+pub const STREAM_PROBE_MATVEC_PREFETCH_L2: u32 = 9;
+/// [`StreamProbeArgs::mode`]: as [`STREAM_PROBE_MATVEC_PREFETCH_L2`], with
+/// L3 as the destination of the prefetches.
+pub const STREAM_PROBE_MATVEC_PREFETCH_L3: u32 = 10;
 /// Number of stream probe modes.
-pub const STREAM_PROBE_MODES: u32 = 8;
+pub const STREAM_PROBE_MODES: u32 = 11;
+
+/// Lines of one PrefetchVA of [`STREAM_PROBE_MATVEC_PREFETCH_L1`]: the 128
+/// bytes of one block of four columns. The L1 data cache of a hart may hold
+/// as few as eight lines (two sets of four ways, with the L1 scratchpad
+/// enabled), so its prefetches are short and close.
+pub const STREAM_PROBE_PREFETCH_L1_LINES: u32 = 2;
+/// Lines of one PrefetchVA of [`STREAM_PROBE_MATVEC_PREFETCH_L2`] and
+/// [`STREAM_PROBE_MATVEC_PREFETCH_L3`]: 1 KB, the most that one operation
+/// covers.
+pub const STREAM_PROBE_PREFETCH_LINES: u32 = 16;
+
+/// Bytes covered by one PrefetchVA in `mode`, or zero if the mode issues
+/// none.
+pub const fn stream_probe_prefetch_bytes(mode: u32) -> u32 {
+    match mode {
+        STREAM_PROBE_MATVEC_PREFETCH_L1 => STREAM_PROBE_PREFETCH_L1_LINES * 64,
+        STREAM_PROBE_MATVEC_PREFETCH_L2 | STREAM_PROBE_MATVEC_PREFETCH_L3 => {
+            STREAM_PROBE_PREFETCH_LINES * 64
+        }
+        _ => 0,
+    }
+}
 
 /// [`StreamProbeArgs::placement`]: stream position `p` is Minion `p % 32` of
 /// shire `p / 32`, filling one shire before the next.
@@ -732,7 +767,9 @@ pub const STREAM_PROBE_RECORD_START: usize = 0;
 /// Index of the cycle counter read after the output line is written back.
 pub const STREAM_PROBE_RECORD_END: usize = 1;
 /// Index of the tensor error status (`tensor_error` CSR) read after the
-/// stream; zero in modes that issue no tensor instruction.
+/// stream; zero in modes that issue no tensor or prefetch instruction. A
+/// PrefetchVA of memory that is not cacheable, or whose read would fault,
+/// sets bit 7.
 pub const STREAM_PROBE_RECORD_TENSOR_ERROR: usize = 2;
 /// Index of the number of lines that the companion hart loaded
 /// ([`STREAM_PROBE_MATVEC_COMPANION`]; second line of the record).
@@ -783,15 +820,17 @@ pub struct StreamProbeArgs {
     /// Number of streams; nonzero, and at most `32 n_shires harts`.
     pub streams: u32,
     /// Streams per Minion: 1, or 2 in modes [`STREAM_PROBE_LOAD`],
-    /// [`STREAM_PROBE_MATVEC`], [`STREAM_PROBE_MATVEC_PIPELINED`] and
-    /// [`STREAM_PROBE_MATVEC_TOUCH`].
+    /// [`STREAM_PROBE_MATVEC`], [`STREAM_PROBE_MATVEC_PIPELINED`],
+    /// [`STREAM_PROBE_MATVEC_TOUCH`] and the three prefetch modes.
     pub harts: u32,
     /// Columns of each stream; a nonzero multiple of [`STREAM_PROBE_COLUMNS`].
     pub cols: u32,
     /// Distance ahead, in bytes, of the loads of [`STREAM_PROBE_MATVEC_TOUCH`]
-    /// and [`STREAM_PROBE_MATVEC_COMPANION`]: a nonzero multiple of 64 no
-    /// greater than [`STREAM_PROBE_MAX_LEAD_BYTES`] in those modes; ignored
-    /// in the others.
+    /// and [`STREAM_PROBE_MATVEC_COMPANION`] and of the prefetches of the
+    /// prefetch modes. In those modes it is nonzero, no greater than
+    /// [`STREAM_PROBE_MAX_LEAD_BYTES`] and a multiple of 64, or in the
+    /// prefetch modes of [`stream_probe_prefetch_bytes`]; it is ignored in
+    /// the others.
     pub lead_bytes: u32,
     /// Device address of the weights of stream 0: the layout of
     /// [`f16_matrix_word_index`], or of [`stream_probe_tensor_word_index`] in
@@ -1641,6 +1680,29 @@ mod tests {
             stream_probe_stream(0, 1, false, STREAM_PROBE_SPREAD, 4, 1),
             4
         );
+    }
+
+    #[test]
+    fn stream_probe_prefetch_spans() {
+        // The L1 prefetch covers one block of four columns; the L2 and L3
+        // prefetches the most that one PrefetchVA covers, which divides the
+        // granularity of `cols`.
+        assert_eq!(
+            stream_probe_prefetch_bytes(STREAM_PROBE_MATVEC_PREFETCH_L1),
+            128
+        );
+        for mode in [
+            STREAM_PROBE_MATVEC_PREFETCH_L2,
+            STREAM_PROBE_MATVEC_PREFETCH_L3,
+        ] {
+            assert_eq!(stream_probe_prefetch_bytes(mode), 1024);
+            assert!((STREAM_PROBE_COLUMNS * 32).is_multiple_of(stream_probe_prefetch_bytes(mode)));
+        }
+        for mode in 0..STREAM_PROBE_MATVEC_PREFETCH_L1 {
+            assert_eq!(stream_probe_prefetch_bytes(mode), 0);
+        }
+        assert_eq!(STREAM_PROBE_MATVEC_PREFETCH_L3 + 1, STREAM_PROBE_MODES);
+        assert!(STREAM_PROBE_MAX_LEAD_BYTES.is_multiple_of(1024));
     }
 
     #[test]
