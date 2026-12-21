@@ -135,6 +135,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   of `qkv_products`, each adding its rows of the bias and writing its rows
   of the output; a layer whose three matrices are packed as their
   concatenation in one format costs one product, as before.
+  On aifoundry3, in `et-llama`, the 14 layers of Qwen2.5 1.5B Q4_K_M
+  whose value matrix is Q6_K run a Q4_K product of 1792 x 1536 (23.1k
+  cycles) and a Q6_K product of 256 x 1536 (22.7k) in place of an f16
+  product of 2048 x 1536 (73.4k): 41.5 tokens/s against 40.5, 12.97M
+  cycles per token against 13.36M, and 62 MB less weight memory.
 
 ## [0.6.0] - 2026-12-20
 
