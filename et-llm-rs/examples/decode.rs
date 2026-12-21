@@ -361,12 +361,15 @@ fn main() -> Result<()> {
     // 1.5B-parameter model) has more row groups (1120) than 32 shires have
     // workers, so that unsplit it takes two rounds, the second on 96
     // workers; 768 and 512 columns spread its 2240 and 3360 items over
-    // three and four rounds of shorter items.
+    // three and four rounds of shorter items. The 16384 x 1536 product, of
+    // exactly one round of row groups, gives the cost of the 96 groups of
+    // the second round.
     for format in [Q4_K, Q6_K] {
         for (rows, cols, widths) in [
             (1536, 1536, &[0, 768, 512, 256][..]),
             (1536, 8960, &[0, 4608, 2304, 1280, 768, 512, 256][..]),
             (8960, 1536, &[0, 768, 512, 256][..]),
+            (16384, 1536, &[0][..]),
             (17920, 1536, &[0, 768, 512][..]),
             (4096, 4096, &[0, 2048, 1024, 512, 256][..]),
         ] {
