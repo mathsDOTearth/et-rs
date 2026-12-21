@@ -15,14 +15,19 @@
 //! large negative `g` the power overflows to infinity and the reciprocal to
 //! zero; for large positive `g` it underflows to zero and the result is `g`.
 
-use et_kernel::cache::{cache_invalidate, cache_writeback};
+use et_abi::MINIONS_PER_SHIRE;
+use et_kernel::cache::{CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback};
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, flog_ps, fmadd_ps, fmul_ps, frcp_ps, load_ps, store_ps,
 };
-use et_llm::abi::{RmsNormArgs, SwigluArgs};
+use et_llm::abi::{RmsNormArgs, SwigluArgs, rms_norm_partial_offset};
 
+use crate::barrier::wait_shire;
 use crate::isa::{LineBuffer, copy_ps, reduce_lanes_ps};
-use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, whole_lines};
+use crate::{
+    HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
+    whole_lines,
+};
 
 /// Bit pattern of f32 -0.5.
 const NEGATIVE_HALF_BITS: u32 = 0xBF00_0000;
@@ -69,17 +74,17 @@ impl LineShare {
 
 /// `DECODE_OPERATOR_RMS_NORM`.
 ///
-/// A single vector is divided by lines. When `output` is disjoint from
-/// `input`, the output lines are dealt to the workers in turn, and every
-/// worker with a line computes the reciprocal square root from the whole
-/// input itself: the workers perform identical operations in an identical
-/// order, so they obtain identical factors and no worker waits for another.
-/// Each worker therefore makes one pass over the whole input, whose misses
-/// are serialised at about 150 cycles per line, in place of the four passes
-/// over every line (input twice, weight and output) that one worker makes
-/// alone. When `output` equals `input`, a line written by one worker could
-/// be read by another that has not finished its sum, so worker 0 computes
-/// every line alone.
+/// A single vector is divided by lines, which are dealt to the workers in
+/// turn when `output` is disjoint from `input`. With a workspace the
+/// shires that hold an output line cooperate ([`rms_norm_cooperative`]):
+/// each Minion of such a shire reads one line in 32 of the input. Without
+/// one, every worker with a line computes the reciprocal square root from
+/// the whole input itself: the workers perform identical operations in an
+/// identical order, so they obtain identical factors and no worker waits
+/// for another, but each makes one pass over the whole input, whose misses
+/// are serialised at about 150 cycles per line. When `output` equals
+/// `input`, a line written by one worker could be read by another that has
+/// not finished its sum, so worker 0 computes every line alone.
 ///
 /// Several vectors are dealt whole to the workers in turn; each worker
 /// reads all of a vector before it writes any of it, and no other worker
@@ -137,6 +142,15 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     }
 
     let in_place = args.output == args.input;
+    if args.workspace != 0 && !in_place {
+        if !line_aligned(args.workspace) {
+            return STATUS_BAD_ARGUMENTS;
+        }
+        // SAFETY: the launcher validated the three vectors for `length`
+        // elements, disjoint from one another, and the workspace for
+        // `n_shires` shires, disjoint from them.
+        return unsafe { rms_norm_cooperative(args, worker, &mut line_buffer) };
+    }
     if (in_place && worker.index != 0) || worker.index >= lines {
         return 0;
     }
@@ -167,13 +181,114 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     0
 }
 
+/// The cooperative normalisation of one vector, out of place, through the
+/// workspace of `args` (`et_llm::abi::RmsNormArgs`).
+///
+/// Only the shires that hold an output line take part; output line `l`
+/// belongs to worker `l % (32 n_shires)`. Minion `m` of such a shire
+/// invalidates and sums the squares of input lines `m, m + 32, ..`, stores
+/// the eight lanes of its partial sum in its line of the workspace, writes
+/// that line back and joins the shire-local barrier ([`wait_shire`]). A
+/// Minion that holds output lines then invalidates the shire's 32
+/// workspace lines in its L1 alone, since the shire's L2, through which
+/// every write of them passed, holds no stale copy; it adds them in Minion
+/// order and reduces the lanes, so that every Minion of every active shire
+/// forms the same factor, and scales its lines, which are among the input
+/// lines it summed. The write-back reaches memory, not only the shire's L2,
+/// so that no dirty copy of the workspace outlives the launcher that owns
+/// it.
+///
+/// Each Minion thus incurs `lines / 32` input misses, rounded up, in place
+/// of `lines`, for the cost of a shire-local barrier. A worker that skips
+/// the operator in a program, after an earlier phase failed, leaves the
+/// others of its shire to time out; the launch fails in either case.
+///
+/// Registers: f0, f1 sum of squares; f2, f3 input and partial sums; f4
+/// mean square plus epsilon; f5 the reciprocal square root; f6..f9
+/// constants and temporaries; f10..f13 the scaling pass.
+///
+/// # Safety
+/// The input, weight and output must be valid for `args.length` elements
+/// and disjoint, and the workspace valid for `args.n_shires` shires and
+/// disjoint from them; every worker of each shire must call this function
+/// with the same `args`; no FP register may hold a live value.
+unsafe fn rms_norm_cooperative(
+    args: &RmsNormArgs,
+    worker: Worker,
+    line_buffer: &mut LineBuffer,
+) -> i64 {
+    let lines = args.length as usize / 16;
+    let shire_minions = MINIONS_PER_SHIRE as usize;
+    if worker.shire as usize * shire_minions >= lines {
+        return 0;
+    }
+    let (input, weight, output, workspace) = (
+        args.input as usize,
+        args.weight as usize,
+        args.output as usize,
+        args.workspace as usize,
+    );
+    let summed = LineShare {
+        first: worker.minion as usize,
+        step: shire_minions,
+        lines,
+    };
+    let partial = workspace + rms_norm_partial_offset(worker.shire, worker.minion) as usize;
+    // SAFETY: per the caller; this worker alone writes its workspace line.
+    // The code between the PS instructions uses no floating point.
+    unsafe {
+        summed.maintain(input, cache_invalidate);
+        broadcast_ps_bits(0, 0);
+        broadcast_ps_bits(0, 1);
+        for line in summed.lines() {
+            let address = input + line * LINE;
+            load_ps(2, address);
+            load_ps(3, address + HIGH_HALF);
+            fmadd_ps::<0, 2, 2, 0>();
+            fmadd_ps::<1, 3, 3, 1>();
+        }
+        fadd_ps::<0, 0, 1>();
+        store_ps(0, partial);
+        cache_writeback(partial, LINE);
+        if !wait_shire(worker.shire) {
+            return STATUS_BARRIER_TIMEOUT;
+        }
+    }
+    if worker.index >= lines {
+        return 0;
+    }
+    let share = LineShare {
+        first: worker.index,
+        step: worker.count,
+        lines,
+    };
+    let partials = workspace + rms_norm_partial_offset(worker.shire, 0) as usize;
+    // SAFETY: per the caller; every Minion of the shire wrote back its
+    // workspace line to L2 before the barrier, and none writes it again in
+    // this operator; this worker alone writes the output lines of its
+    // share, whose input lines it read above. The code between the PS
+    // instructions uses no floating point.
+    unsafe {
+        cache_invalidate_to(CacheDest::L2, partials, shire_minions * LINE);
+        load_ps(0, partials);
+        for minion in 1..shire_minions {
+            load_ps(2, partials + minion * LINE);
+            fadd_ps::<0, 0, 2>();
+        }
+        reciprocal_root(args, line_buffer);
+        share.maintain(weight, cache_invalidate);
+        scale(input, weight, output, share);
+        share.maintain(output, cache_writeback);
+    }
+    0
+}
+
 /// Writes the lines of `share` of the normalisation of the vector at
 /// `input` (of `share.lines` lines, scaled by the weight at `weight`) to
 /// `output`, with the epsilon and `1 / length` of `args`.
 ///
-/// Registers: f0, f1 sum of squares; f2, f3 input; f4 mean square plus
-/// epsilon; f5 the reciprocal square root; f6..f9 constants and
-/// temporaries; f10..f13 the scaling pass.
+/// Registers: f0, f1 sum of squares; f2, f3 input; f4..f13 as
+/// [`reciprocal_root`] and [`scale`].
 ///
 /// # Safety
 /// The input lines and the weight and output lines of the share must be
@@ -201,6 +316,25 @@ unsafe fn normalise(
             fmadd_ps::<1, 3, 3, 1>();
         }
         fadd_ps::<0, 0, 1>();
+        reciprocal_root(args, line_buffer);
+        scale(input, weight, output, share);
+    }
+}
+
+/// Forms in every lane of f5 the reciprocal square root of the mean square
+/// plus epsilon, from the eight lanes of the sum of squares in f0, with the
+/// epsilon and `1 / length` of `args`.
+///
+/// Registers: f0 the sum of squares; f1 temporary; f4 mean square plus
+/// epsilon; f5 the result; f6..f8 constants and temporaries.
+///
+/// # Safety
+/// f1 and f4..f8 may hold no live value.
+#[inline(always)]
+unsafe fn reciprocal_root(args: &RmsNormArgs, line_buffer: &mut LineBuffer) {
+    // SAFETY: per the caller; the code between the PS instructions uses no
+    // floating point.
+    unsafe {
         reduce_lanes_ps::<4, 0, 1, true>(line_buffer);
 
         // f4 = sum / length + epsilon.
@@ -221,8 +355,23 @@ unsafe fn normalise(
         fmul_ps::<8, 8, 4>();
         fmadd_ps::<8, 8, 6, 7>();
         fmul_ps::<5, 5, 8>();
+    }
+}
 
-        // output = (input r) weight, in the order of the host reference.
+/// Writes to `output` the lines of `share` of the vector at `input`,
+/// multiplied by the factor in f5 and then by the weight at `weight`, in
+/// the order of the host reference.
+///
+/// Registers: f5 the factor; f10..f13 input, weight and products.
+///
+/// # Safety
+/// The input, weight and output lines of the share must be valid and
+/// current in this hart's caches, and the output lines belong to this hart
+/// alone; f10..f13 may hold no live value.
+#[inline(always)]
+unsafe fn scale(input: usize, weight: usize, output: usize, share: LineShare) {
+    // SAFETY: per the caller.
+    unsafe {
         for line in share.lines() {
             let offset = line * LINE;
             load_ps(10, input + offset);

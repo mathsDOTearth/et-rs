@@ -38,7 +38,7 @@ use et_llm::abi::{
     BARRIER_FCC_COLLECT, BARRIER_FCC_RELEASE, BARRIER_FLB_COLLECTORS, BARRIER_FLB_SHIRE,
     BARRIER_MAX_SHIRES, BARRIER_PROBE_RECORD_BYTES, BARRIER_PROBE_RECORD_END,
     BARRIER_PROBE_RECORD_MISMATCHES, BARRIER_PROBE_RECORD_PASSED, BARRIER_PROBE_RECORD_START,
-    BARRIER_PROBE_RECORD_STATUS, BarrierProbeArgs, PROGRAM_MAX_PHASES,
+    BARRIER_PROBE_RECORD_STATUS, BarrierProbeArgs, PROGRAM_MAX_PHASES, RMS_NORM_FLB_SHIRE,
     barrier_probe_exchange_offset, barrier_probe_partner, barrier_probe_value,
 };
 
@@ -177,7 +177,8 @@ impl Barrier {
     /// Every worker of the launch (thread 0 of each Minion of shires
     /// `0..n_shires`) must call this method the same number of times, and
     /// no other code of the launch may use the FLB counters or credit
-    /// counters of `et_llm::abi::BARRIER_MAX_SHIRES`.
+    /// counters of `et_llm::abi::BARRIER_MAX_SHIRES`, except through
+    /// [`wait_shire`] between two calls.
     pub unsafe fn wait(&mut self) -> bool {
         // Orders this worker's earlier accesses, including the write-backs
         // of its outputs, before its arrival.
@@ -210,6 +211,38 @@ impl Barrier {
         self.passed += 1;
         true
     }
+}
+
+/// Waits until every worker of shire `shire`, this worker's own, has
+/// reached this barrier: the shire-local barrier of a cooperative
+/// `DECODE_OPERATOR_RMS_NORM` (`et_llm::abi::RMS_NORM_FLB_SHIRE`). Returns
+/// `false` if the wait timed out, after which the launch must be abandoned.
+///
+/// The last worker to arrive sends a credit to FCC `BARRIER_FCC_RELEASE`
+/// of every worker of the shire. Between two calls of [`Barrier::wait`]
+/// the credit cannot be confused with a release of the device-wide
+/// barrier: it is sent only once every worker of the shire has consumed
+/// the preceding release, and the following release is sent only once
+/// every worker of the launch, and so every worker of this shire, has
+/// consumed it.
+///
+/// # Safety
+/// Every worker of the shire must call this function the same number of
+/// times between two calls of [`Barrier::wait`] (or in a launch without
+/// them), and no other code may use FLB counter `RMS_NORM_FLB_SHIRE` or
+/// credit counter `BARRIER_FCC_RELEASE` meanwhile.
+pub unsafe fn wait_shire(shire: u32) -> bool {
+    // Orders this worker's earlier accesses, including the write-backs of
+    // its partial sums, before its arrival.
+    fence();
+    if join_local_barrier(RMS_NORM_FLB_SHIRE, MINIONS_PER_SHIRE) {
+        // SAFETY: `shire` is this worker's own, which takes part in the
+        // launch.
+        unsafe { send_credits(shire, BARRIER_FCC_RELEASE, u32::MAX) };
+    }
+    let released = wait_credit(BARRIER_FCC_RELEASE);
+    fence();
+    released
 }
 
 /// Whether a launch on `n_shires` shires may use the barrier: one collector

@@ -47,6 +47,22 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   product (the gate and up projection of Qwen2.5 1.5B) cost 80k of its
   274k cycles unsplit; with whole groups the product takes 231k cycles
   (Q6_K: 268k against 315k unsplit and 302k for the best even split).
+- **`et-llm-k-rs`**: the cooperative RMS normalisation of one vector out
+  of place. Only the shires that hold an output line take part; Minion `m`
+  of each sums the squares of input lines `m, m + 32, ..` into a line of a
+  workspace, and after a shire-local barrier (FLB counter
+  `RMS_NORM_FLB_SHIRE` and a credit to every Minion of the shire) each
+  Minion with output lines adds the 32 partial sums of its shire in Minion
+  order. Each worker thus misses on one input line in 32 rather than on
+  every line. The normalisation of a 1536-element vector, about 40k cycles
+  in each of the 57 RMS phases of a Qwen2.5 1.5B token, is expected to
+  fall several-fold.
+- **`et-llm-rs`**: `RMS_NORM_FLB_SHIRE`, `rms_norm_workspace_bytes`,
+  `rms_norm_partial_offset` and `cooperative_rms_norm_args`; the
+  `DecodeLauncher` allocates the workspace and uses it for single vectors
+  out of place, in launches and in programs, unless
+  `DecodeLauncher::set_cooperative_rms_norm(false)` selects the former
+  normalisation. The `decode` example times both.
 
 ### Changed
 
@@ -59,6 +75,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   the row groups after the whole ones, so that products of at least one
   row group per worker, formerly always unsplit, have their last round
   split.
+- **`et-llm-rs`**: `RmsNormArgs` is 56 bytes, with the workspace address
+  as its last field (zero selects the normalisation without it).
 - **`et-llm-k-rs`**: in a split product, the first `whole_groups` items of
   `MATVEC_*` are whole row groups, and workspace slots are indexed from the
   first split row group.

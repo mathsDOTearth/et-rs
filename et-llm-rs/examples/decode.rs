@@ -447,19 +447,70 @@ fn main() -> Result<()> {
     bench.launcher.set_matvec_split_policy(Auto);
     outcomes.push(evict_case(&bench)?);
 
-    for (name, length, vectors, range, in_place) in [
-        ("rms norm 896", 896, 1, 1.0, false),
-        ("rms norm 4864", 4864, 1, 100.0, false),
-        ("rms norm 4864, in place", 4864, 1, 100.0, true),
-        ("rms norm 64, zero input", 64, 1, 0.0, false),
-        ("rms norm 16 heads of 128, in place", 128, 16, 1.0, true),
-        ("rms norm 8 heads of 128", 128, 8, 10.0, false),
-        ("rms norm 40 vectors of 16", 16, 40, 1.0, false),
-        ("rms norm 2500 vectors of 64, in place", 64, 2500, 1.0, true),
+    // Single vectors out of place in pairs, cooperative and with every
+    // worker reading the whole input, for comparison.
+    for (name, length, vectors, range, in_place, cooperative) in [
+        ("rms norm 896", 896, 1, 1.0, false, true),
+        ("rms norm 896, each worker alone", 896, 1, 1.0, false, false),
+        ("rms norm 1536", 1536, 1, 1.0, false, true),
+        (
+            "rms norm 1536, each worker alone",
+            1536,
+            1,
+            1.0,
+            false,
+            false,
+        ),
+        ("rms norm 4864", 4864, 1, 100.0, false, true),
+        (
+            "rms norm 4864, each worker alone",
+            4864,
+            1,
+            100.0,
+            false,
+            false,
+        ),
+        (
+            "rms norm 18432 (beyond one line a worker)",
+            18432,
+            1,
+            1.0,
+            false,
+            true,
+        ),
+        ("rms norm 4864, in place", 4864, 1, 100.0, true, true),
+        ("rms norm 64, zero input", 64, 1, 0.0, false, true),
+        (
+            "rms norm 64, zero input, each worker alone",
+            64,
+            1,
+            0.0,
+            false,
+            false,
+        ),
+        (
+            "rms norm 16 heads of 128, in place",
+            128,
+            16,
+            1.0,
+            true,
+            true,
+        ),
+        ("rms norm 8 heads of 128", 128, 8, 10.0, false, true),
+        ("rms norm 40 vectors of 16", 16, 40, 1.0, false, true),
+        (
+            "rms norm 2500 vectors of 64, in place",
+            64,
+            2500,
+            1.0,
+            true,
+            true,
+        ),
     ] {
-        outcomes.push(rms_norm_case(
-            &bench, name, length, vectors, range, in_place,
-        )?);
+        bench.launcher.set_cooperative_rms_norm(cooperative);
+        let outcome = rms_norm_case(&bench, name, length, vectors, range, in_place);
+        bench.launcher.set_cooperative_rms_norm(true);
+        outcomes.push(outcome?);
     }
 
     for (name, length, in_place) in [

@@ -102,7 +102,7 @@ use crate::abi::{
     matvec_splits, matvec_workspace_bytes, program_args_bytes, program_phase_allowed,
     program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
     q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
-    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1313,6 +1313,56 @@ pub fn rms_norm_vectors_args(
         epsilon_bits: epsilon.to_bits(),
         inverse_length_bits: (1.0 / length as f32).to_bits(),
         vectors,
+        workspace: 0,
+    })
+}
+
+/// `args` (from [`rms_norm_args`]) normalised cooperatively, with the
+/// partial sums of squares exchanged through `workspace` (see
+/// [`RmsNormArgs`]): each worker reads a few lines of the input in place of
+/// all of them. Several vectors, or a normalisation in place, are left
+/// without a workspace, which the operator would ignore.
+///
+/// # Errors
+/// [`Error::Limit`] when `args.operator` is not
+/// [`DECODE_OPERATOR_RMS_NORM`], or `workspace` is smaller than
+/// [`rms_norm_workspace_bytes`]`(args.n_shires)`, zero, unaligned or
+/// overlaps the input, the weight or the output.
+pub fn cooperative_rms_norm_args(
+    args: RmsNormArgs,
+    workspace: DeviceRegion,
+) -> Result<RmsNormArgs> {
+    if args.operator != DECODE_OPERATOR_RMS_NORM {
+        return Err(limit(format!(
+            "operator {} is not an RMS normalisation",
+            args.operator
+        )));
+    }
+    if args.vectors != 1 || args.output == args.input {
+        return Ok(RmsNormArgs {
+            workspace: 0,
+            ..args
+        });
+    }
+    let required = rms_norm_workspace_bytes(args.n_shires);
+    if workspace.size < required {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {required} bytes of {} shires",
+            workspace.size, args.n_shires
+        )));
+    }
+    let workspace_extent = Extent::new("workspace", workspace.addr, required).check()?;
+    let bytes = u64::from(args.length) * 4;
+    for buffer in [
+        Extent::new("input", args.input, bytes),
+        Extent::new("weight", args.weight, bytes),
+        Extent::new("output", args.output, bytes),
+    ] {
+        workspace_extent.check_disjoint(buffer)?;
+    }
+    Ok(RmsNormArgs {
+        workspace: workspace.addr,
+        ..args
     })
 }
 
@@ -1763,8 +1813,9 @@ impl LaunchProfile {
 ///
 /// The launcher allocates, once, a workspace of
 /// [`matvec_split_workspace_capacity`] bytes for the partial sums of split
-/// matrix-vector products. Launches through one launcher are sequential, so
-/// they share it.
+/// matrix-vector products, and one of [`rms_norm_workspace_bytes`] bytes,
+/// evicted once, for the partial sums of cooperative RMS normalisations.
+/// Launches through one launcher are sequential, so they share them.
 ///
 /// The launcher adds the execution cycles of each successful launch to a
 /// [`LaunchProfile`] ([`profile`](Self::profile)).
@@ -1777,6 +1828,8 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     n_shires: u32,
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
+    rms_norm_workspace: DeviceRegion,
+    cooperative_rms_norm: Cell<bool>,
     profile: Cell<LaunchProfile>,
     /// The program record.
     program_record: DeviceRegion,
@@ -1789,9 +1842,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// # Errors
     /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
     /// `0..n_shires` are not all present; transport errors reading the
-    /// topology; allocation errors for the matrix-vector workspace and the
-    /// program record; launch and transport errors evicting and zeroing the
-    /// latter.
+    /// topology; allocation errors for the workspaces and the program
+    /// record; launch and transport errors evicting the normalisation
+    /// workspace and evicting and zeroing the record.
     pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
         check_shires(n_shires)?;
         // The kernel assigns work by physical shire index.
@@ -1804,6 +1857,16 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             )));
         }
         let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
+        // A dirty line left at these addresses by an earlier process, in the
+        // cache of a shire, must not be written back over the partial sums
+        // of the normalisation, which the kernel writes back to memory and
+        // reads with the L1 alone invalidated: the workspace is evicted once.
+        let rms_norm_workspace = dev.alloc(rms_norm_workspace_bytes(n_shires))?;
+        dev.launch_spmd(
+            kernel,
+            shire_mask,
+            &evict_args(n_shires, rms_norm_workspace.addr, rms_norm_workspace.size)?,
+        )?;
         // The record must read zero at its first use. Lines left at these
         // addresses by an earlier process are evicted first, so that none is
         // written back over the zeroes or read in their place.
@@ -1820,6 +1883,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             n_shires,
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
+            rms_norm_workspace,
+            cooperative_rms_norm: Cell::new(true),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
         })
@@ -2083,18 +2148,41 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         vectors: u32,
         epsilon: f32,
     ) -> Result<LaunchResult> {
-        self.launch(
-            DecodeOperator::RmsNorm,
-            &rms_norm_vectors_args(
-                self.n_shires,
-                input,
-                weight,
-                output,
-                length,
-                vectors,
-                epsilon,
-            )?,
-        )
+        let args = rms_norm_vectors_args(
+            self.n_shires,
+            input,
+            weight,
+            output,
+            length,
+            vectors,
+            epsilon,
+        )?;
+        self.launch(DecodeOperator::RmsNorm, &self.rms_norm_launch_args(args)?)
+    }
+
+    /// Whether single vectors normalised out of place, by
+    /// [`rms_norm`](Self::rms_norm) or in a program, are normalised
+    /// cooperatively ([`cooperative_rms_norm_args`]); true unless changed by
+    /// [`set_cooperative_rms_norm`](Self::set_cooperative_rms_norm).
+    pub fn cooperative_rms_norm(&self) -> bool {
+        self.cooperative_rms_norm.get()
+    }
+
+    /// Selects the cooperative normalisation of single vectors (see
+    /// [`cooperative_rms_norm`](Self::cooperative_rms_norm)), or, with
+    /// `false`, that in which each worker reads the whole input.
+    pub fn set_cooperative_rms_norm(&self, cooperative: bool) {
+        self.cooperative_rms_norm.set(cooperative);
+    }
+
+    /// `args` with the launcher's workspace when the cooperative
+    /// normalisation is selected.
+    fn rms_norm_launch_args(&self, args: RmsNormArgs) -> Result<RmsNormArgs> {
+        if self.cooperative_rms_norm.get() {
+            cooperative_rms_norm_args(args, self.rms_norm_workspace)
+        } else {
+            Ok(args)
+        }
     }
 
     /// [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
@@ -2332,6 +2420,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             vectors,
             epsilon,
         )?;
+        let args = self.launcher.rms_norm_launch_args(args)?;
         self.push(DecodeOperator::RmsNorm, &args)
     }
 
@@ -3542,6 +3631,64 @@ mod tests {
             f32::NAN
         )));
         assert_eq!(args.vectors, 1);
+    }
+
+    #[test]
+    fn cooperative_rms_norm_takes_a_disjoint_workspace_of_one_line_per_minion() {
+        let args = rms_norm_args(2, BASE, BASE + 0x2000, BASE + 0x4000, 1536, 1e-6).unwrap();
+        assert_eq!(args.workspace, 0);
+        let required = rms_norm_workspace_bytes(2);
+        assert_eq!(required, 2 * 32 * 64);
+        let workspace = DeviceRegion {
+            addr: BASE + 0x8000,
+            size: required,
+        };
+        let cooperative = cooperative_rms_norm_args(args, workspace).unwrap();
+        assert_eq!(
+            cooperative,
+            RmsNormArgs {
+                workspace: BASE + 0x8000,
+                ..args
+            }
+        );
+        // A workspace one line short of the shires.
+        assert!(is_limit(cooperative_rms_norm_args(
+            args,
+            DeviceRegion {
+                size: required - 64,
+                ..workspace
+            }
+        )));
+        // A workspace that is unaligned, or over the input, weight or output.
+        for addr in [BASE + 0x8004, BASE + 0x1000, BASE + 0x2800, BASE + 0x5000] {
+            assert!(is_limit(cooperative_rms_norm_args(
+                args,
+                DeviceRegion {
+                    addr,
+                    size: required,
+                }
+            )));
+        }
+        // Normalisations in place, or of several vectors, take no workspace.
+        let in_place = rms_norm_args(2, BASE, BASE + 0x2000, BASE, 1536, 1e-6).unwrap();
+        assert_eq!(
+            cooperative_rms_norm_args(in_place, workspace)
+                .unwrap()
+                .workspace,
+            0
+        );
+        let heads = rms_norm_vectors_args(2, BASE, BASE + 0x2000, BASE, 128, 16, 1e-6).unwrap();
+        assert_eq!(
+            cooperative_rms_norm_args(heads, workspace)
+                .unwrap()
+                .workspace,
+            0
+        );
+        let other = RmsNormArgs {
+            operator: DECODE_OPERATOR_SWIGLU,
+            ..args
+        };
+        assert!(is_limit(cooperative_rms_norm_args(other, workspace)));
     }
 
     #[test]

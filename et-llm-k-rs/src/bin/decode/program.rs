@@ -84,7 +84,10 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         if phase + 1 < args.phases || args.record != 0 {
             // SAFETY: every worker passes the same number of barriers,
             // failed phases included, and no phase operator uses the FLB or
-            // credit counters.
+            // credit counters other than through barrier::wait_shire, which
+            // a cooperative RMS normalisation completes within its phase
+            // (or, when a worker of its shire skips the phase after a
+            // failure, abandons by timeout).
             if !unsafe { barrier.wait() } {
                 return STATUS_BARRIER_TIMEOUT;
             }

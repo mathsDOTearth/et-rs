@@ -383,11 +383,22 @@ pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
 /// `output[i] = x[i] / sqrt(mean(x^2) + epsilon) * weight[i]`, with one
 /// weight vector shared by all.
 ///
-/// A single vector (`vectors = 1`) is divided by lines: when `output` is
-/// disjoint from `input`, line `l` of the output is computed by worker `l %
-/// (32 n_shires)`, and every such worker computes the mean square of the
-/// whole input itself, in the same order, so that all obtain the same
-/// factor; when `output` equals `input`, worker 0 computes every line alone.
+/// A single vector (`vectors = 1`) is divided by lines. When `output` is
+/// disjoint from `input` and `workspace` is nonzero, the shires cooperate:
+/// line `l` of the output is computed by Minion `l % 32` of shire `(l /
+/// 32) % n_shires`, and each shire that computes a line forms the mean
+/// square of the whole input itself. Minion `m` of such a shire sums the
+/// squares of input lines `m, m + 32, ..` into the eight lanes of a line of
+/// the workspace ([`rms_norm_partial_offset`]), writes it back to memory
+/// and joins the shire-local barrier of [`RMS_NORM_FLB_SHIRE`]; each
+/// Minion that computes output lines then adds the 32 lines of its shire in
+/// Minion order, so that every shire obtains the same factor, and scales
+/// input lines it summed. When
+/// `output` is disjoint from `input` and `workspace` is zero, line `l` is
+/// computed by worker `l % (32 n_shires)`, and every such worker computes
+/// the mean square of the whole input itself, in the same order, so that
+/// all obtain the same factor; when `output` equals `input`, worker 0
+/// computes every line alone, whatever `workspace`.
 /// Several vectors (the heads of a query or key projection, normalised
 /// before the rotary embedding) are divided whole: vector `v` is computed by
 /// worker `v % (32 n_shires)`, which reads all of it before writing any of
@@ -416,11 +427,44 @@ pub struct RmsNormArgs {
     /// Vectors, nonzero (zero in et-llm 0.5, where the field was reserved,
     /// and now rejected).
     pub vectors: u32,
+    /// Device address of the workspace of the cooperative normalisation of
+    /// one vector, at least [`rms_norm_workspace_bytes`]`(n_shires)`
+    /// bytes, line-aligned and disjoint from the vectors; zero for the
+    /// normalisation without it. Ignored for several vectors and in place.
+    pub workspace: u64,
 }
 
-// SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.
+// SAFETY: repr(C), two u32, three u64, four u32 and one u64 fields, no
+// padding.
 unsafe impl DeviceArgs for RmsNormArgs {}
-const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 48);
+const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
+
+/// FLB counter of each shire at which the Minions of a cooperative
+/// [`DECODE_OPERATOR_RMS_NORM`] meet ([`RmsNormArgs`]). The last to arrive
+/// sends one credit to FCC [`BARRIER_FCC_RELEASE`] of every Minion of its
+/// shire, and each waits for that credit. The credit cannot be confused
+/// with a release of the device-wide barrier: that release follows the
+/// arrival of every worker, and this credit is sent only once every
+/// Minion of the shire has passed the preceding device-wide barrier.
+pub const RMS_NORM_FLB_SHIRE: u32 = 2;
+const _: () = assert!(
+    RMS_NORM_FLB_SHIRE < 32
+        && RMS_NORM_FLB_SHIRE != BARRIER_FLB_SHIRE
+        && RMS_NORM_FLB_SHIRE != BARRIER_FLB_COLLECTORS
+);
+
+/// Bytes of the workspace of a cooperative [`DECODE_OPERATOR_RMS_NORM`] on
+/// `n_shires` shires: one line per Minion.
+pub const fn rms_norm_workspace_bytes(n_shires: u32) -> u64 {
+    n_shires as u64 * MINIONS_PER_SHIRE as u64 * 64
+}
+
+/// Byte offset, within the workspace of a cooperative
+/// [`DECODE_OPERATOR_RMS_NORM`], of the line of partial sums of Minion
+/// `minion` of shire `shire`.
+pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
+    (shire as u64 * MINIONS_PER_SHIRE as u64 + minion as u64) * 64
+}
 
 /// Arguments of [`DECODE_OPERATOR_ROPE_APPEND`] for one token at
 /// `position`.
@@ -1316,6 +1360,21 @@ pub const fn stream_probe_tensor_word_index(row: u32, column: u32, cols: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rms_norm_partials_tile_the_workspace() {
+        for n_shires in [1, 3, 32] {
+            let bytes = rms_norm_workspace_bytes(n_shires);
+            let mut offsets = Vec::new();
+            for shire in 0..n_shires {
+                for minion in 0..MINIONS_PER_SHIRE {
+                    offsets.push(rms_norm_partial_offset(shire, minion));
+                }
+            }
+            let expected: Vec<u64> = (0..bytes / 64).map(|line| line * 64).collect();
+            assert_eq!(offsets, expected);
+        }
+    }
 
     #[test]
     fn barrier_probe_values_of_a_later_epoch_exceed_those_of_an_earlier() {
