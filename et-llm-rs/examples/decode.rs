@@ -64,8 +64,9 @@
 //!   0.5B- and 1.5B-parameter models at short and long contexts, and one of
 //!   8 key/value heads, under the launcher's policy without prefetch and
 //!   with leads of 512 bytes, 1 KB and 2 KB, issued by the item of the first
-//!   head of each group (and, at 512 bytes, by that of every query head),
-//!   with the values requested during the scores or during the output,
+//!   head of each group with the values requested during the output, and,
+//!   at 512 bytes, with the values requested during the scores, by the item
+//!   of the first head and by that of every query head,
 //!   interleaved over three repeats, each run checked, with the minimum,
 //!   median and maximum cycle counts of each configuration;
 //! - an unknown operator code, which the kernel must reject with a nonzero
@@ -2040,14 +2041,13 @@ fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) 
 /// the prefetch, and the first configuration is the reference of the
 /// others.
 const ATTENTION_PREFETCH_CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValuePrefetch, u32);
-    7] = {
+    6] = {
     use AttentionPrefetchScope::{EveryHead, FirstHead};
     use AttentionValuePrefetch::{WithOutput, WithScores};
     [
-        (FirstHead, WithScores, 0),
+        (FirstHead, WithOutput, 0),
         (EveryHead, WithScores, 512),
         (FirstHead, WithScores, 512),
-        (FirstHead, WithScores, 1024),
         (FirstHead, WithOutput, 512),
         (FirstHead, WithOutput, 1024),
         (FirstHead, WithOutput, 2048),
@@ -2056,7 +2056,8 @@ const ATTENTION_PREFETCH_CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValu
 
 /// The attention of [`attention_case`] under the launcher's split policy
 /// with each of [`ATTENTION_PREFETCH_CONFIGURATIONS`], [`PREFETCH_REPEATS`]
-/// times (the launcher's lead and scope restored after each run), the
+/// times (the launcher's lead, scope and value prefetch restored after each
+/// run), the
 /// output refilled with NaN before every run (each item invalidates its
 /// keys and values, so every run reads them from memory); each run is
 /// checked, and the minimum, median and maximum cycle counts of each

@@ -1672,10 +1672,16 @@ pub enum AttentionPrefetchScope {
 pub enum AttentionValuePrefetch {
     /// While the scores are computed:
     /// [`DECODE_ATTENTION_VALUES_WITH_SCORES`], as in et-llm 0.8.
-    #[default]
     WithScores,
     /// While the output accumulates:
-    /// [`DECODE_ATTENTION_VALUES_WITH_OUTPUT`].
+    /// [`DECODE_ATTENTION_VALUES_WITH_OUTPUT`]. On aifoundry3, in the
+    /// `decode` example with the scope `FirstHead` and a lead of 512
+    /// bytes, it takes 0.81 of the cycles of `WithScores` in the 32:8,
+    /// `head_dim` 128 shape of Llama 3.1 8B at 4000 positions with f16
+    /// caches and 0.90 with f32 caches (0.87 at a lead of 1 KB), 0.94 to
+    /// 1.00 in the shapes of the 0.5B- and 1.5B-parameter models at 1000
+    /// positions, and 1.01 to 1.02 at 32 to 100 positions.
+    #[default]
     WithOutput,
 }
 
@@ -2627,7 +2633,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
 
     /// When the items that prefetch request their value rows in subsequent
     /// attentions, by [`attention`](Self::attention) or in a program;
-    /// [`AttentionValuePrefetch::WithScores`] unless changed by
+    /// [`AttentionValuePrefetch::WithOutput`] unless changed by
     /// [`set_attention_value_prefetch`](Self::set_attention_value_prefetch).
     pub fn attention_value_prefetch(&self) -> AttentionValuePrefetch {
         self.attention_value_prefetch.get()

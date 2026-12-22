@@ -41,11 +41,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   same lines on the same shire, so each line is requested once per shire
   rather than once per Minion of the group.
 - The placement of the value prefetch: `AttentionValuePrefetch`
-  (`WithScores`, the default and the behaviour of 0.8.0, or `WithOutput`),
-  set by `DecodeLauncher::set_attention_value_prefetch`. With `WithOutput`
-  the value rows are requested ahead of the value loop rather than during
-  the scores, so that a long context does not request every value line of
-  the shire before the first is used.
+  (`WithScores`, the behaviour of 0.8.0, or `WithOutput`), set by
+  `DecodeLauncher::set_attention_value_prefetch`. With `WithOutput` the
+  value rows are requested ahead of the value loop rather than during the
+  scores, so that a long context does not request every value line of the
+  shire before the first is used.
 - The `decode` example times the prefetch scopes and value placements at
   several leads.
 
@@ -70,12 +70,23 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `head_dim` 128 shape at 4000 positions with f16 caches, 0.97 with f32
   caches, and 0.97 to 1.00 on the shapes of Qwen2.5 0.5B and 1.5B, never
   more.
+- The launcher's value prefetch defaults to `WithOutput`. On aifoundry3,
+  with the new value loop, the scope `FirstHead` and a lead of 512 bytes,
+  it took 0.81 of the cycles of `WithScores` for the 32:8, `head_dim` 128
+  shape at 4000 positions with f16 caches (324,565 against 398,829, about
+  50 bytes a cycle) and 0.90 with f32 caches, 0.94 to 1.00 on the shapes
+  of Qwen2.5 0.5B and 1.5B at 1000 positions, and 1.01 to 1.02 at 32 to
+  100 positions. Against the defaults of 0.8.0 (`EveryHead`, `WithScores`, the
+  former value loop) the f16 attention of that shape takes 0.74 of the
+  cycles.
 - The value loop of `DECODE_OPERATOR_ATTENTION` accumulates four output
   lines of 16 dimensions per pass over the positions, the remainder one
   line at a time, rather than one line per pass. Each value line is then
   loaded once per item rather than once per output line it holds, so an
   f16 cache, whose value line holds two output lines, halves the value
-  misses of L1 rather than leaving them unchanged.
+  misses of L1 rather than leaving them unchanged. Without prefetch, the
+  32:8, `head_dim` 128 shape at 4000 positions took 0.78 of the cycles of
+  0.8.0 with f16 caches and 0.65 with f32 caches.
 - `decode::f16_bits_from_f32` and `decode::f16_bits_flushed` delegate to
   the integer conversions of the ABI; their results are unchanged.
 
