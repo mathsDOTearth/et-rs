@@ -84,7 +84,7 @@ use et_llm::abi::{
 };
 
 use crate::isa::fp_asm;
-use crate::linear::WeightPrefetch;
+use crate::prefetch::RollingPrefetch;
 
 /// Bytes of one entry.
 const ENTRY_BYTES: usize = 64;
@@ -119,7 +119,7 @@ pub(crate) unsafe fn q4_k_partial_sums(
     weights: usize,
     input: usize,
     super_blocks: usize,
-    prefetch: &mut WeightPrefetch,
+    prefetch: &mut RollingPrefetch,
 ) {
     let block_bytes = Q4_K_GROUP_BLOCK_BYTES as usize;
     let chunk_bytes = Q4_K_CHUNK_BYTES as usize;
@@ -163,7 +163,7 @@ pub(crate) unsafe fn q6_k_partial_sums(
     weights: usize,
     input: usize,
     super_blocks: usize,
-    prefetch: &mut WeightPrefetch,
+    prefetch: &mut RollingPrefetch,
 ) {
     let block_bytes = Q6_K_GROUP_BLOCK_BYTES as usize;
     let quarter_bytes = Q6_K_QUARTER_BYTES as usize;

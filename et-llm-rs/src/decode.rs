@@ -1561,6 +1561,8 @@ pub fn decode_attention_args(
         scale_log2_bits: scale_log2.to_bits(),
         chunk_blocks: 0,
         epoch: 0,
+        prefetch_lead_bytes: 0,
+        reserved: 0,
     })
 }
 
@@ -1921,6 +1923,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
     attention_split_policy: Cell<AttentionSplitPolicy>,
+    attention_prefetch_lead_bytes: Cell<u32>,
     profile: Cell<LaunchProfile>,
     /// The program record.
     program_record: DeviceRegion,
@@ -1978,6 +1981,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
+            attention_prefetch_lead_bytes: Cell::new(0),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
         })
@@ -2364,8 +2368,27 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.attention_split_policy.set(policy);
     }
 
-    /// `args` divided as the policy directs, under a fresh epoch.
+    /// The L2 prefetch lead of the caches in subsequent attentions, by
+    /// [`attention`](Self::attention) or in a program, in bytes (see
+    /// [`DecodeAttentionArgs::prefetch_lead_bytes`]); zero, the initial
+    /// value, for none.
+    pub fn attention_prefetch_lead_bytes(&self) -> u32 {
+        self.attention_prefetch_lead_bytes.get()
+    }
+
+    /// Sets the L2 prefetch lead of the caches in subsequent attentions, in
+    /// bytes; zero for none.
+    pub fn set_attention_prefetch_lead_bytes(&self, lead_bytes: u32) {
+        self.attention_prefetch_lead_bytes.set(lead_bytes);
+    }
+
+    /// `args` divided as the policy directs, under a fresh epoch, with the
+    /// launcher's prefetch lead.
     fn attention_launch_args(&self, args: DecodeAttentionArgs) -> Result<DecodeAttentionArgs> {
+        let args = DecodeAttentionArgs {
+            prefetch_lead_bytes: self.attention_prefetch_lead_bytes.get(),
+            ..args
+        };
         let chunk_blocks = match self.attention_split_policy.get() {
             AttentionSplitPolicy::Auto => decode_attention_chunk_blocks(
                 args.query_heads,
@@ -3989,6 +4012,18 @@ mod tests {
         assert_eq!((args.chunk_blocks, args.epoch), (0, 0));
         let split = split_decode_attention_args(args, 1, 7).unwrap();
         assert_eq!((split.chunk_blocks, split.epoch), (1, 7));
+        // No prefetch by default; a split keeps the lead.
+        assert_eq!((args.prefetch_lead_bytes, args.reserved), (0, 0));
+        let prefetched = DecodeAttentionArgs {
+            prefetch_lead_bytes: 1024,
+            ..args
+        };
+        assert_eq!(
+            split_decode_attention_args(prefetched, 1, 7)
+                .unwrap()
+                .prefetch_lead_bytes,
+            1024
+        );
         assert!(is_limit(split_decode_attention_args(args, 1, 0)));
         assert_eq!(split_decode_attention_args(args, 3, 0).unwrap(), args);
         assert_eq!(split_decode_attention_args(args, 0, 7).unwrap(), args);

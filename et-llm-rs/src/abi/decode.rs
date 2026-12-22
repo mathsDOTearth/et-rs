@@ -641,11 +641,21 @@ pub struct DecodeAttentionArgs {
     /// Launch epoch, distinct from that of the previous use of the
     /// workspace; nonzero when there is more than one chunk.
     pub epoch: u32,
+    /// Lead of the L2 prefetch of the caches, in bytes; zero for none.
+    /// Each item, after invalidating its key block range and value rows,
+    /// requests them by PrefetchVA to L2 in prefetches of
+    /// [`MATVEC_PREFETCH_LINES`] lines: the keys to at least this many
+    /// bytes beyond its key loads, and the values to the same offset in
+    /// the value rows, so that every value row of the item is requested
+    /// by the end of its scores.
+    pub prefetch_lead_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, five u64 and eight u32 fields, no padding.
+// SAFETY: repr(C), two u32, five u64 and ten u32 fields, no padding.
 unsafe impl DeviceArgs for DecodeAttentionArgs {}
-const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 80);
+const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 88);
 
 /// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
 /// `[address, address + bytes)` from its L1 and L2 caches and from L3, its

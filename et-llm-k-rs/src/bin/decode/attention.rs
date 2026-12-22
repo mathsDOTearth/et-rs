@@ -43,6 +43,17 @@
 //! remaining output lines unwritten and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
 //!
+//! With a nonzero `prefetch_lead_bytes`, each item, after invalidating its
+//! keys and values, requests them by PrefetchVA to L2 in prefetches of 16
+//! lines ([`RollingPrefetch`]): before each group of 16 dimensions of a key
+//! block, the keys to at least the lead beyond the group, and the values to
+//! the same offset from the item's first value row. The key and value bytes
+//! of an item are equal but for a final partial block, so the value
+//! requests keep pace with the keys; the remaining value rows are requested
+//! when the scores are complete. No prefetch is awaited, and the caches are
+//! not written during the operator, so a line prefetched by one hart and
+//! invalidated by another is reloaded on demand.
+//!
 //! Registers of an item: scores f0..f3 (two accumulator pairs, for even and
 //! odd dimensions), keys f4..f7, broadcast queries f8, f9; output f0..f3 (two
 //! pairs, for even and odd positions), broadcast probabilities f10, f11,
@@ -66,6 +77,7 @@ use et_llm::abi::{
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
+use crate::prefetch::RollingPrefetch;
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
     whole_lines,
@@ -92,6 +104,7 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && whole_lines(args.context)
         && args.positions != 0
         && args.positions <= args.context
+        && args.reserved == 0
         && line_aligned(args.query)
         && line_aligned(args.key_cache)
         && line_aligned(args.value_cache)
@@ -164,6 +177,9 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
     let keys =
         args.key_cache as usize + kv_head * context * row_bytes + first_block * head_dim * LINE;
     let values = args.value_cache as usize + (kv_head * context + first_position) * row_bytes;
+    let key_bytes = blocks * head_dim * LINE;
+    let value_bytes = positions * row_bytes;
+    let prefetch_lead = args.prefetch_lead_bytes as usize;
     let scores = args.workspace as usize
         + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
         + first_position * 4;
@@ -174,9 +190,12 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
     // instructions uses no floating point.
     unsafe {
         cache_invalidate(query, row_bytes);
-        cache_invalidate(keys, blocks * head_dim * LINE);
-        cache_invalidate(values, positions * row_bytes);
+        cache_invalidate(keys, key_bytes);
+        cache_invalidate(values, value_bytes);
         cache_invalidate(scores, scores_bytes);
+        let mut key_prefetch = RollingPrefetch::start(keys, keys + key_bytes, prefetch_lead);
+        let mut value_prefetch =
+            RollingPrefetch::start(values, values + value_bytes, prefetch_lead);
 
         // s = (q . K) scale log2(e), 16 positions at a time.
         broadcast_ps_bits(args.scale_log2_bits, 31);
@@ -185,8 +204,13 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
                 broadcast_ps_bits(0, register);
             }
             let block_keys = keys + block * head_dim * LINE;
-            for dimension in (0..head_dim).step_by(2) {
-                score_two_dimensions(block_keys + dimension * LINE, query + dimension * 4);
+            for group in (0..head_dim).step_by(BLOCK) {
+                let group_keys = block_keys + group * LINE;
+                key_prefetch.advance(group_keys);
+                value_prefetch.advance(values + (group_keys - keys));
+                for dimension in (group..group + BLOCK).step_by(2) {
+                    score_two_dimensions(block_keys + dimension * LINE, query + dimension * 4);
+                }
             }
             fadd_ps::<0, 0, 2>();
             fadd_ps::<1, 1, 3>();
@@ -195,6 +219,7 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
             store_ps(0, scores + block * LINE);
             store_ps(1, scores + block * LINE + HIGH_HALF);
         }
+        value_prefetch.finish();
         // Positions beyond the last of the final block are excluded.
         for position in positions..blocks * BLOCK {
             write_volatile((scores + position * 4) as *mut u32, NEGATIVE_INFINITY_BITS);

@@ -158,6 +158,26 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   with leads of 1, 2 and 4 KB, interleaved over three repeats, each run
   checked, reporting the minimum, median and maximum cycle counts of each
   lead.
+- **`et-llm-k-rs`**: an L2 prefetch of the key/value cache in
+  `DECODE_OPERATOR_ATTENTION`. With a nonzero lead, each item, after
+  invalidating its keys and values, requests them by PrefetchVA to L2 in
+  prefetches of 16 lines: before each group of 16 dimensions of a key
+  block (1 KB of keys), the keys to at least the lead beyond the group and
+  the values to the same offset from the item's first value row. The key
+  and value bytes of an item are equal but for a final partial block, so
+  the values, read only after the scores, are requested during the score
+  pass; the remainder is requested when the scores are complete. The
+  rolling prefetch of the matrix-vector products moves to the module
+  `prefetch` as `RollingPrefetch`, shared by both operators.
+- **`et-llm-rs`**: `DecodeAttentionArgs::prefetch_lead_bytes`;
+  `DecodeLauncher::attention_prefetch_lead_bytes` and
+  `set_attention_prefetch_lead_bytes`, which set the lead of the
+  launcher's attentions (launched or in programs), zero by default.
+- **`et-llm-rs`**: an attention prefetch comparison in the `decode`
+  example: shapes of the 0.5B- and 1.5B-parameter models at 32 to 37 and
+  at 1000 positions, and 32:8 d 128 at 100, under the launcher's split
+  policy, without prefetch and with leads of 512 bytes, 1 KB and 2 KB,
+  interleaved over three repeats, each run checked.
 
 ### Changed
 
@@ -174,9 +194,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `prefetch_lead_bytes`; `matvec_args` sets it to zero, as before.
 - **`et-llm-rs`**: `RmsNormArgs` is 56 bytes, with the workspace address
   as its last field (zero selects the normalisation without it).
-- **`et-llm-rs`**: `DecodeAttentionArgs` is 80 bytes, gaining
-  `chunk_blocks` (zero for one chunk) and `epoch`;
-  `decode_attention_args` leaves the positions unsplit.
+- **`et-llm-rs`**: `DecodeAttentionArgs` is 88 bytes, gaining
+  `chunk_blocks` (zero for one chunk), `epoch`, `prefetch_lead_bytes` and
+  a reserved word, which `decode-rs` requires to be zero;
+  `decode_attention_args` leaves the positions unsplit and sets the lead
+  to zero.
   `decode_attention_worker` takes the chunk and the number of chunks, and
   places the query heads of a key/value head and chunk on whole groups of
   Minions of one shire. The workspace of each head holds the scores of

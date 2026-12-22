@@ -53,6 +53,7 @@ mod elementwise;
 mod isa;
 mod kquant;
 mod linear;
+mod prefetch;
 mod probe;
 mod program;
 mod rope;

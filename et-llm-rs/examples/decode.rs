@@ -52,6 +52,12 @@
 //!   chunks by the launcher's policy and unsplit, and some with chosen
 //!   chunks of several blocks, a shorter last chunk, and fewer chunks than
 //!   output lines;
+//! - the L2 prefetch of the key/value cache in attention: shapes of the
+//!   0.5B- and 1.5B-parameter models at short and long contexts, and one of
+//!   8 key/value heads, under the launcher's policy without prefetch and
+//!   with leads of 512 bytes, 1 KB and 2 KB, interleaved over three
+//!   repeats, each run checked, with the minimum, median and maximum cycle
+//!   counts of each lead;
 //! - an unknown operator code, which the kernel must reject with a nonzero
 //!   status.
 //!
@@ -143,6 +149,13 @@ impl Check {
         if !same {
             self.fail(|| format!("{}: expected {expected:e}, device {device:e}", what()));
         }
+    }
+
+    /// Adds the comparisons of `other`, whose failures it has reported.
+    fn absorb(&mut self, other: Self) {
+        self.compared += other.compared;
+        self.failures += other.failures;
+        self.max_error = self.max_error.max(other.max_error);
     }
 
     /// Prints the outcome with `detail`; returns whether every element
@@ -665,6 +678,26 @@ fn main() -> Result<()> {
             };
             bench.launcher.set_attention_split_policy(policy);
             outcomes.push(attention_case(&bench, &label, &shape, positions)?);
+        }
+
+        // The L2 prefetch of the caches at each lead, under the launcher's
+        // policy: the shapes of the 1.5B-parameter model (12:2, d 128) and
+        // the 0.5B-parameter model (14:2, d 64) at a short and a long
+        // context, and one of 8 key/value heads.
+        for (name, query_heads, kv_heads, head_dim, context, positions) in [
+            ("12:2 d 128, 32 of 1024", 12, 2, 128, 1024, 32),
+            ("12:2 d 128, 1000 of 1024", 12, 2, 128, 1024, 1000),
+            ("14:2 d 64, 37 of 1024", 14, 2, 64, 1024, 37),
+            ("14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000),
+            ("32:8 d 128, 100 of 128", 32, 8, 128, 128, 100),
+        ] {
+            let shape = HeadShape {
+                query_heads,
+                kv_heads,
+                head_dim,
+                context,
+            };
+            outcomes.push(attention_prefetch_case(&bench, name, &shape, positions)?);
         }
         bench.launcher.set_attention_split_policy(Auto);
     }
@@ -1649,65 +1682,193 @@ fn check_attention(
     check
 }
 
-/// Attention over caches written by the host, with NaN at every position
-/// not attended to, so that a score or value read beyond `positions`
-/// corrupts the output.
-fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) -> Result<bool> {
-    let cache_elements = (shape.cache_bytes() / 4) as usize;
-    let mut generator = XorShift(0x2545_F491_4F6C_DD1D ^ u64::from(positions * shape.query_heads));
-    let query_host = generator.vector(shape.query_elements() as usize, 2.0);
-    let mut key_cache_host = vec![f32::NAN; cache_elements];
-    let mut value_cache_host = vec![f32::NAN; cache_elements];
-    for kv_head in 0..shape.kv_heads {
-        for position in 0..positions {
-            for dimension in 0..shape.head_dim {
-                let key_index =
-                    key_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
-                let value_index =
-                    value_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
-                key_cache_host[key_index as usize] = generator.uniform() * 2.0;
-                value_cache_host[value_index as usize] = generator.uniform();
+/// Operands of an attention: a random query and caches written by the host,
+/// with NaN at every cache position not attended to, so that a score or
+/// value read beyond `positions` corrupts the output.
+struct AttentionOperands {
+    query_host: Vec<f32>,
+    key_cache_host: Vec<f32>,
+    value_cache_host: Vec<f32>,
+    query: et_soc1::DeviceBuffer<f32>,
+    key_cache: et_soc1::DeviceBuffer<f32>,
+    value_cache: et_soc1::DeviceBuffer<f32>,
+    workspace: DeviceRegion,
+    scale: f32,
+}
+
+impl AttentionOperands {
+    fn new(bench: &Bench, shape: &HeadShape, positions: u32) -> Result<Self> {
+        let cache_elements = (shape.cache_bytes() / 4) as usize;
+        let mut generator =
+            XorShift(0x2545_F491_4F6C_DD1D ^ u64::from(positions * shape.query_heads));
+        let query_host = generator.vector(shape.query_elements() as usize, 2.0);
+        let mut key_cache_host = vec![f32::NAN; cache_elements];
+        let mut value_cache_host = vec![f32::NAN; cache_elements];
+        for kv_head in 0..shape.kv_heads {
+            for position in 0..positions {
+                for dimension in 0..shape.head_dim {
+                    let key_index = key_cache_index(
+                        kv_head,
+                        position,
+                        dimension,
+                        shape.head_dim,
+                        shape.context,
+                    );
+                    let value_index = value_cache_index(
+                        kv_head,
+                        position,
+                        dimension,
+                        shape.head_dim,
+                        shape.context,
+                    );
+                    key_cache_host[key_index as usize] = generator.uniform() * 2.0;
+                    value_cache_host[value_index as usize] = generator.uniform();
+                }
             }
+        }
+        Ok(Self {
+            query: bench.dev.upload(&query_host)?,
+            key_cache: bench.dev.upload(&key_cache_host)?,
+            value_cache: bench.dev.upload(&value_cache_host)?,
+            workspace: bench.dev.alloc(shape.attention_workspace_bytes())?,
+            scale: 1.0 / (shape.head_dim as f32).sqrt(),
+            query_host,
+            key_cache_host,
+            value_cache_host,
+        })
+    }
+
+    /// The attention of the operands into `output`.
+    fn attend(
+        &self,
+        bench: &Bench,
+        shape: &HeadShape,
+        positions: u32,
+        output: u64,
+    ) -> Result<LaunchResult> {
+        bench.launcher.attention(
+            shape,
+            positions,
+            self.scale,
+            &DecodeAttentionBuffers {
+                query: self.query.addr(),
+                key_cache: self.key_cache.addr(),
+                value_cache: self.value_cache.addr(),
+                output,
+                workspace: self.workspace,
+            },
+        )
+    }
+
+    /// [`check_attention`] of `device` against the operands.
+    fn check(&self, name: &str, shape: &HeadShape, positions: u32, device: &[f32]) -> Check {
+        check_attention(
+            name,
+            shape,
+            positions,
+            self.scale,
+            &self.query_host,
+            &self.key_cache_host,
+            &self.value_cache_host,
+            device,
+        )
+    }
+}
+
+/// The bytes of the caches that an attention reads: whole key blocks and
+/// the attended value rows.
+fn attention_read_bytes(shape: &HeadShape, positions: u32) -> u64 {
+    let blocks = u64::from(positions.div_ceil(DECODE_BLOCK));
+    u64::from(shape.kv_heads)
+        * u64::from(shape.head_dim)
+        * 4
+        * (blocks * u64::from(DECODE_BLOCK) + u64::from(positions))
+}
+
+/// Attention over the [`AttentionOperands`] of the shape.
+fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) -> Result<bool> {
+    let operands = AttentionOperands::new(bench, shape, positions)?;
+    let output = bench.nan_buffer(shape.query_elements() as usize)?;
+    let result = operands.attend(bench, shape, positions, output.addr())?;
+    let device = bench.dev.download(&output)?;
+    Ok(operands
+        .check(name, shape, positions, &device)
+        .report(&bench.timing(&result, Some(attention_read_bytes(shape, positions)))))
+}
+
+/// Leads, in bytes, of the L2 prefetch of the caches compared by
+/// [`attention_prefetch_case`]; zero disables the prefetch.
+const ATTENTION_PREFETCH_LEADS: [u32; 4] = [0, 512, 1024, 2048];
+
+/// The attention of [`attention_case`] under the launcher's split policy
+/// with each of [`ATTENTION_PREFETCH_LEADS`], [`PREFETCH_REPEATS`] times,
+/// the output refilled with NaN before every run (each item invalidates
+/// its keys and values, so every run reads them from memory); each run is
+/// checked, and the minimum, median and maximum cycle counts of each lead
+/// are reported with the median relative to that without prefetch.
+fn attention_prefetch_case(
+    bench: &Bench,
+    name: &str,
+    shape: &HeadShape,
+    positions: u32,
+) -> Result<bool> {
+    let name = format!("attention {name} prefetch");
+    bench
+        .launcher
+        .set_attention_split_policy(AttentionSplitPolicy::Auto);
+    let operands = AttentionOperands::new(bench, shape, positions)?;
+    let elements = shape.query_elements() as usize;
+    let output = bench.nan_buffer(elements)?;
+    let unwritten = vec![f32::NAN; elements];
+    let read_bytes = attention_read_bytes(shape, positions);
+
+    let mut check = Check::new(&name);
+    let mut cycles = vec![Vec::with_capacity(PREFETCH_REPEATS); ATTENTION_PREFETCH_LEADS.len()];
+    for _ in 0..PREFETCH_REPEATS {
+        for (runs, &lead) in cycles.iter_mut().zip(&ATTENTION_PREFETCH_LEADS) {
+            bench.dev.write_buffer(&output, &unwritten)?;
+            bench.launcher.set_attention_prefetch_lead_bytes(lead);
+            let result = operands.attend(bench, shape, positions, output.addr());
+            bench.launcher.set_attention_prefetch_lead_bytes(0);
+            let result = result?;
+            let device = bench.dev.download(&output)?;
+            check.absorb(operands.check(
+                &format!("{name}, lead {lead}"),
+                shape,
+                positions,
+                &device,
+            ));
+            runs.push(result.timing.execute_dur);
         }
     }
 
-    let query = bench.dev.upload(&query_host)?;
-    let key_cache = bench.dev.upload(&key_cache_host)?;
-    let value_cache = bench.dev.upload(&value_cache_host)?;
-    let output = bench.nan_buffer(shape.query_elements() as usize)?;
-    let workspace = bench.dev.alloc(shape.attention_workspace_bytes())?;
-    let scale = 1.0 / (shape.head_dim as f32).sqrt();
-    let result = bench.launcher.attention(
-        shape,
-        positions,
-        scale,
-        &DecodeAttentionBuffers {
-            query: query.addr(),
-            key_cache: key_cache.addr(),
-            value_cache: value_cache.addr(),
-            output: output.addr(),
-            workspace,
-        },
-    )?;
-    let device = bench.dev.download(&output)?;
-    // The bytes of the caches that the launch reads: whole key blocks and
-    // the attended value rows.
-    let blocks = u64::from(positions.div_ceil(DECODE_BLOCK));
-    let read_bytes = u64::from(shape.kv_heads)
-        * u64::from(shape.head_dim)
-        * 4
-        * (blocks * u64::from(DECODE_BLOCK) + u64::from(positions));
-    Ok(check_attention(
-        name,
-        shape,
-        positions,
-        scale,
-        &query_host,
-        &key_cache_host,
-        &value_cache_host,
-        &device,
-    )
-    .report(&bench.timing(&result, Some(read_bytes))))
+    let passed = check.report(&format!(
+        "{} leads x {PREFETCH_REPEATS} runs",
+        ATTENTION_PREFETCH_LEADS.len()
+    ));
+    let medians: Vec<u64> = cycles
+        .iter_mut()
+        .map(|runs| {
+            runs.sort_unstable();
+            runs[runs.len() / 2]
+        })
+        .collect();
+    for ((runs, &median), &lead) in cycles.iter().zip(&medians).zip(&ATTENTION_PREFETCH_LEADS) {
+        let rate = match bench.clock_mhz.filter(|_| median > 0) {
+            Some(mhz) => {
+                let seconds = median as f64 / (f64::from(mhz) * 1e6);
+                format!(", {:.1} GB/s", read_bytes as f64 / seconds / 1e9)
+            }
+            None => String::new(),
+        };
+        println!(
+            "    lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
+            median as f64 / medians[0].max(1) as f64,
+            runs[0],
+            runs[runs.len() - 1],
+        );
+    }
+    Ok(passed)
 }
 
 // ---------------------------------------------------------------------------
