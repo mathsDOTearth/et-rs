@@ -88,19 +88,20 @@ use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
-    ConvertF16Args, DECODE_BLOCK, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
-    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecArgs,
-    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
-    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
-    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_chunks,
-    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
-    program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    ConvertF16Args, DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION,
+    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
+    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
+    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs,
+    SwigluArgs, decode_attention_chunks, decode_attention_pairs_per_shire,
+    decode_attention_workspace_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
+    matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
     program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
     q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
     q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
@@ -117,47 +118,7 @@ use crate::attention::next_launch_epoch;
 /// f16 range become infinities; a NaN becomes a quiet NaN that keeps the
 /// sign and the leading bits of the payload. Subnormal results are produced.
 pub fn f16_bits_from_f32(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x007f_ffff;
-    if exponent == 0xff {
-        let payload = if mantissa == 0 {
-            0
-        } else {
-            0x0200 | (mantissa >> 13) as u16
-        };
-        return sign | 0x7c00 | payload;
-    }
-    let unbiased = exponent - 127;
-    if unbiased > 15 {
-        return sign | 0x7c00;
-    }
-    if unbiased >= -14 {
-        // Normal range: the carry of a round-up propagates into the
-        // exponent, and from the largest finite value into infinity.
-        let truncated = (((unbiased + 15) as u32) << 10) | (mantissa >> 13);
-        let remainder = mantissa & 0x1fff;
-        let round_up = remainder > 0x1000 || (remainder == 0x1000 && truncated & 1 == 1);
-        return sign | (truncated + u32::from(round_up)) as u16;
-    }
-    if unbiased < -25 {
-        return sign;
-    }
-    // Subnormal range: the significand in units of 2^-24, the least f16
-    // subnormal. A round-up from the largest subnormal yields the least
-    // normal value, whose encoding follows it.
-    let significand = if exponent == 0 {
-        mantissa
-    } else {
-        mantissa | 0x0080_0000
-    };
-    let shift = (-unbiased - 1) as u32;
-    let truncated = significand >> shift;
-    let remainder = significand & ((1 << shift) - 1);
-    let halfway = 1 << (shift - 1);
-    let round_up = remainder > halfway || (remainder == halfway && truncated & 1 == 1);
-    sign | (truncated + u32::from(round_up)) as u16
+    f16_bits_from_f32_bits(value.to_bits())
 }
 
 /// The f32 value of the binary16 bit pattern `bits`; exact for every
@@ -192,12 +153,7 @@ pub fn is_f16_subnormal(bits: u16) -> bool {
 /// weight to exactly [`f16_round`] of its value whatever the instruction
 /// does with subnormals.
 pub fn f16_bits_flushed(value: f32) -> u16 {
-    let bits = f16_bits_from_f32(value);
-    if is_f16_subnormal(bits) {
-        bits & 0x8000
-    } else {
-        bits
-    }
+    f16_bits_flushed_from_f32_bits(value.to_bits())
 }
 
 /// `value` rounded to f16 as [`f16_bits_flushed`] rounds it: the value that
@@ -761,7 +717,49 @@ pub fn rope_table(inverse_frequencies: &[f32], context: u32) -> Vec<f32> {
 // Argument builders
 // ---------------------------------------------------------------------------
 
-/// Head counts and cache dimensions of one attention layer.
+/// Element format of the key and value caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KvCacheFormat {
+    /// f32 elements, laid out by [`key_cache_index`](crate::abi::key_cache_index)
+    /// and [`value_cache_index`](crate::abi::value_cache_index).
+    #[default]
+    F32,
+    /// IEEE 754 binary16 elements, rounded to nearest even with subnormal
+    /// results flushed to zero, laid out by
+    /// [`key_cache_f16_index`](crate::abi::key_cache_f16_index) and
+    /// [`value_cache_f16_index`](crate::abi::value_cache_f16_index);
+    /// half the bytes of [`KvCacheFormat::F32`].
+    F16,
+}
+
+impl KvCacheFormat {
+    /// The ABI code: [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
+    pub fn code(self) -> u32 {
+        match self {
+            KvCacheFormat::F32 => DECODE_CACHE_F32,
+            KvCacheFormat::F16 => DECODE_CACHE_F16,
+        }
+    }
+
+    /// Bytes of one cache element.
+    pub fn element_bytes(self) -> u32 {
+        match self {
+            KvCacheFormat::F32 => 4,
+            KvCacheFormat::F16 => 2,
+        }
+    }
+
+    /// The value as stored in a cache of this format: unchanged in f32,
+    /// [`f16_round`] with subnormals flushed in f16.
+    pub fn round(self, value: f32) -> f32 {
+        match self {
+            KvCacheFormat::F32 => value,
+            KvCacheFormat::F16 => f32_from_f16_bits(f16_bits_flushed(value)),
+        }
+    }
+}
+
+/// Head counts, cache dimensions and cache format of one attention layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadShape {
     /// Query heads; a nonzero multiple of `kv_heads`.
@@ -773,6 +771,8 @@ pub struct HeadShape {
     /// Capacity of the key and value caches in positions; a nonzero
     /// multiple of [`DECODE_BLOCK`].
     pub context: u32,
+    /// Element format of the key and value caches.
+    pub cache_format: KvCacheFormat,
 }
 
 impl HeadShape {
@@ -795,7 +795,10 @@ impl HeadShape {
 
     /// Bytes of one layer's key cache, and of its value cache.
     pub fn cache_bytes(&self) -> u64 {
-        kv_cache_bytes(self.kv_heads, self.head_dim, self.context)
+        match self.cache_format {
+            KvCacheFormat::F32 => kv_cache_bytes(self.kv_heads, self.head_dim, self.context),
+            KvCacheFormat::F16 => kv_cache_f16_bytes(self.kv_heads, self.head_dim, self.context),
+        }
     }
 
     /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`].
@@ -1511,7 +1514,7 @@ pub fn rope_append_args(
         query_heads: shape.query_heads,
         kv_heads: shape.kv_heads,
         style: style.code(),
-        reserved: 0,
+        cache_format: shape.cache_format.code(),
     })
 }
 
@@ -1623,7 +1626,7 @@ pub fn decode_attention_args(
         chunk_blocks: 0,
         epoch: 0,
         prefetch_lead_bytes: 0,
-        reserved: 0,
+        cache_format: shape.cache_format.code(),
     })
 }
 
@@ -4126,6 +4129,7 @@ mod tests {
             kv_heads: 2,
             head_dim: 64,
             context: 128,
+            cache_format: KvCacheFormat::F32,
         };
         let buffers = RopeAppendBuffers {
             qkv: BASE,
@@ -4174,6 +4178,54 @@ mod tests {
             &buffers,
             0
         )));
+        assert_eq!(args.cache_format, DECODE_CACHE_F32);
+        let f16_shape = HeadShape {
+            cache_format: KvCacheFormat::F16,
+            ..shape
+        };
+        let f16_args = rope_append_args(1, &f16_shape, RopeStyle::Halves, 64, &buffers, 0).unwrap();
+        assert_eq!(f16_args.cache_format, DECODE_CACHE_F16);
+    }
+
+    #[test]
+    fn f16_caches_halve_the_bytes_and_store_rounded_elements() {
+        let shape = HeadShape {
+            query_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            context: 4096,
+            cache_format: KvCacheFormat::F32,
+        };
+        let f16_shape = HeadShape {
+            cache_format: KvCacheFormat::F16,
+            ..shape
+        };
+        assert_eq!(shape.cache_bytes(), 8 * 128 * 4096 * 4);
+        assert_eq!(f16_shape.cache_bytes(), shape.cache_bytes() / 2);
+        assert_eq!(
+            (KvCacheFormat::F32.code(), KvCacheFormat::F16.code()),
+            (DECODE_CACHE_F32, DECODE_CACHE_F16)
+        );
+        assert_eq!(KvCacheFormat::default(), KvCacheFormat::F32);
+        for value in [0.1_f32, -3.7, 65504.0, 1e-3, 1e-6, -1e-7, 7e4] {
+            assert_eq!(KvCacheFormat::F32.round(value).to_bits(), value.to_bits());
+            let rounded = KvCacheFormat::F16.round(value);
+            assert_eq!(
+                rounded.to_bits(),
+                f32_from_f16_bits(f16_bits_flushed(value)).to_bits()
+            );
+            assert_eq!(
+                KvCacheFormat::F16.round(rounded).to_bits(),
+                rounded.to_bits()
+            );
+        }
+        // Subnormal results flush to a zero of the same sign; overflow
+        // reaches infinity.
+        assert_eq!(
+            KvCacheFormat::F16.round(-1e-7).to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(KvCacheFormat::F16.round(7e4), f32::INFINITY);
     }
 
     #[test]
@@ -4190,6 +4242,7 @@ mod tests {
             kv_heads: 2,
             head_dim: 128,
             context: 64,
+            cache_format: KvCacheFormat::F32,
         };
         let buffers = DecodeAttentionBuffers {
             query: BASE,
@@ -4224,7 +4277,10 @@ mod tests {
         let split = split_decode_attention_args(args, 1, 7).unwrap();
         assert_eq!((split.chunk_blocks, split.epoch), (1, 7));
         // No prefetch by default; a split keeps the lead.
-        assert_eq!((args.prefetch_lead_bytes, args.reserved), (0, 0));
+        assert_eq!(
+            (args.prefetch_lead_bytes, args.cache_format),
+            (0, DECODE_CACHE_F32)
+        );
         let prefetched = DecodeAttentionArgs {
             prefetch_lead_bytes: 1024,
             ..args

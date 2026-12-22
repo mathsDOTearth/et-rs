@@ -24,8 +24,10 @@
 //! writes its result to the low half. [`replicate_low_pi`] and
 //! [`replicate_high_pi`] copy one half of every lane into both halves, after
 //! which the conversion is correct whichever half it reads. The operator
-//! `DECODE_OPERATOR_CONVERT_F16` establishes the behaviour on hardware.
-//! Subnormal f16 inputs are flushed to zero.
+//! `DECODE_OPERATOR_CONVERT_F16` establishes the behaviour on hardware: the
+//! low half is converted and the high half ignored, on which the f16
+//! key/value caches of the attention operator rely (a shift right by 16
+//! brings the high half down). Subnormal f16 inputs are flushed to zero.
 //!
 //! # PrefetchVA
 //!

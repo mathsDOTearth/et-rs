@@ -133,15 +133,31 @@
 //!
 //! # Key and value caches
 //!
-//! Both caches are f32. For a cache of `context` positions (a multiple of
-//! 16), key/value head `k` occupies `context head_dim` elements of each:
+//! The caches hold f32 ([`DECODE_CACHE_F32`]) or f16
+//! ([`DECODE_CACHE_F16`]) elements, the format being given by the
+//! `cache_format` field of [`RopeAppendArgs`] and [`DecodeAttentionArgs`].
+//! For a cache of `context` positions (a multiple of 16), key/value head `k`
+//! occupies `context head_dim` elements of each:
 //!
 //! - keys are stored in blocks of 16 positions, transposed within the block
-//!   ([`key_cache_index`]): line `(b, j)` holds dimension `j` of positions
-//!   `16 b .. 16 b + 16`, so that the scores of 16 positions accumulate in
-//!   the lanes of two PS registers;
+//!   ([`key_cache_index`]): the 16 elements of dimension `j` of positions
+//!   `16 b .. 16 b + 16` are contiguous, so that the scores of 16 positions
+//!   accumulate in the lanes of two PS registers;
 //! - values are stored by position ([`value_cache_index`]), as rows of
 //!   `head_dim` elements.
+//!
+//! In f32 a line holds one dimension of a key block, or 16 dimensions of a
+//! value row. In f16 ([`key_cache_f16_index`], [`value_cache_f16_index`])
+//! the 16 elements of a key dimension, or of a group of 16 consecutive
+//! dimensions of a value row, occupy 32 bytes in which word `i` holds
+//! element `i` in its low half and element `8 + i` in its high half
+//! ([`f16_cache_lane`]). One 32-byte load thus delivers the 16 elements, and
+//! FCVT.PS.F16, which converts the low half of each word, gives elements `0
+//! .. 8` from the word and elements `8 .. 16` from the word shifted right
+//! by 16. A line then holds two dimensions of a key block, or 32 dimensions
+//! of a value row. The f16 elements are the f32 values rounded by
+//! [`f16_bits_flushed_from_f32_bits`], so that none is subnormal: the
+//! conversion of the device flushes subnormal inputs to zero.
 //!
 //! # Coherence
 //!
@@ -207,6 +223,16 @@ pub const DECODE_ROPE_INTERLEAVED: u32 = 0;
 /// [`RopeAppendArgs::style`]: dimensions `i` and `i + r / 2` form pair `i`,
 /// for `r` rotated dimensions (GPT-NeoX arrangement; GGUF `qwen2` models).
 pub const DECODE_ROPE_HALVES: u32 = 1;
+
+/// `cache_format` of [`RopeAppendArgs`] and [`DecodeAttentionArgs`]: f32
+/// key and value caches ([`key_cache_index`], [`value_cache_index`],
+/// [`kv_cache_bytes`]).
+pub const DECODE_CACHE_F32: u32 = 0;
+/// `cache_format` of [`RopeAppendArgs`] and [`DecodeAttentionArgs`]: f16
+/// key and value caches ([`key_cache_f16_index`],
+/// [`value_cache_f16_index`], [`kv_cache_f16_bytes`]), half the bytes of
+/// [`DECODE_CACHE_F32`].
+pub const DECODE_CACHE_F16: u32 = 1;
 
 /// The two fields that begin every decoding argument struct.
 #[repr(C)]
@@ -490,10 +516,16 @@ pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
 /// factors. Only the first `rotated_dimensions` dimensions of each head are
 /// rotated.
 ///
+/// The keys and values are stored in the format of `cache_format`. Each
+/// rotated key is computed in f32, as the query is, and rounded to f16, if
+/// the format is f16, by [`f16_bits_flushed_from_f32_bits`]; so are the
+/// values.
+///
 /// Computed in scalar f32 arithmetic, in units dealt to the workers in
-/// turn: each query head, each rotated pair and each unrotated dimension of
-/// each key head, and each line of each value head, in that order. The
-/// units write disjoint lines.
+/// turn: each query head; each key cache line of each key head (one
+/// dimension in f32, two in f16); and each line of each value row in f32,
+/// or in f16 each line of the row when `head_dim` is a multiple of 32 and
+/// otherwise the whole row; in that order. The units write disjoint lines.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeAppendArgs {
@@ -507,7 +539,8 @@ pub struct RopeAppendArgs {
     /// f32.
     pub rope_table: u64,
     /// Device address of this layer's key cache,
-    /// [`kv_cache_bytes`]`(kv_heads, head_dim, context)` bytes.
+    /// [`kv_cache_bytes`]`(kv_heads, head_dim, context)` bytes in f32 and
+    /// [`kv_cache_f16_bytes`] in f16.
     pub key_cache: u64,
     /// Device address of this layer's value cache, of the same size.
     pub value_cache: u64,
@@ -527,8 +560,8 @@ pub struct RopeAppendArgs {
     pub kv_heads: u32,
     /// [`DECODE_ROPE_INTERLEAVED`] or [`DECODE_ROPE_HALVES`].
     pub style: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
+    pub cache_format: u32,
 }
 
 // SAFETY: repr(C), two u32, four u64 and eight u32 fields, no padding.
@@ -604,6 +637,10 @@ const _: () = assert!(core::mem::size_of::<SwigluArgs>() == 32);
 /// incrementally over `c = 0, 1, ..`, rescaling the running sums whenever
 /// the running maximum rises. Every worker publishes all of its items
 /// before it waits for any flag, so no wait is circular.
+///
+/// The caches are read in the format of `cache_format`; f16 elements are
+/// converted exactly to f32, and the arithmetic is the same in both
+/// formats.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeAttentionArgs {
@@ -649,8 +686,8 @@ pub struct DecodeAttentionArgs {
     /// the value rows, so that every value row of the item is requested
     /// by the end of its scores.
     pub prefetch_lead_bytes: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
+    pub cache_format: u32,
 }
 
 // SAFETY: repr(C), two u32, five u64 and ten u32 fields, no padding.
@@ -1395,9 +1432,115 @@ pub const fn value_cache_index(
     (kv_head as u64 * context as u64 + position as u64) * head_dim as u64 + dimension as u64
 }
 
-/// Bytes of one layer's key cache, and of its value cache.
+/// Bytes of one layer's f32 key cache, and of its value cache.
 pub const fn kv_cache_bytes(kv_heads: u32, head_dim: u32, context: u32) -> u64 {
     kv_heads as u64 * head_dim as u64 * context as u64 * 4
+}
+
+/// Offset, in f16 elements within 32 bytes, of element `element` (below
+/// [`DECODE_BLOCK`]) of a key dimension or of a group of 16 value
+/// dimensions in an f16 cache: word `element % 8`, in its low half for
+/// `element < 8` and its high half otherwise.
+pub const fn f16_cache_lane(element: u32) -> u32 {
+    let half = DECODE_BLOCK / 2;
+    (element % half) * 2 + element / half
+}
+
+/// Element index, within one layer's f16 key cache, of dimension
+/// `dimension` of the key of head `kv_head` at `position`: that of
+/// [`key_cache_index`] with the position within its block placed by
+/// [`f16_cache_lane`].
+pub const fn key_cache_f16_index(
+    kv_head: u32,
+    position: u32,
+    dimension: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    let lane = position % DECODE_BLOCK;
+    key_cache_index(kv_head, position - lane, dimension, head_dim, context)
+        + f16_cache_lane(lane) as u64
+}
+
+/// Element index, within one layer's f16 value cache, of dimension
+/// `dimension` of the value of head `kv_head` at `position`: that of
+/// [`value_cache_index`] with the dimension within its group of 16 placed
+/// by [`f16_cache_lane`].
+pub const fn value_cache_f16_index(
+    kv_head: u32,
+    position: u32,
+    dimension: u32,
+    head_dim: u32,
+    context: u32,
+) -> u64 {
+    let lane = dimension % DECODE_BLOCK;
+    value_cache_index(kv_head, position, dimension - lane, head_dim, context)
+        + f16_cache_lane(lane) as u64
+}
+
+/// Bytes of one layer's f16 key cache, and of its value cache.
+pub const fn kv_cache_f16_bytes(kv_heads: u32, head_dim: u32, context: u32) -> u64 {
+    kv_heads as u64 * head_dim as u64 * context as u64 * 2
+}
+
+/// Converts the f32 of bit pattern `bits` to the nearest IEEE 754 binary16
+/// value (round to nearest, ties to even), returned as its bit pattern.
+/// Values beyond the f16 range become infinities; a NaN becomes a quiet NaN
+/// that keeps the sign and the leading bits of the payload. Subnormal
+/// results are produced. The arithmetic is integer, so that the device and
+/// the host round identically.
+pub const fn f16_bits_from_f32_bits(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        let payload = if mantissa == 0 {
+            0
+        } else {
+            0x0200 | (mantissa >> 13) as u16
+        };
+        return sign | 0x7c00 | payload;
+    }
+    let unbiased = exponent - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased >= -14 {
+        // Normal range: the carry of a round-up propagates into the
+        // exponent, and from the largest finite value into infinity.
+        let truncated = (((unbiased + 15) as u32) << 10) | (mantissa >> 13);
+        let remainder = mantissa & 0x1fff;
+        let round_up = remainder > 0x1000 || (remainder == 0x1000 && truncated & 1 == 1);
+        return sign | (truncated + round_up as u32) as u16;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    // Subnormal range: the significand in units of 2^-24, the least f16
+    // subnormal. A round-up from the largest subnormal yields the least
+    // normal value, whose encoding follows it.
+    let significand = if exponent == 0 {
+        mantissa
+    } else {
+        mantissa | 0x0080_0000
+    };
+    let shift = (-unbiased - 1) as u32;
+    let truncated = significand >> shift;
+    let remainder = significand & ((1 << shift) - 1);
+    let halfway = 1 << (shift - 1);
+    let round_up = remainder > halfway || (remainder == halfway && truncated & 1 == 1);
+    sign | (truncated + round_up as u32) as u16
+}
+
+/// [`f16_bits_from_f32_bits`] with a subnormal result replaced by a zero of
+/// the same sign: the f16 element of a cache, and of a packed matrix.
+pub const fn f16_bits_flushed_from_f32_bits(bits: u32) -> u16 {
+    let rounded = f16_bits_from_f32_bits(bits);
+    if rounded & 0x7c00 == 0 {
+        rounded & 0x8000
+    } else {
+        rounded
+    }
 }
 
 /// Index in the rotation table of the cosine for pair `pair` at `position`;
@@ -1960,6 +2103,92 @@ mod tests {
             value_cache_index(1, 3, 2, head_dim, context),
             u64::from((context + 3) * head_dim + 2)
         );
+    }
+
+    #[test]
+    fn f16_caches_place_sixteen_elements_in_thirty_two_bytes() {
+        let (head_dim, context) = (64, 256);
+        // Each key dimension of a block occupies 16 consecutive elements,
+        // word i holding positions i and 8 + i.
+        let base = key_cache_f16_index(1, 32, 7, head_dim, context);
+        assert_eq!(base, key_cache_index(1, 32, 7, head_dim, context));
+        for lane in 0..16 {
+            let expected = base + u64::from(lane % 8 * 2 + lane / 8);
+            assert_eq!(
+                key_cache_f16_index(1, 32 + lane, 7, head_dim, context),
+                expected
+            );
+        }
+        // Dimensions 2 m and 2 m + 1 of a block share one line of 32 f16.
+        let line = |dimension| key_cache_f16_index(0, 17, dimension, head_dim, context) * 2 / 64;
+        assert_eq!(line(6), line(7));
+        assert_ne!(line(7), line(8));
+        // Value rows: the dimensions of each group of 16 are interleaved.
+        let row = value_cache_f16_index(1, 3, 0, head_dim, context);
+        assert_eq!(row, u64::from((context + 3) * head_dim));
+        assert_eq!(value_cache_f16_index(1, 3, 8, head_dim, context), row + 1);
+        assert_eq!(value_cache_f16_index(1, 3, 1, head_dim, context), row + 2);
+        assert_eq!(value_cache_f16_index(1, 3, 31, head_dim, context), row + 31);
+        assert_eq!(
+            kv_cache_f16_bytes(2, head_dim, context) * 2,
+            kv_cache_bytes(2, head_dim, context)
+        );
+        // Every element of a cache has one index.
+        let (heads, head_dim, context) = (2, 32, 32);
+        let elements = (heads * head_dim * context) as usize;
+        let mut keys = std::vec![false; elements];
+        let mut values = std::vec![false; elements];
+        for kv_head in 0..heads {
+            for position in 0..context {
+                for dimension in 0..head_dim {
+                    let key = key_cache_f16_index(kv_head, position, dimension, head_dim, context);
+                    let value =
+                        value_cache_f16_index(kv_head, position, dimension, head_dim, context);
+                    assert!(!core::mem::replace(&mut keys[key as usize], true));
+                    assert!(!core::mem::replace(&mut values[value as usize], true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f16_rounding_is_to_nearest_even_and_flushes_subnormals() {
+        let round = |value: f32| f16_bits_from_f32_bits(value.to_bits());
+        let flushed = |value: f32| f16_bits_flushed_from_f32_bits(value.to_bits());
+        assert_eq!(round(1.0), 0x3c00);
+        assert_eq!(round(-2.0), 0xc000);
+        assert_eq!(round(65504.0), 0x7bff);
+        assert_eq!(round(65520.0), 0x7c00);
+        assert_eq!(round(f32::INFINITY), 0x7c00);
+        assert_eq!(round(f32::NAN) & 0x7e00, 0x7e00);
+        // 1 + 2^-11 lies halfway between 1 and 1 + 2^-10: to even.
+        assert_eq!(round(1.0 + 2.0_f32.powi(-11)), 0x3c00);
+        assert_eq!(round(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3c02);
+        // The least subnormal, kept by the rounding and flushed after it.
+        assert_eq!(round(2.0_f32.powi(-24)), 0x0001);
+        assert_eq!(flushed(2.0_f32.powi(-24)), 0x0000);
+        assert_eq!(flushed(-2.0_f32.powi(-20)), 0x8000);
+        // The least normal value is kept.
+        assert_eq!(flushed(2.0_f32.powi(-14)), 0x0400);
+        // Every f16 value is converted back to itself.
+        for bits in 0..=u16::MAX {
+            let exponent = (bits >> 10) & 0x1f;
+            let mantissa = bits & 0x3ff;
+            if exponent == 0x1f && mantissa != 0 {
+                continue;
+            }
+            let magnitude = if exponent == 0 {
+                f32::from(mantissa) * 2.0_f32.powi(-24)
+            } else {
+                f32::from(1024 + mantissa) * 2.0_f32.powi(i32::from(exponent) - 25)
+            };
+            let value = if bits & 0x8000 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+            assert_eq!(round(value), bits, "pattern {bits:#06x}");
+        }
     }
 
     #[test]

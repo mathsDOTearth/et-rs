@@ -10,7 +10,7 @@
 //! | `DECODE_OPERATOR_CONVERT_F16` | [`linear`] | all, one output line each in turn |
 //! | `DECODE_OPERATOR_MATVEC_F16` | [`linear`] | all, one (row group, column split) item each in turn |
 //! | `DECODE_OPERATOR_RMS_NORM` | [`elementwise`] | all: one output line each in turn (worker 0 when in place), the shires with an output line summing the input together through a workspace when one is given; or one vector each in turn when there are several |
-//! | `DECODE_OPERATOR_ROPE_APPEND` | [`rope`] | all, one query head, key dimension or value line each in turn |
+//! | `DECODE_OPERATOR_ROPE_APPEND` | [`rope`] | all, one query head, key cache line or value line (in f16 with `head_dim % 32 != 0`, value row) each in turn |
 //! | `DECODE_OPERATOR_SWIGLU` | [`elementwise`] | all, one line each in turn |
 //! | `DECODE_OPERATOR_ATTENTION` | [`attention`] | one (query head, chunk of positions) item each, then the output lines of their heads that they combine |
 //! | `DECODE_OPERATOR_EVICT` | this module | all, on every shire |

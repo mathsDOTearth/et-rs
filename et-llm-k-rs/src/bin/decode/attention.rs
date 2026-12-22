@@ -23,6 +23,14 @@
 //! lanes. Values are stored by position; output line `r` accumulates `p[t]`
 //! (broadcast) times line `r` of value row `t`.
 //!
+//! In an f16 cache (`cache_format` `DECODE_CACHE_F16`) a key dimension of a
+//! block, and a group of 16 dimensions of a value row, occupy 32 bytes, word
+//! `i` holding element `i` in its low half and element `8 + i` in its high
+//! half. One load, a shift of the words right by 16 and two conversions
+//! (FCVT.PS.F16 converts the low half of each word) give the two registers
+//! of the f32 layout, so the arithmetic is that of the f32 cache. The
+//! queries, scores, records and output are f32 in either format.
+//!
 //! With one chunk the item writes `o FRCP(l)` to the output. Otherwise it
 //! publishes `m`, `l` and `o` in its record, writes the record back to L3
 //! and then raises the record's flag (the launch epoch, also written back to
@@ -48,7 +56,8 @@
 //! lines ([`RollingPrefetch`]): before each group of 16 dimensions of a key
 //! block, the keys to at least the lead beyond the group, and the values to
 //! the same offset from the item's first value row. The key and value bytes
-//! of an item are equal but for a final partial block, so the value
+//! of an item are equal but for a final partial block, in either format, so
+//! the value
 //! requests keep pace with the keys; the remaining value rows are requested
 //! when the scores are complete. No prefetch is awaited, and the caches are
 //! not written during the operator, so a line prefetched by one hart and
@@ -72,8 +81,9 @@ use et_kernel::simd::{
 };
 use et_kernel::timestamp;
 use et_llm::abi::{
-    DECODE_BLOCK, DecodeAttentionArgs, DecodeAttentionItems, decode_attention_chunks,
-    decode_attention_record_lines, decode_attention_record_offset, decode_attention_scores_offset,
+    DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
+    decode_attention_chunks, decode_attention_record_lines, decode_attention_record_offset,
+    decode_attention_scores_offset,
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
@@ -104,7 +114,7 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && whole_lines(args.context)
         && args.positions != 0
         && args.positions <= args.context
-        && args.reserved == 0
+        && (args.cache_format == DECODE_CACHE_F32 || args.cache_format == DECODE_CACHE_F16)
         && line_aligned(args.query)
         && line_aligned(args.key_cache)
         && line_aligned(args.value_cache)
@@ -126,10 +136,16 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         args.n_shires,
     );
     for (head, chunk) in items.clone() {
-        // SAFETY: the launcher validated the buffers for the shape; the
-        // item's lines of the score region, its record and, with one chunk,
-        // the head's output belong to this worker alone.
-        unsafe { attend_one_chunk(args, head, chunk, chunks) };
+        // SAFETY: the launcher validated the buffers for the shape and
+        // format; the item's lines of the score region, its record and, with
+        // one chunk, the head's output belong to this worker alone.
+        unsafe {
+            if args.cache_format == DECODE_CACHE_F16 {
+                attend_one_chunk::<true>(args, head, chunk, chunks);
+            } else {
+                attend_one_chunk::<false>(args, head, chunk, chunks);
+            }
+        }
     }
     if chunks == 1 {
         return 0;
@@ -150,13 +166,20 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
 
 /// Computes chunk `chunk` of query head `head`, of `chunks` chunks: with
 /// one chunk, the head's output; otherwise the chunk's record, published
-/// under the launch epoch.
+/// under the launch epoch. The caches hold f16 elements if `F16`, f32
+/// otherwise.
 ///
 /// # Safety
-/// The buffers of `args` must be valid for its shape, and no other hart may
+/// The buffers of `args` must be valid for its shape and format, and no
+/// other hart may
 /// access the chunk's lines of the head's score region, its record or, with
 /// one chunk, the head's output.
-unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, chunks: u32) {
+unsafe fn attend_one_chunk<const F16: bool>(
+    args: &DecodeAttentionArgs,
+    head: u32,
+    chunk: u32,
+    chunks: u32,
+) {
     let head_dim = args.head_dim as usize;
     let context = args.context as usize;
     let all_blocks = (args.positions as usize).div_ceil(BLOCK);
@@ -172,13 +195,19 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
     let group = args.query_heads / args.kv_heads;
     let kv_head = (head / group) as usize;
 
+    let element_bytes = if F16 { 2 } else { 4 };
+    // A query or output row (f32), a value row, and one dimension of a key
+    // block, which is also one group of 16 dimensions of a value row.
     let row_bytes = head_dim * 4;
+    let value_row_bytes = head_dim * element_bytes;
+    let dimension_bytes = BLOCK * element_bytes;
     let query = args.query as usize + head as usize * row_bytes;
-    let keys =
-        args.key_cache as usize + kv_head * context * row_bytes + first_block * head_dim * LINE;
-    let values = args.value_cache as usize + (kv_head * context + first_position) * row_bytes;
-    let key_bytes = blocks * head_dim * LINE;
-    let value_bytes = positions * row_bytes;
+    let keys = args.key_cache as usize
+        + kv_head * context * value_row_bytes
+        + first_block * head_dim * dimension_bytes;
+    let values = args.value_cache as usize + (kv_head * context + first_position) * value_row_bytes;
+    let key_bytes = blocks * head_dim * dimension_bytes;
+    let value_bytes = positions * value_row_bytes;
     let prefetch_lead = args.prefetch_lead_bytes as usize;
     let scores = args.workspace as usize
         + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
@@ -203,13 +232,18 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
             for register in 0..4 {
                 broadcast_ps_bits(0, register);
             }
-            let block_keys = keys + block * head_dim * LINE;
+            let block_keys = keys + block * head_dim * dimension_bytes;
             for group in (0..head_dim).step_by(BLOCK) {
-                let group_keys = block_keys + group * LINE;
+                let group_keys = block_keys + group * dimension_bytes;
                 key_prefetch.advance(group_keys);
                 value_prefetch.advance(values + (group_keys - keys));
                 for dimension in (group..group + BLOCK).step_by(2) {
-                    score_two_dimensions(block_keys + dimension * LINE, query + dimension * 4);
+                    let dimension_keys = block_keys + dimension * dimension_bytes;
+                    if F16 {
+                        score_two_dimensions_f16(dimension_keys, query + dimension * 4);
+                    } else {
+                        score_two_dimensions(dimension_keys, query + dimension * 4);
+                    }
                 }
             }
             fadd_ps::<0, 0, 2>();
@@ -273,18 +307,26 @@ unsafe fn attend_one_chunk(args: &DecodeAttentionArgs, head: u32, chunk: u32, ch
             for register in 0..4 {
                 broadcast_ps_bits(0, register);
             }
-            let column = values + line * LINE;
+            let column = values + line * dimension_bytes;
             let mut position = 0;
             while position + 2 <= positions {
-                accumulate_two_positions(
-                    scores + position * 4,
-                    column + position * row_bytes,
-                    row_bytes,
-                );
+                let probabilities = scores + position * 4;
+                let row = column + position * value_row_bytes;
+                if F16 {
+                    accumulate_two_positions_f16(probabilities, row, value_row_bytes);
+                } else {
+                    accumulate_two_positions(probabilities, row, value_row_bytes);
+                }
                 position += 2;
             }
             if position < positions {
-                accumulate_one_position(scores + position * 4, column + position * row_bytes);
+                let probability = scores + position * 4;
+                let row = column + position * value_row_bytes;
+                if F16 {
+                    accumulate_one_position_f16(probability, row);
+                } else {
+                    accumulate_one_position(probability, row);
+                }
             }
             fadd_ps::<0, 0, 2>();
             fadd_ps::<1, 1, 3>();
@@ -473,6 +515,99 @@ unsafe fn accumulate_one_position(probability: usize, values: usize) {
             ".insn i 0x0b, 0, f10, 0({p})",
             ".insn i 0x07, 5, f12, 0({v})",
             ".insn i 0x07, 5, f13, 32({v})",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            p = in(reg) probability,
+            v = in(reg) values,
+            options(nostack),
+        )
+    }
+}
+
+/// [`score_two_dimensions`] for an f16 key block, whose dimensions `j` and
+/// `j + 1` occupy the two halves of the line at `keys`.
+///
+/// # Safety
+/// `keys` must address a readable line and `query` two readable f32; f0..f3
+/// hold the accumulators and f4..f9 no live values.
+#[inline(always)]
+unsafe fn score_two_dimensions_f16(keys: usize, query: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x07, 5, f4, 0({keys})",
+            ".insn i 0x07, 5, f6, 32({keys})",
+            ".insn i 0x0b, 0, f8, 0({query})",
+            ".insn i 0x0b, 0, f9, 4({query})",
+            // Positions 8..16 to the low halves; then all four to f32.
+            ".insn r 0x7b, 5, 39, f5, f4, f16",
+            ".insn r 0x7b, 5, 39, f7, f6, f16",
+            ".insn r 0x7b, 0, 104, f4, f4, f10",
+            ".insn r 0x7b, 0, 104, f5, f5, f10",
+            ".insn r 0x7b, 0, 104, f6, f6, f10",
+            ".insn r 0x7b, 0, 104, f7, f7, f10",
+            ".insn r4 0x5b, 0, 0, f0, f4, f8, f0",
+            ".insn r4 0x5b, 0, 0, f1, f5, f8, f1",
+            ".insn r4 0x5b, 0, 0, f2, f6, f9, f2",
+            ".insn r4 0x5b, 0, 0, f3, f7, f9, f3",
+            keys = in(reg) keys,
+            query = in(reg) query,
+            options(nostack),
+        )
+    }
+}
+
+/// [`accumulate_two_positions`] for f16 value rows: `values` addresses the
+/// 32 bytes of the output line's dimensions in row `t`, and those of row
+/// `t + 1` follow at `row_bytes`.
+///
+/// # Safety
+/// `probabilities` must address two readable f32 and `values`, `values +
+/// row_bytes` 32 readable bytes each; f0..f3 hold the accumulators and
+/// f10..f15 no live values.
+#[inline(always)]
+unsafe fn accumulate_two_positions_f16(probabilities: usize, values: usize, row_bytes: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x0b, 0, f11, 4({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn i 0x07, 5, f14, 0({w})",
+            // Dimensions 8..16 of the line to the low halves; then all four
+            // to f32.
+            ".insn r 0x7b, 5, 39, f13, f12, f16",
+            ".insn r 0x7b, 5, 39, f15, f14, f16",
+            ".insn r 0x7b, 0, 104, f12, f12, f10",
+            ".insn r 0x7b, 0, 104, f13, f13, f10",
+            ".insn r 0x7b, 0, 104, f14, f14, f10",
+            ".insn r 0x7b, 0, 104, f15, f15, f10",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f14, f11, f2",
+            ".insn r4 0x5b, 0, 0, f3, f15, f11, f3",
+            p = in(reg) probabilities,
+            v = in(reg) values,
+            w = in(reg) values + row_bytes,
+            options(nostack),
+        )
+    }
+}
+
+/// [`accumulate_one_position`] for an f16 value row.
+///
+/// # Safety
+/// As for [`accumulate_two_positions_f16`], for one position.
+#[inline(always)]
+unsafe fn accumulate_one_position_f16(probability: usize, values: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn r 0x7b, 5, 39, f13, f12, f16",
+            ".insn r 0x7b, 0, 104, f12, f12, f10",
+            ".insn r 0x7b, 0, 104, f13, f13, f10",
             ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
             ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
             p = in(reg) probability,

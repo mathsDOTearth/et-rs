@@ -8,6 +8,44 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Added
+
+- f16 key/value caches: `KvCacheFormat` (`F32`, the default, or `F16`)
+  selects the element format of a layer's caches, which halves their bytes
+  and the bytes that attention reads per position. An f16 element is the
+  f32 value rounded to nearest even with subnormal results flushed to a
+  zero of the same sign (`abi::f16_bits_flushed_from_f32_bits`, integer
+  code shared by the host and `decode-rs`). The f16 layouts keep the f32
+  blocks: `abi::key_cache_f16_index` and `abi::value_cache_f16_index` place
+  the 16 elements of a key dimension of a block, and of a group of 16 value
+  dimensions, in 32 bytes, word `i` holding element `i` in its low half
+  and element `8 + i` in its high half, so that one load, one shift and
+  two FCVT.PS.F16 conversions give the f32 registers of the f32 layout;
+  `abi::kv_cache_f16_bytes` gives the size. `KvCacheFormat::round` is the
+  value as stored, for host references.
+- `DECODE_OPERATOR_ROPE_APPEND` with an f16 cache appends a key line (two
+  dimensions, each rotated with its own pair) per unit, and a value line of
+  32 dimensions, or the whole row when `head_dim` is not a multiple of 32;
+  `DECODE_OPERATOR_ATTENTION` reads either format, with the prefetch
+  advanced in proportion.
+- The `decode` example checks the f16 caches bit for bit after ROPE_APPEND
+  (among them a head dimension of 80), attention over f16 caches under
+  several divisions, and the prefetch leads with f16 caches at long
+  contexts, among them the 32:8, `head_dim` 128 shape of Llama 3.1 8B at
+  4000 of 4096 positions, which is also timed with f32 caches.
+
+### Changed
+
+- `HeadShape` gains the field `cache_format`, which every literal must
+  now give; `HeadShape::cache_bytes` follows the format.
+- The `reserved` field of `RopeAppendArgs` and of `DecodeAttentionArgs`
+  becomes `cache_format` (`DECODE_CACHE_F32` or `DECODE_CACHE_F16`); the
+  sizes of the arguments are unchanged, and a value of zero keeps the f32
+  caches, so arguments built by 0.8.0 keep their meaning. `decode-rs`
+  rejects any other value.
+- `decode::f16_bits_from_f32` and `decode::f16_bits_flushed` delegate to
+  the integer conversions of the ABI; their results are unchanged.
+
 ## [0.8.0] - 2026-12-22
 
 Version 0.8.0, requiring the SDK crates at 0.7.0: a per-phase cycle

@@ -659,7 +659,7 @@ pub fn qkv_products(layer: &DecoderLayer, heads: &HeadShape, cols: u32) -> Vec<Q
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::MatrixFormat;
+    use crate::decode::{KvCacheFormat, MatrixFormat};
     use et_soc1::Error;
 
     fn qwen2_shape() -> DecoderShape {
@@ -669,6 +669,7 @@ mod tests {
                 kv_heads: 2,
                 head_dim: 64,
                 context: 1024,
+                cache_format: KvCacheFormat::F32,
             },
             embedding_length: 896,
             feed_forward_length: 4864,

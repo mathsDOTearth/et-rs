@@ -45,17 +45,21 @@
 //! - SwiGLU, including gates of magnitude 100, where `2^(-g log2 e)`
 //!   overflows or underflows, and in place over the gate half;
 //! - rotary embedding with the key/value cache append, for each pairing
-//!   style and with partial rotation, over a sequence of positions; the
-//!   rotated queries and the caches must equal the host's bit for bit, and
-//!   cache positions not yet appended must remain untouched; the attention
-//!   operator is then run on the caches so produced;
+//!   style and with partial rotation, over a sequence of positions, with
+//!   f32 and f16 caches (in f16 also a head dimension of 80, whose value
+//!   rows do not fill whole lines); the rotated queries and the caches must
+//!   equal the host's bit for bit, and cache positions not yet appended
+//!   must remain untouched; the attention operator is then run on the
+//!   caches so produced;
 //! - attention over the cache, for grouped-query ratios 7:1, 6:1, 4:1, 1:1
 //!   and 64:1 (two heads per Minion), `head_dim` 64 and 128, and position
 //!   counts that do and do not fill the last block of 16, with the unwritten
 //!   cache positions holding NaN; each with the positions divided into
 //!   chunks by the launcher's policy and unsplit, and some with chosen
 //!   chunks of several blocks, a shorter last chunk, and fewer chunks than
-//!   output lines, under the launcher's default prefetch lead;
+//!   output lines, under the launcher's default prefetch lead; and a subset
+//!   of the shapes and divisions with f16 caches, against a reference from
+//!   the f16 elements;
 //! - the L2 prefetch of the key/value cache in attention: shapes of the
 //!   0.5B- and 1.5B-parameter models at short and long contexts, and one of
 //!   8 key/value heads, under the launcher's policy without prefetch and
@@ -78,14 +82,16 @@ use std::env;
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, decode_attention_chunks, f16_matrix_bytes,
-    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes, value_cache_index,
+    key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes,
+    value_cache_f16_index, value_cache_index,
 };
 use et_llm::decode::{
     AttentionSplitPolicy, DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape,
-    MatrixFormat, MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks,
-    f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
-    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min,
-    q6_k_block_quant, q8_0_block_value, rope_table,
+    KvCacheFormat, MatrixFormat, MatvecSplitPolicy, RopeAppendBuffers, RopeStyle,
+    decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q4_k_matrix,
+    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
+    rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -152,6 +158,19 @@ impl Check {
         let same = expected.to_bits() == device.to_bits() || (expected.is_nan() && device.is_nan());
         if !same {
             self.fail(|| format!("{}: expected {expected:e}, device {device:e}", what()));
+        }
+    }
+
+    /// Requires identical words.
+    fn exact_word(&mut self, what: impl FnOnce() -> String, expected: u32, device: u32) {
+        self.compared += 1;
+        if expected != device {
+            self.fail(|| {
+                format!(
+                    "{}: expected {expected:#010x}, device {device:#010x}",
+                    what()
+                )
+            });
         }
     }
 
@@ -625,6 +644,7 @@ fn main() -> Result<()> {
                 kv_heads: 2,
                 head_dim: 64,
                 context: 64,
+                cache_format: KvCacheFormat::F32,
             },
             style: RopeStyle::Halves,
             rotated_dimensions: 64,
@@ -637,10 +657,50 @@ fn main() -> Result<()> {
                 kv_heads: 4,
                 head_dim: 128,
                 context: 32,
+                cache_format: KvCacheFormat::F32,
             },
             style: RopeStyle::Interleaved,
             rotated_dimensions: 32,
             positions: 32,
+        },
+        RopeCase {
+            name: "rope halves 14:2 d 64, f16",
+            shape: HeadShape {
+                query_heads: 14,
+                kv_heads: 2,
+                head_dim: 64,
+                context: 64,
+                cache_format: KvCacheFormat::F16,
+            },
+            style: RopeStyle::Halves,
+            rotated_dimensions: 64,
+            positions: 37,
+        },
+        RopeCase {
+            name: "rope interleaved 8:4 d 128, 32 rotated, f16",
+            shape: HeadShape {
+                query_heads: 8,
+                kv_heads: 4,
+                head_dim: 128,
+                context: 32,
+                cache_format: KvCacheFormat::F16,
+            },
+            style: RopeStyle::Interleaved,
+            rotated_dimensions: 32,
+            positions: 32,
+        },
+        RopeCase {
+            name: "rope halves 8:2 d 80, 48 rotated, f16",
+            shape: HeadShape {
+                query_heads: 8,
+                kv_heads: 2,
+                head_dim: 80,
+                context: 32,
+                cache_format: KvCacheFormat::F16,
+            },
+            style: RopeStyle::Halves,
+            rotated_dimensions: 48,
+            positions: 21,
         },
     ] {
         outcomes.extend(rope_case(&bench, &case)?);
@@ -672,6 +732,7 @@ fn main() -> Result<()> {
                     context,
                     positions,
                     policy,
+                    KvCacheFormat::F32,
                 ));
             }
         }
@@ -684,6 +745,7 @@ fn main() -> Result<()> {
                 128,
                 100,
                 ChunkBlocks(3),
+                KvCacheFormat::F32,
             ),
             (
                 "14:2 d 64, 1000 of 1024",
@@ -693,6 +755,7 @@ fn main() -> Result<()> {
                 1024,
                 1000,
                 ChunkBlocks(2),
+                KvCacheFormat::F32,
             ),
             (
                 "14:2 d 64, 1000 of 1024",
@@ -702,6 +765,7 @@ fn main() -> Result<()> {
                 1024,
                 1000,
                 ChunkBlocks(4),
+                KvCacheFormat::F32,
             ),
             (
                 "12:2 d 128, 1000 of 1024",
@@ -711,14 +775,53 @@ fn main() -> Result<()> {
                 1024,
                 1000,
                 ChunkBlocks(2),
+                KvCacheFormat::F32,
             ),
         ]);
-        for (name, query_heads, kv_heads, head_dim, context, positions, policy) in attention_cases {
+        // f16 caches: shapes with a partial last block, two heads per
+        // Minion, a long context, and chosen chunks.
+        for (name, query_heads, kv_heads, head_dim, context, positions) in [
+            ("14:2 d 64, 37 positions", 14, 2, 64, 64, 37),
+            ("32:8 d 128, 100 positions", 32, 8, 128, 128, 100),
+            ("64:1 d 64, 33 positions", 64, 1, 64, 64, 33),
+            ("12:2 d 128, 1000 of 1024", 12, 2, 128, 1024, 1000),
+        ] {
+            for policy in [Auto, Unsplit] {
+                attention_cases.push((
+                    name,
+                    query_heads,
+                    kv_heads,
+                    head_dim,
+                    context,
+                    positions,
+                    policy,
+                    KvCacheFormat::F16,
+                ));
+            }
+        }
+        attention_cases.push((
+            "32:8 d 128, 100 positions",
+            32,
+            8,
+            128,
+            128,
+            100,
+            ChunkBlocks(3),
+            KvCacheFormat::F16,
+        ));
+        for (name, query_heads, kv_heads, head_dim, context, positions, policy, cache_format) in
+            attention_cases
+        {
             let shape = HeadShape {
                 query_heads,
                 kv_heads,
                 head_dim,
                 context,
+                cache_format,
+            };
+            let name = match cache_format {
+                KvCacheFormat::F32 => name.to_owned(),
+                KvCacheFormat::F16 => format!("{name}, f16"),
             };
             let label = match policy {
                 Auto => {
@@ -740,19 +843,27 @@ fn main() -> Result<()> {
         // The L2 prefetch of the caches at each lead, under the launcher's
         // policy: the shapes of the 1.5B-parameter model (12:2, d 128) and
         // the 0.5B-parameter model (14:2, d 64) at a short and a long
-        // context, and one of 8 key/value heads.
-        for (name, query_heads, kv_heads, head_dim, context, positions) in [
-            ("12:2 d 128, 32 of 1024", 12, 2, 128, 1024, 32),
-            ("12:2 d 128, 1000 of 1024", 12, 2, 128, 1024, 1000),
-            ("14:2 d 64, 37 of 1024", 14, 2, 64, 1024, 37),
-            ("14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000),
-            ("32:8 d 128, 100 of 128", 32, 8, 128, 128, 100),
+        // context, and those of 8 key/value heads, among them the 8B-parameter
+        // model (32:8, d 128) at a long context; the long contexts also with
+        // f16 caches.
+        use KvCacheFormat::{F16, F32};
+        for (name, query_heads, kv_heads, head_dim, context, positions, cache_format) in [
+            ("12:2 d 128, 32 of 1024", 12, 2, 128, 1024, 32, F32),
+            ("12:2 d 128, 1000 of 1024", 12, 2, 128, 1024, 1000, F32),
+            ("12:2 d 128, 1000 of 1024, f16", 12, 2, 128, 1024, 1000, F16),
+            ("14:2 d 64, 37 of 1024", 14, 2, 64, 1024, 37, F32),
+            ("14:2 d 64, 1000 of 1024", 14, 2, 64, 1024, 1000, F32),
+            ("14:2 d 64, 1000 of 1024, f16", 14, 2, 64, 1024, 1000, F16),
+            ("32:8 d 128, 100 of 128", 32, 8, 128, 128, 100, F32),
+            ("32:8 d 128, 4000 of 4096", 32, 8, 128, 4096, 4000, F32),
+            ("32:8 d 128, 4000 of 4096, f16", 32, 8, 128, 4096, 4000, F16),
         ] {
             let shape = HeadShape {
                 query_heads,
                 kv_heads,
                 head_dim,
                 context,
+                cache_format,
             };
             outcomes.push(attention_prefetch_case(&bench, name, &shape, positions)?);
         }
@@ -1492,6 +1603,62 @@ fn swiglu_case(bench: &Bench, name: &str, length: u32, in_place: bool) -> Result
 // Rotary embedding, cache append and attention
 // ---------------------------------------------------------------------------
 
+/// The key cache or the value cache.
+#[derive(Clone, Copy)]
+enum Cache {
+    Key,
+    Value,
+}
+
+/// The cache `logical`, held by the host in the f32 layout
+/// ([`key_cache_index`], [`value_cache_index`]), as the device stores it in
+/// the format of `shape`: the f32 bit patterns, or in f16 the elements
+/// rounded by [`f16_bits_flushed`] (NaN to a quiet NaN) at
+/// [`key_cache_f16_index`] or [`value_cache_f16_index`], two per word, the
+/// lower index in the low half.
+fn device_cache_words(shape: &HeadShape, logical: &[f32], cache: Cache) -> Vec<u32> {
+    match shape.cache_format {
+        KvCacheFormat::F32 => logical.iter().map(|value| value.to_bits()).collect(),
+        KvCacheFormat::F16 => {
+            let mut halves = vec![0_u16; logical.len()];
+            for kv_head in 0..shape.kv_heads {
+                for position in 0..shape.context {
+                    for dimension in 0..shape.head_dim {
+                        let (head_dim, context) = (shape.head_dim, shape.context);
+                        let (logical_index, device_index) = match cache {
+                            Cache::Key => (
+                                key_cache_index(kv_head, position, dimension, head_dim, context),
+                                key_cache_f16_index(
+                                    kv_head, position, dimension, head_dim, context,
+                                ),
+                            ),
+                            Cache::Value => (
+                                value_cache_index(kv_head, position, dimension, head_dim, context),
+                                value_cache_f16_index(
+                                    kv_head, position, dimension, head_dim, context,
+                                ),
+                            ),
+                        };
+                        halves[device_index as usize] =
+                            f16_bits_flushed(logical[logical_index as usize]);
+                    }
+                }
+            }
+            halves
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[low, high]| u32::from(low) | (u32::from(high) << 16))
+                .collect()
+        }
+    }
+}
+
+/// Elements of one layer's key cache, and of its value cache.
+fn cache_elements(shape: &HeadShape) -> usize {
+    (shape.kv_elements() * u64::from(shape.context)) as usize
+}
+
 struct RopeCase {
     name: &'static str,
     shape: HeadShape,
@@ -1536,15 +1703,22 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
     let head_dim = shape.head_dim as usize;
     let query_elements = shape.query_elements() as usize;
     let kv_elements = shape.kv_elements() as usize;
-    let cache_elements = (shape.cache_bytes() / 4) as usize;
+    let cache_elements = cache_elements(shape);
     let pairs = case.rotated_dimensions / 2;
     let inverse_frequencies: Vec<f32> = (0..pairs)
         .map(|pair| 1.0 / 10_000_f32.powf(2.0 * pair as f32 / case.rotated_dimensions as f32))
         .collect();
     let table_host = rope_table(&inverse_frequencies, shape.context);
     let table = bench.dev.upload(&table_host)?;
-    let key_cache = bench.nan_buffer(cache_elements)?;
-    let value_cache = bench.nan_buffer(cache_elements)?;
+    let mut key_cache_host = vec![f32::NAN; cache_elements];
+    let mut value_cache_host = vec![f32::NAN; cache_elements];
+    let key_cache = bench
+        .dev
+        .upload(&device_cache_words(shape, &key_cache_host, Cache::Key))?;
+    let value_cache =
+        bench
+            .dev
+            .upload(&device_cache_words(shape, &value_cache_host, Cache::Value))?;
     let qkv = bench
         .dev
         .alloc_array::<f32>(shape.qkv_elements() as usize)?;
@@ -1558,8 +1732,6 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
         value_cache: value_cache.addr(),
     };
 
-    let mut key_cache_host = vec![f32::NAN; cache_elements];
-    let mut value_cache_host = vec![f32::NAN; cache_elements];
     let mut rotated_query = Vec::new();
     let mut generator = XorShift(0xBF58_476D_1CE4_E5B9 ^ u64::from(case.rotated_dimensions));
     let mut check = Check::new(case.name);
@@ -1578,7 +1750,7 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
         let device = bench.dev.download(&qkv)?;
 
         // The host model: queries rotated in place; keys rotated into the
-        // cache; values copied.
+        // cache; values copied; cache elements rounded to the format.
         let (queries, keys_and_values) = qkv_host.split_at_mut(query_elements);
         rotate_heads(
             queries,
@@ -1605,8 +1777,8 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
                     key_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
                 let value_index =
                     value_cache_index(kv_head, position, dimension, shape.head_dim, shape.context);
-                key_cache_host[key_index as usize] = rotated_keys[source];
-                value_cache_host[value_index as usize] = values[source];
+                key_cache_host[key_index as usize] = shape.cache_format.round(rotated_keys[source]);
+                value_cache_host[value_index as usize] = shape.cache_format.round(values[source]);
             }
         }
         // The queries are rotated in place; the key and value projections
@@ -1622,17 +1794,23 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
     }
 
     // Every appended element, and no other, has been written.
-    let key_device = bench.dev.download(&key_cache)?;
-    let value_device = bench.dev.download(&value_cache)?;
-    for (index, (&expected, &value)) in key_cache_host.iter().zip(&key_device).enumerate() {
-        check.exact(|| format!("key cache element {index}"), expected, value);
-    }
-    for (index, (&expected, &value)) in value_cache_host.iter().zip(&value_device).enumerate() {
-        check.exact(|| format!("value cache element {index}"), expected, value);
+    for (cache, buffer, host) in [
+        (Cache::Key, &key_cache, &key_cache_host),
+        (Cache::Value, &value_cache, &value_cache_host),
+    ] {
+        let expected = device_cache_words(shape, host, cache);
+        let device = bench.dev.download(buffer)?;
+        let kind = match cache {
+            Cache::Key => "key",
+            Cache::Value => "value",
+        };
+        for (index, (&expected, &word)) in expected.iter().zip(&device).enumerate() {
+            check.exact_word(|| format!("{kind} cache word {index}"), expected, word);
+        }
     }
     let rope_passed = check.report(&format!(
-        "{} positions, {:?}, {} of {} dimensions rotated; up to {cycles} cycles",
-        case.positions, case.style, case.rotated_dimensions, shape.head_dim
+        "{} positions, {:?}, {} of {} dimensions rotated, {:?} cache; up to {cycles} cycles",
+        case.positions, case.style, case.rotated_dimensions, shape.head_dim, shape.cache_format
     ));
 
     // Attention for the last token, from the caches as appended.
@@ -1733,23 +1911,25 @@ fn check_attention(
     check
 }
 
-/// Operands of an attention: a random query and caches written by the host,
-/// with NaN at every cache position not attended to, so that a score or
-/// value read beyond `positions` corrupts the output.
+/// Operands of an attention: a random query and caches written by the host
+/// in the format of the shape (the host caches hold the elements as
+/// stored), with NaN at every cache position not attended to, so that a
+/// score or value read beyond `positions` corrupts the output.
 struct AttentionOperands {
     query_host: Vec<f32>,
     key_cache_host: Vec<f32>,
     value_cache_host: Vec<f32>,
     query: et_soc1::DeviceBuffer<f32>,
-    key_cache: et_soc1::DeviceBuffer<f32>,
-    value_cache: et_soc1::DeviceBuffer<f32>,
+    key_cache: et_soc1::DeviceBuffer<u32>,
+    value_cache: et_soc1::DeviceBuffer<u32>,
     workspace: DeviceRegion,
     scale: f32,
 }
 
 impl AttentionOperands {
     fn new(bench: &Bench, shape: &HeadShape, positions: u32) -> Result<Self> {
-        let cache_elements = (shape.cache_bytes() / 4) as usize;
+        let cache_elements = cache_elements(shape);
+        let format = shape.cache_format;
         let mut generator =
             XorShift(0x2545_F491_4F6C_DD1D ^ u64::from(positions * shape.query_heads));
         let query_host = generator.vector(shape.query_elements() as usize, 2.0);
@@ -1772,15 +1952,21 @@ impl AttentionOperands {
                         shape.head_dim,
                         shape.context,
                     );
-                    key_cache_host[key_index as usize] = generator.uniform() * 2.0;
-                    value_cache_host[value_index as usize] = generator.uniform();
+                    key_cache_host[key_index as usize] = format.round(generator.uniform() * 2.0);
+                    value_cache_host[value_index as usize] = format.round(generator.uniform());
                 }
             }
         }
         Ok(Self {
             query: bench.dev.upload(&query_host)?,
-            key_cache: bench.dev.upload(&key_cache_host)?,
-            value_cache: bench.dev.upload(&value_cache_host)?,
+            key_cache: bench
+                .dev
+                .upload(&device_cache_words(shape, &key_cache_host, Cache::Key))?,
+            value_cache: bench.dev.upload(&device_cache_words(
+                shape,
+                &value_cache_host,
+                Cache::Value,
+            ))?,
             workspace: bench.dev.alloc(shape.attention_workspace_bytes())?,
             scale: 1.0 / (shape.head_dim as f32).sqrt(),
             query_host,
@@ -1832,7 +2018,7 @@ fn attention_read_bytes(shape: &HeadShape, positions: u32) -> u64 {
     let blocks = u64::from(positions.div_ceil(DECODE_BLOCK));
     u64::from(shape.kv_heads)
         * u64::from(shape.head_dim)
-        * 4
+        * u64::from(shape.cache_format.element_bytes())
         * (blocks * u64::from(DECODE_BLOCK) + u64::from(positions))
 }
 
