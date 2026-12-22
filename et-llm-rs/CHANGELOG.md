@@ -8,6 +8,22 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+Version 0.7.0, requiring the SDK crates at 0.7.0: the Q4_K and Q6_K
+matrix-vector products, for GGUF K-quant weights uploaded in their stored
+size (0.5625 and 0.8203125 bytes per weight), and the work distribution
+and memory traffic of the decoding step: whole row groups in split
+products, a cooperative RMS normalisation, attention split over blocks of
+positions, the QKV projection of mixed-format layers in the stored
+formats, and rolling L2 prefetches of the weights and of the key/value
+cache. `decode-rs` gains operators 11 and 12, and `MatvecArgs`,
+`RmsNormArgs` and `DecodeAttentionArgs` change size, so it and the host
+crate must be of the same version. `MatvecArgs::reserved` is renamed
+`prefetch_lead_bytes` and `DecoderLayer::qkv` is replaced by `query`,
+`key` and `value`. The launcher prefetches the key/value cache by default
+(lead 512 bytes) and the weights only on request.
+
 ### Added
 
 - **`et-llm-k-rs`**: `DECODE_OPERATOR_MATVEC_Q4_K` (code 11) and
@@ -247,6 +263,30 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   whole row groups takes 212.9k cycles against 219.0k, 8960 x 1536 132.3k
   against 136.1k and 4096 x 4096 147.2k against 156.4k; the Q6_K products,
   unchanged, vary by up to 2% between the two runs.
+
+### Performance
+
+Measured on aifoundry3 with 32 shires: Qwen2.5 1.5B Instruct Q4_K_M in
+`et-llama-rs`, one program per token, generating from the haiku prompt.
+With every matrix converted to f16 the model generates 15.0 tokens/s
+(36.86 M cycles per token).
+
+| Step | Generation | Device cycles per token |
+|---|---|---|
+| Q4_K and Q6_K products | 31.0 tokens/s | 17.43 M |
+| Whole row groups | 34.1 tokens/s | 15.67 M |
+| Cooperative RMS normalisation | 38.1 tokens/s | 13.82 M |
+| Attention split over positions | 40.4 tokens/s | 13.39 M |
+| QKV of mixed layers in the stored formats | 41.5 tokens/s | 12.97 M |
+| Q4_K instruction cut | 42.3 tokens/s | 12.73 M |
+| Weight prefetch, lead 512 bytes | 42.8 tokens/s | 12.56 M |
+| Key/value prefetch, lead 512 bytes | 45.9 tokens/s | 11.72 M |
+
+In the last, the Q4_K products take 7.11 M cycles per token (61.5%), the
+Q6_K products 2.77 M (23.9%), attention 0.82 M (7.1%), RMS normalisation
+0.46 M (3.9%), RoPE with the cache append 0.32 M (2.8%) and SwiGLU 0.09 M
+(0.8%). The products read their weights at about 99 bytes per cycle,
+close to the measured DRAM ceiling of about 100.
 
 ## [0.6.0] - 2026-12-20
 
@@ -702,7 +742,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...HEAD
+[0.7.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...et-llm-v0.7.0
 [0.6.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...et-llm-v0.6.0
 [0.5.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...et-llm-v0.5.0
 [0.4.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.3.0...et-llm-v0.4.0

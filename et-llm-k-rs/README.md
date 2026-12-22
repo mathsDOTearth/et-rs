@@ -36,10 +36,14 @@ with the host through `et_llm::abi` (`et-llm-rs` with
 
 - **`decode-rs`** (`src/bin/decode/`): the operators of a single-token decode
   step in one image, selected by the operator code at the head of the
-  arguments: f16 matrix-vector product with an optional addend (bias or
-  residual), RMS normalisation, RoPE fused with the KV cache append, SwiGLU,
-  decode attention over an f32 KV cache (one Minion per query head, the heads
-  of a GQA group in one shire), cache eviction of uploaded weights, an
+  arguments: matrix-vector products of f16, Q8_0, Q4_K and Q6_K matrices
+  with an optional addend (bias or residual), split over columns and with
+  an optional rolling L2 prefetch of the weights, RMS normalisation
+  (cooperative within each shire for a single vector), RoPE fused with the
+  KV cache append, SwiGLU, decode attention over an f32 KV cache (split
+  over blocks of positions and combined by online softmax, the items of a
+  GQA group in one shire, with an optional L2 prefetch of the keys and
+  values), cache eviction of uploaded weights, an
   `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
   rates under several loading schemes. The `PROGRAM` operator runs a table
   of these operators in one launch, separated by a device-wide barrier
