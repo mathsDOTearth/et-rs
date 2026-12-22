@@ -338,9 +338,18 @@ pub struct MatvecArgs {
     /// Row groups computed whole ahead of the split ones; at most `rows /
     /// 16`. Ignored with one split.
     pub whole_groups: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Lead of the L2 prefetch of the weights, in bytes; zero for none.
+    /// Each worker keeps requested, by PrefetchVA to L2 in prefetches of
+    /// [`MATVEC_PREFETCH_LINES`] lines, the lines of its item's weights from
+    /// its loads to at least this many bytes beyond them, and prefetches no
+    /// line outside the item's weights but the first, which may begin
+    /// before them.
+    pub prefetch_lead_bytes: u32,
 }
+
+/// Lines of each L2 prefetch of a matrix-vector product with a nonzero
+/// [`MatvecArgs::prefetch_lead_bytes`]: 1 KB, the largest PrefetchVA.
+pub const MATVEC_PREFETCH_LINES: u32 = 16;
 
 // SAFETY: repr(C), two u32, four u64, four u32, one u64 and two u32
 // fields, no padding.

@@ -29,6 +29,11 @@
 //!   largest admitted factor, or random normal factors of either sign,
 //!   against an f64 product of the exact weights; the Q4_K tolerance
 //!   accounts for the cancellation of `d sc q` and `dmin m`;
+//! - the rolling L2 prefetch of the matrix-vector weights: products of
+//!   each format under the launcher's split policy without prefetch and
+//!   with leads of 1, 2 and 4 KB, interleaved over three repeats, each run
+//!   checked, with the minimum, median and maximum cycle counts of each
+//!   lead;
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
 //! - RMS normalisation, with more output lines than the workers of one
@@ -446,6 +451,24 @@ fn main() -> Result<()> {
                 policy,
             )?);
         }
+    }
+    // The rolling L2 prefetch of the weights at each lead, on the products
+    // of the 1.5B-parameter model (Q4_K, and Q6_K for the down and value
+    // projections) and of the 0.5B-parameter model (Q8_0 and f16).
+    for (format, rows, cols) in [
+        (Q4_K, 1536, 1536),
+        (Q4_K, 256, 1536),
+        (Q4_K, 8960, 1536),
+        (Q4_K, 17920, 1536),
+        (Q4_K, 1536, 8960),
+        (Q6_K, 1536, 8960),
+        (Q6_K, 256, 1536),
+        (Q8_0, 896, 4864),
+        (Q8_0, 9728, 896),
+        (F16, 9728, 896),
+        (F16, 896, 896),
+    ] {
+        outcomes.push(matvec_prefetch_case(&bench, format, rows, cols)?);
     }
     bench.launcher.set_matvec_split_policy(Auto);
     outcomes.push(evict_case(&bench)?);
@@ -940,38 +963,27 @@ fn k_quant_tensor(
     (tensor, weights, magnitudes)
 }
 
-/// A matrix-vector product with weights in `format`, against an f64
-/// reference from the exact weights: the f16-rounded values, or the values
-/// of the GGUF tensor given by [`q8_0_tensor`] or [`k_quant_tensor`].
-fn matvec_case(
+/// The device weights of a `rows x cols` matrix in `format`, with the
+/// exact weights, their magnitudes, the relative error bound of the
+/// device product, an input and an addend; reproducible for the shape.
+struct MatvecOperands {
+    packed: u64,
+    exact_weights: Vec<f64>,
+    magnitudes: Vec<f64>,
+    bound: f64,
+    input_host: Vec<f32>,
+    addend_host: Vec<f32>,
+}
+
+/// Generates and uploads the [`MatvecOperands`] of a `rows x cols` matrix
+/// in `format`: the f16-rounded values, or the values of the GGUF tensor
+/// given by [`q8_0_tensor`] or [`k_quant_tensor`].
+fn matvec_operands(
     bench: &Bench,
-    name: &str,
     format: MatrixFormat,
     rows: u32,
     cols: u32,
-    addend: Addend,
-    policy: MatvecSplitPolicy,
-) -> Result<bool> {
-    let name = match format {
-        MatrixFormat::F16 => name.to_string(),
-        other => format!("{name} {other:?}"),
-    };
-    let name = name.as_str();
-    bench.launcher.set_matvec_split_policy(policy);
-    let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
-    let splits = matvec_splits(cols, split_columns);
-    let whole_groups = bench.launcher.matvec_whole_groups(rows);
-    let split_groups = rows / 16 - whole_groups;
-    let split = match (splits, whole_groups) {
-        (1, _) => "unsplit".to_string(),
-        (_, 0) => format!("{splits} splits of {split_columns}"),
-        _ => format!("{whole_groups} whole + {split_groups} x {splits} splits of {split_columns}"),
-    };
-    let capacity = matvec_split_workspace_capacity(bench.launcher.n_shires());
-    if splits > 1 && matvec_workspace_bytes(16 * split_groups, splits) > capacity {
-        println!("SKIP {name}: {split} needs more than the {capacity}-byte workspace");
-        return Ok(true);
-    }
+) -> Result<MatvecOperands> {
     let (row_count, col_count) = (rows as usize, cols as usize);
     let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
     let widened = |weights: Vec<f32>| -> (Vec<f64>, Vec<f64>) {
@@ -1006,11 +1018,62 @@ fn matvec_case(
             let bound = (col_count / Q4_K_BLOCK_COLUMNS as usize + 64) as f64 * F32_UNIT_ROUNDOFF;
             (packed.addr(), (weights, magnitudes), bound)
         }
-        other => unreachable!("matvec_case generates no {other:?} weights"),
+        other => unreachable!("matvec_operands generates no {other:?} weights"),
     };
-    let matrix_bytes = format.matrix_bytes(rows, cols);
     let input_host = generator.vector(col_count, 1.0);
     let addend_host = generator.vector(row_count, 1.0);
+    Ok(MatvecOperands {
+        packed,
+        exact_weights,
+        magnitudes,
+        bound,
+        input_host,
+        addend_host,
+    })
+}
+
+/// A matrix-vector product with weights in `format`, against an f64
+/// reference from the exact weights: the f16-rounded values, or the values
+/// of the GGUF tensor given by [`q8_0_tensor`] or [`k_quant_tensor`].
+fn matvec_case(
+    bench: &Bench,
+    name: &str,
+    format: MatrixFormat,
+    rows: u32,
+    cols: u32,
+    addend: Addend,
+    policy: MatvecSplitPolicy,
+) -> Result<bool> {
+    let name = match format {
+        MatrixFormat::F16 => name.to_string(),
+        other => format!("{name} {other:?}"),
+    };
+    let name = name.as_str();
+    bench.launcher.set_matvec_split_policy(policy);
+    let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
+    let splits = matvec_splits(cols, split_columns);
+    let whole_groups = bench.launcher.matvec_whole_groups(rows);
+    let split_groups = rows / 16 - whole_groups;
+    let split = match (splits, whole_groups) {
+        (1, _) => "unsplit".to_string(),
+        (_, 0) => format!("{splits} splits of {split_columns}"),
+        _ => format!("{whole_groups} whole + {split_groups} x {splits} splits of {split_columns}"),
+    };
+    let capacity = matvec_split_workspace_capacity(bench.launcher.n_shires());
+    if splits > 1 && matvec_workspace_bytes(16 * split_groups, splits) > capacity {
+        println!("SKIP {name}: {split} needs more than the {capacity}-byte workspace");
+        return Ok(true);
+    }
+    let row_count = rows as usize;
+    let MatvecOperands {
+        packed,
+        exact_weights,
+        magnitudes,
+        bound,
+        input_host,
+        addend_host,
+    } = matvec_operands(bench, format, rows, cols)?;
+    let matrix_bytes = format.matrix_bytes(rows, cols);
 
     bench.launcher.evict(packed, matrix_bytes)?;
     let input = bench.dev.upload(&input_host)?;
@@ -1053,6 +1116,113 @@ fn matvec_case(
         "{split}, {}",
         bench.timing(&result, Some(matrix_bytes))
     )))
+}
+
+/// Leads, in bytes, of the rolling L2 prefetch compared by
+/// [`matvec_prefetch_case`]; zero disables the prefetch.
+const PREFETCH_LEADS: [u32; 4] = [0, 1024, 2048, 4096];
+
+/// Runs of each lead in [`matvec_prefetch_case`]. The leads alternate
+/// within each repeat, so that a drift of the clock between runs affects
+/// every lead alike.
+const PREFETCH_REPEATS: usize = 3;
+
+/// The product of [`matvec_case`] under the launcher's split policy with
+/// each of [`PREFETCH_LEADS`], [`PREFETCH_REPEATS`] times, the weights
+/// evicted and the output refilled with NaN before every run; each run is
+/// checked, and the minimum, median and maximum cycle counts of each lead
+/// are reported with the median relative to that without prefetch.
+fn matvec_prefetch_case(bench: &Bench, format: MatrixFormat, rows: u32, cols: u32) -> Result<bool> {
+    let name = match format {
+        MatrixFormat::F16 => format!("matvec {rows} x {cols} prefetch"),
+        other => format!("matvec {rows} x {cols} {other:?} prefetch"),
+    };
+    bench
+        .launcher
+        .set_matvec_split_policy(MatvecSplitPolicy::Auto);
+    let row_count = rows as usize;
+    let MatvecOperands {
+        packed,
+        exact_weights,
+        magnitudes,
+        bound,
+        input_host,
+        addend_host,
+    } = matvec_operands(bench, format, rows, cols)?;
+    let matrix_bytes = format.matrix_bytes(rows, cols);
+    let input = bench.dev.upload(&input_host)?;
+    let addend = bench.dev.upload(&addend_host)?;
+    let output = bench.nan_buffer(row_count)?;
+    let unwritten = vec![f32::NAN; row_count];
+    let reference = weighted_reference(
+        &exact_weights,
+        &magnitudes,
+        &input_host,
+        Some(addend_host.as_slice()),
+        bound,
+    );
+
+    let mut check = Check::new(&name);
+    let mut cycles = vec![Vec::with_capacity(PREFETCH_REPEATS); PREFETCH_LEADS.len()];
+    for _ in 0..PREFETCH_REPEATS {
+        for (runs, &lead) in cycles.iter_mut().zip(&PREFETCH_LEADS) {
+            bench.dev.write_buffer(&output, &unwritten)?;
+            bench.launcher.evict(packed, matrix_bytes)?;
+            bench.launcher.set_matvec_prefetch_lead_bytes(lead);
+            let result = bench.launcher.matvec(
+                DeviceMatrix {
+                    address: packed,
+                    format,
+                },
+                input.addr(),
+                Some(addend.addr()),
+                output.addr(),
+                rows,
+                cols,
+            );
+            bench.launcher.set_matvec_prefetch_lead_bytes(0);
+            let result = result?;
+            let device = bench.dev.download(&output)?;
+            for (row, (&(expected, tolerance), &value)) in reference.iter().zip(&device).enumerate()
+            {
+                check.near(
+                    || format!("lead {lead}, row {row}"),
+                    expected,
+                    value,
+                    tolerance,
+                );
+            }
+            runs.push(result.timing.execute_dur);
+        }
+    }
+
+    let passed = check.report(&format!(
+        "{} leads x {PREFETCH_REPEATS} runs",
+        PREFETCH_LEADS.len()
+    ));
+    let medians: Vec<u64> = cycles
+        .iter_mut()
+        .map(|runs| {
+            runs.sort_unstable();
+            runs[runs.len() / 2]
+        })
+        .collect();
+    for ((runs, &median), &lead) in cycles.iter().zip(&medians).zip(&PREFETCH_LEADS) {
+        let rate = match bench.clock_mhz.filter(|_| median > 0) {
+            Some(mhz) => {
+                let seconds = median as f64 / (f64::from(mhz) * 1e6);
+                format!(", {:.1} GB/s", matrix_bytes as f64 / seconds / 1e9)
+            }
+            None => String::new(),
+        };
+        println!(
+            "    lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
+            median as f64 / medians[0].max(1) as f64,
+            runs[0],
+            runs[runs.len() - 1],
+        );
+    }
+    Ok(passed)
 }
 
 /// A weight buffer is read, overwritten by the host and read again before

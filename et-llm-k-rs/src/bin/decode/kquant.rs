@@ -84,6 +84,7 @@ use et_llm::abi::{
 };
 
 use crate::isa::fp_asm;
+use crate::linear::WeightPrefetch;
 
 /// Bytes of one entry.
 const ENTRY_BYTES: usize = 64;
@@ -112,8 +113,14 @@ const _: () = assert!(Q4_K_BLOCK_COLUMNS == Q6_K_BLOCK_COLUMNS);
 /// # Safety
 /// `weights` must address `super_blocks` readable, 32-byte aligned Q4_K
 /// super-blocks of a row group and `input` `256 super_blocks` readable f32;
-/// `super_blocks` must be nonzero. Every FP register is overwritten.
-pub(crate) unsafe fn q4_k_partial_sums(weights: usize, input: usize, super_blocks: usize) {
+/// `super_blocks` must be nonzero, and `prefetch` that of these weights.
+/// Every FP register is overwritten.
+pub(crate) unsafe fn q4_k_partial_sums(
+    weights: usize,
+    input: usize,
+    super_blocks: usize,
+    prefetch: &mut WeightPrefetch,
+) {
     let block_bytes = Q4_K_GROUP_BLOCK_BYTES as usize;
     let chunk_bytes = Q4_K_CHUNK_BYTES as usize;
     let last_entry = weights + super_blocks * block_bytes - ENTRY_BYTES;
@@ -128,9 +135,13 @@ pub(crate) unsafe fn q4_k_partial_sums(weights: usize, input: usize, super_block
         let (mut block, mut block_input) = (weights, input);
         for _ in 0..super_blocks {
             let chunk_input = |chunk: usize| block_input + chunk * 64 * 4;
+            prefetch.advance(block);
             q4_k_chunk::<14, 15, 16, 17, 0>(block, chunk_input(0), last_entry);
+            prefetch.advance(block + chunk_bytes);
             q4_k_chunk::<16, 17, 14, 15, 1>(block + chunk_bytes, chunk_input(1), last_entry);
+            prefetch.advance(block + 2 * chunk_bytes);
             q4_k_chunk::<14, 15, 16, 17, 2>(block + 2 * chunk_bytes, chunk_input(2), last_entry);
+            prefetch.advance(block + 3 * chunk_bytes);
             q4_k_chunk::<16, 17, 14, 15, 3>(block + 3 * chunk_bytes, chunk_input(3), last_entry);
             q4_k_super_block_end();
             block += block_bytes;
@@ -148,7 +159,12 @@ pub(crate) unsafe fn q4_k_partial_sums(weights: usize, input: usize, super_block
 ///
 /// # Safety
 /// As [`q4_k_partial_sums`], for Q6_K super-blocks.
-pub(crate) unsafe fn q6_k_partial_sums(weights: usize, input: usize, super_blocks: usize) {
+pub(crate) unsafe fn q6_k_partial_sums(
+    weights: usize,
+    input: usize,
+    super_blocks: usize,
+    prefetch: &mut WeightPrefetch,
+) {
     let block_bytes = Q6_K_GROUP_BLOCK_BYTES as usize;
     let quarter_bytes = Q6_K_QUARTER_BYTES as usize;
     let last_block = weights + (super_blocks - 1) * block_bytes;
@@ -163,6 +179,7 @@ pub(crate) unsafe fn q6_k_partial_sums(weights: usize, input: usize, super_block
         for _ in 0..super_blocks {
             for quarter in 0..4 {
                 let quarter_weights = block + quarter * quarter_bytes;
+                prefetch.advance(quarter_weights);
                 if quarter == 3 {
                     load_factor_block(block + Q6_K_FACTOR_OFFSET);
                 }

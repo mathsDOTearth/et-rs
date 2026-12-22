@@ -67,7 +67,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 use et_abi::MINIONS_PER_SHIRE;
 use et_kernel::cache::{cache_invalidate, cache_writeback};
-use et_kernel::cache_encoding::{CACHE_OP_X31, CacheDest, cache_op_value};
+use et_kernel::cache_encoding::CacheDest;
 use et_kernel::simd::{fadd_ps, store_ps};
 use et_kernel::tensor::{
     TensorEvent, fma16a32_xs, tensor_error, tensor_fma16a32, tensor_load, tensor_load_b,
@@ -86,7 +86,7 @@ use et_llm::abi::{
     stream_probe_stream,
 };
 
-use crate::isa::fp_asm;
+use crate::isa::{fp_asm, prefetch_va};
 use crate::linear::{
     COLUMN_BYTES, COLUMNS_PER_BLOCK, accumulate_four_columns, accumulate_loaded_columns,
     load_four_columns, sum_accumulators, zero_accumulators,
@@ -669,28 +669,5 @@ impl<'a> Stream<'a> {
             }
             tensor_wait(TensorEvent::Fma);
         }
-    }
-}
-
-/// Issues one PrefetchVA (CSR 0x81F) of `lines` lines, 1 to 16, from the
-/// line at `address` to `destination`, with stride 64 and ID 0 in x31.
-///
-/// # Safety
-/// `address` must be 64-byte aligned, and the lines must lie in cacheable
-/// memory that the hart may read.
-#[inline(always)]
-unsafe fn prefetch_va(destination: CacheDest, address: usize, lines: usize) {
-    let value = cache_op_value(destination, address as u64, lines as u64 - 1);
-    // SAFETY: per the caller. The hardware reads x31 at the CSR write; the
-    // asm is not `nomem`, so the compiler moves no memory access across it.
-    unsafe {
-        asm!(
-            "mv t6, {stride}",
-            "csrw 0x81f, {value}",
-            stride = in(reg) CACHE_OP_X31,
-            value = in(reg) value,
-            out("x31") _,
-            options(nostack, preserves_flags),
-        );
     }
 }

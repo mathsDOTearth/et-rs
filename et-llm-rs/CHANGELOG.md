@@ -125,6 +125,26 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `stream_probe` example sweeps the new modes as `prefetch-l1` (leads 256
   and 512 bytes), `prefetch-l2` and `prefetch-l3` (leads 1, 4 and 16 KB),
   and reports the first nonzero tensor error status.
+- **`et-llm-k-rs`**: a rolling L2 prefetch of the weights in the
+  matrix-vector products of every format. With a nonzero lead, each worker
+  requests the lines of its item by PrefetchVA (CSR 0x81F) to L2, in
+  prefetches of up to 16 lines, so that before each four-column block
+  (f16), group block (Q8_0), 576-byte chunk (Q4_K) or quarter super-block
+  (Q6_K) the lines up to at least the lead beyond its start have been
+  requested; the first lead is requested at the start of the item. The
+  worker never waits for a prefetch. The stream probe showed a lead of 1
+  to 4 KB to raise the aggregate rate of 4 and 16 KB streams at full
+  occupancy (4 KB streams: 62-87 B/cycle against 55-74). `isa` gains
+  `prefetch_va` and `PREFETCH_MAX_LINES`, which the stream probe now uses.
+- **`et-llm-rs`**: `MatvecArgs::prefetch_lead_bytes` and
+  `MATVEC_PREFETCH_LINES`; `DecodeLauncher::matvec_prefetch_lead_bytes`
+  and `set_matvec_prefetch_lead_bytes`, which set the lead of the
+  launcher's products (launched or in programs), zero by default.
+- **`et-llm-rs`**: a prefetch comparison in the `decode` example: products
+  of each format under the launcher's split policy, without prefetch and
+  with leads of 1, 2 and 4 KB, interleaved over three repeats, each run
+  checked, reporting the minimum, median and maximum cycle counts of each
+  lead.
 
 ### Changed
 
@@ -137,6 +157,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   the row groups after the whole ones, so that products of at least one
   row group per worker, formerly always unsplit, have their last round
   split.
+- **`et-llm-rs`** (breaking): `MatvecArgs::reserved` is renamed
+  `prefetch_lead_bytes`; `matvec_args` sets it to zero, as before.
 - **`et-llm-rs`**: `RmsNormArgs` is 56 bytes, with the workspace address
   as its last field (zero selects the normalisation without it).
 - **`et-llm-rs`**: `DecodeAttentionArgs` is 80 bytes, gaining

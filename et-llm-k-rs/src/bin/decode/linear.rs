@@ -80,6 +80,19 @@
 //! leaves the output line NaN and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
 //!
+//! # Prefetch
+//!
+//! With a nonzero `prefetch_lead_bytes`, a [`WeightPrefetch`] accompanies
+//! the loads of each item: before each block of columns (Q4_K chunk, Q6_K
+//! quarter) it issues the PrefetchVA to L2, of up to 16 lines each, that
+//! bring the requested lines to at least the lead beyond the start of the
+//! block, and at the start of the item those of the first lead. The stream probe measured
+//! a single stream at about twice the rate of the unprefetched loop with a
+//! lead of 1 KB, and a lead of the whole item, prefetched at its start,
+//! slower than a rolling one. The hart never waits for a prefetch: the
+//! prefetched data are read-only weights, and a prefetch still in flight
+//! at the end of the launch moves unchanged data.
+
 use core::ptr::{read_volatile, write_volatile};
 
 use et_kernel::cache::{
@@ -93,7 +106,9 @@ use et_llm::abi::{
     matvec_partial_offset, matvec_splits,
 };
 
-use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
+use crate::isa::{
+    PREFETCH_MAX_LINES, convert_f16_ps, fp_asm, prefetch_va, replicate_high_pi, replicate_low_pi,
+};
 use crate::kquant::{q4_k_partial_sums, q6_k_partial_sums};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
@@ -364,16 +379,20 @@ impl Product<'_> {
     /// The weights and input must be valid for the shape, and the input lines
     /// of the range current in this hart's caches.
     unsafe fn partial_sums(&self, group: usize, (first, count): (usize, usize)) {
-        let mut weights =
-            self.args.weights as usize + self.format.weights_offset(group, first, self.cols);
+        let matrix = self.args.weights as usize;
+        let mut weights = matrix + self.format.weights_offset(group, first, self.cols);
+        let weights_end = matrix + self.format.weights_offset(group, first + count, self.cols);
         let mut input = self.args.input as usize + first * 4;
         // SAFETY: per the caller; the code between the PS instructions uses
-        // no floating point.
+        // no floating point, and the prefetches lie within the matrix.
         unsafe {
+            let mut prefetch =
+                WeightPrefetch::start(weights, weights_end, self.args.prefetch_lead_bytes as usize);
             zero_accumulators();
             match self.format {
                 WeightFormat::F16 => {
                     for _ in 0..count / COLUMNS_PER_BLOCK {
+                        prefetch.advance(weights);
                         accumulate_four_columns(weights, input);
                         weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
                         input += COLUMNS_PER_BLOCK * 4;
@@ -394,6 +413,7 @@ impl Product<'_> {
                         } else {
                             (weights, input)
                         };
+                        prefetch.advance(weights);
                         accumulate_q8_0_block(weights, input, next_weights, next_input);
                         weights += Q8_0_GROUP_BLOCK_BYTES as usize;
                         input += input_bytes;
@@ -403,12 +423,18 @@ impl Product<'_> {
                     fmul_ps::<0, 0, 8>();
                     fmul_ps::<1, 1, 8>();
                 }
-                WeightFormat::Q4_K => {
-                    q4_k_partial_sums(weights, input, count / Q4_K_BLOCK_COLUMNS as usize)
-                }
-                WeightFormat::Q6_K => {
-                    q6_k_partial_sums(weights, input, count / Q6_K_BLOCK_COLUMNS as usize)
-                }
+                WeightFormat::Q4_K => q4_k_partial_sums(
+                    weights,
+                    input,
+                    count / Q4_K_BLOCK_COLUMNS as usize,
+                    &mut prefetch,
+                ),
+                WeightFormat::Q6_K => q6_k_partial_sums(
+                    weights,
+                    input,
+                    count / Q6_K_BLOCK_COLUMNS as usize,
+                    &mut prefetch,
+                ),
             }
         }
     }
@@ -499,6 +525,64 @@ impl Product<'_> {
             store_ps(0, output);
             store_ps(1, output + HIGH_HALF);
             cache_writeback(output, LINE);
+        }
+    }
+}
+
+/// Rolling L2 prefetch of the weights of one item (see the module
+/// documentation).
+pub(crate) struct WeightPrefetch {
+    /// Address of the first line not yet requested.
+    next: usize,
+    /// End of the last whole line of the item's weights; zero, as `next`,
+    /// when the prefetch is disabled.
+    end: usize,
+    /// Bytes beyond the position of the loads to which lines are requested.
+    lead: usize,
+}
+
+impl WeightPrefetch {
+    /// The prefetch of the weights `[start, end)` with lead `lead` bytes,
+    /// zero for none, after the prefetches of the first lead.
+    ///
+    /// # Safety
+    /// The line at `start & !63` and every line of `[start, end)` must lie
+    /// in cacheable memory that the hart may read.
+    #[inline(always)]
+    pub(crate) unsafe fn start(start: usize, end: usize, lead: usize) -> Self {
+        let mut prefetch = if lead == 0 {
+            Self {
+                next: 0,
+                end: 0,
+                lead: 0,
+            }
+        } else {
+            Self {
+                next: start & !(LINE - 1),
+                end: end & !(LINE - 1),
+                lead,
+            }
+        };
+        // SAFETY: per the caller.
+        unsafe { prefetch.advance(start) };
+        prefetch
+    }
+
+    /// Requests the lines up to at least `lead` bytes beyond `position`, or
+    /// to the end of the weights, in prefetches of up to 16 lines; with
+    /// the prefetch disabled, `next = end = 0` and nothing is issued.
+    ///
+    /// # Safety
+    /// As for [`WeightPrefetch::start`].
+    #[inline(always)]
+    pub(crate) unsafe fn advance(&mut self, position: usize) {
+        let target = (position + self.lead).min(self.end);
+        while self.next < target {
+            let lines = ((self.end - self.next) / LINE).min(PREFETCH_MAX_LINES);
+            // SAFETY: `next` is line-aligned and `next + 64 * lines <= end`,
+            // so the lines lie within the weights, per the caller.
+            unsafe { prefetch_va(CacheDest::L2, self.next, lines) };
+            self.next += lines * LINE;
         }
     }
 }

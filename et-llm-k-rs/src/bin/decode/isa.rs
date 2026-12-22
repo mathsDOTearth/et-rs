@@ -26,6 +26,17 @@
 //! which the conversion is correct whichever half it reads. The operator
 //! `DECODE_OPERATOR_CONVERT_F16` establishes the behaviour on hardware.
 //! Subnormal f16 inputs are flushed to zero.
+//!
+//! # PrefetchVA
+//!
+//! [`prefetch_va`] writes CSR 0x81F (PRM Section 8.4): bits 59:58 of the
+//! value select the destination, bits 47:6 hold the address of the first
+//! line and bits 3:0 the number of lines less one; x31 holds the stride
+//! (bits 47:6) and the ID (bit 0), and is read implicitly at the CSR write.
+//! The prefetch neither blocks the hart nor alters the data; a prefetch of
+//! uncacheable or unreadable memory sets bit 7 of the tensor error status.
+
+use et_kernel::cache_encoding::{CACHE_OP_X31, CacheDest, cache_op_value};
 
 /// Inline assembly that declares every FP register clobbered, as
 /// `et_kernel`'s (unexported) macro of the same name does: values held in
@@ -253,5 +264,32 @@ pub unsafe fn reduce_lanes_ps<
                 et_kernel::simd::fmax_ps::<DEST, DEST, TEMPORARY>();
             }
         }
+    }
+}
+
+/// Lines of the largest PrefetchVA.
+pub const PREFETCH_MAX_LINES: usize = 16;
+
+/// Issues one PrefetchVA (CSR 0x81F) of `lines` lines, 1 to
+/// [`PREFETCH_MAX_LINES`], from the line at `address` to `destination`, with
+/// stride 64 and ID 0 in x31.
+///
+/// # Safety
+/// `address` must be 64-byte aligned, and the lines must lie in cacheable
+/// memory that the hart may read.
+#[inline(always)]
+pub unsafe fn prefetch_va(destination: CacheDest, address: usize, lines: usize) {
+    let value = cache_op_value(destination, address as u64, lines as u64 - 1);
+    // SAFETY: per the caller. The hardware reads x31 at the CSR write; the
+    // asm is not `nomem`, so the compiler moves no memory access across it.
+    unsafe {
+        core::arch::asm!(
+            "mv t6, {stride}",
+            "csrw 0x81f, {value}",
+            stride = in(reg) CACHE_OP_X31,
+            value = in(reg) value,
+            out("x31") _,
+            options(nostack, preserves_flags),
+        );
     }
 }

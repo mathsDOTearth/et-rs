@@ -949,7 +949,8 @@ pub fn matvec_f16_args(
 }
 
 /// Arguments of the matrix-vector product of `weights`' format
-/// ([`MatrixFormat::operator`]): `output = W input + addend`, unsplit.
+/// ([`MatrixFormat::operator`]): `output = W input + addend`, unsplit and
+/// without prefetch.
 ///
 /// # Errors
 /// [`Error::Limit`] when `n_shires` is outside `1..=63`, `rows` is not a
@@ -997,7 +998,7 @@ pub fn matvec_args(
         epoch: 0,
         workspace: 0,
         whole_groups: 0,
-        reserved: 0,
+        prefetch_lead_bytes: 0,
     })
 }
 
@@ -1916,6 +1917,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     n_shires: u32,
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
+    matvec_prefetch_lead_bytes: Cell<u32>,
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
     attention_split_policy: Cell<AttentionSplitPolicy>,
@@ -1972,6 +1974,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             n_shires,
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
+            matvec_prefetch_lead_bytes: Cell::new(0),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
@@ -2041,6 +2044,19 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.matvec_split_policy.set(policy);
     }
 
+    /// The L2 prefetch lead of subsequent matrix-vector products, in bytes
+    /// (see [`MatvecArgs::prefetch_lead_bytes`]); zero, the initial value,
+    /// for none.
+    pub fn matvec_prefetch_lead_bytes(&self) -> u32 {
+        self.matvec_prefetch_lead_bytes.get()
+    }
+
+    /// Sets the L2 prefetch lead of subsequent matrix-vector products, in
+    /// bytes; zero for none.
+    pub fn set_matvec_prefetch_lead_bytes(&self, lead_bytes: u32) {
+        self.matvec_prefetch_lead_bytes.set(lead_bytes);
+    }
+
     /// Columns of each split of a `rows x cols` product in `format` under
     /// the current policy; `cols` when the product is unsplit.
     pub fn matvec_split_columns(&self, format: MatrixFormat, rows: u32, cols: u32) -> u32 {
@@ -2077,7 +2093,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// The arguments of a matrix-vector product, split as
     /// [`matvec_whole_groups`](Self::matvec_whole_groups) and
     /// [`matvec_split_columns`](Self::matvec_split_columns) give, with a
-    /// fresh epoch.
+    /// fresh epoch and the prefetch lead of
+    /// [`matvec_prefetch_lead_bytes`](Self::matvec_prefetch_lead_bytes).
     fn split_product_args(
         &self,
         weights: DeviceMatrix,
@@ -2087,7 +2104,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         rows: u32,
         cols: u32,
     ) -> Result<MatvecArgs> {
-        let args = matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?;
+        let args = MatvecArgs {
+            prefetch_lead_bytes: self.matvec_prefetch_lead_bytes.get(),
+            ..matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?
+        };
         let split = MatvecSplit {
             whole_groups: self.matvec_whole_groups(rows),
             columns: self.matvec_split_columns(weights.format, rows, cols),
@@ -3438,6 +3458,18 @@ mod tests {
         assert_eq!(
             (split_args.operator, split_args.split_columns),
             (DECODE_OPERATOR_MATVEC_Q8_0, 32)
+        );
+        // The split keeps the prefetch lead, which is zero by default.
+        assert_eq!(split_args.prefetch_lead_bytes, 0);
+        let prefetched = MatvecArgs {
+            prefetch_lead_bytes: 1024,
+            ..args
+        };
+        assert_eq!(
+            split_matvec_args(prefetched, split)
+                .unwrap()
+                .prefetch_lead_bytes,
+            1024
         );
         // Sixteen columns divide an f16 matrix but not Q8_0 blocks.
         assert!(is_limit(split_matvec_args(
