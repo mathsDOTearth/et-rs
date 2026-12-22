@@ -113,7 +113,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   peaks at 103.3 B/cycle with 256 streams (two per Minion on 128 Minions)
   against 97.3 for the matrix-vector loop with 1024, but with 1024 or more
   streams L2 prefetch lowers it to 46-94 B/cycle, with very unequal
-  stream durations.
+  stream durations. With 16 KB and 4 KB streams, closer to the shares of the
+  decoder, one stream reads 0.56-0.63 and 0.40-0.47 B/cycle (lead 1 KB)
+  against 0.27-0.30 and 0.24-0.27, and with 512 or 1024 streams the
+  aggregate is 47-98 B/cycle against 41-74 (4 KB streams: 62-87 against
+  55-74, higher in every configuration).
 - **`et-llm-rs`**: `STREAM_PROBE_MATVEC_PREFETCH_L1`,
   `STREAM_PROBE_MATVEC_PREFETCH_L2`, `STREAM_PROBE_MATVEC_PREFETCH_L3`,
   `STREAM_PROBE_PREFETCH_L1_LINES`, `STREAM_PROBE_PREFETCH_LINES` and
