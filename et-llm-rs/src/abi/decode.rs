@@ -234,6 +234,17 @@ pub const DECODE_CACHE_F32: u32 = 0;
 /// [`DECODE_CACHE_F32`].
 pub const DECODE_CACHE_F16: u32 = 1;
 
+/// `prefetch_scope` of [`DecodeAttentionArgs`]: the item of every query
+/// head requests its keys and values by PrefetchVA, so that each line of a
+/// group's keys and values is requested once by each Minion of the group.
+pub const DECODE_ATTENTION_PREFETCH_EVERY_HEAD: u32 = 0;
+/// `prefetch_scope` of [`DecodeAttentionArgs`]: only the item of the first
+/// query head of each group (`head % (query_heads / kv_heads) == 0`)
+/// requests its keys and values by PrefetchVA. The items of the other heads
+/// of the group read the same lines, on the same shire, and find them in its
+/// L2 once requested, so each line is requested once per shire.
+pub const DECODE_ATTENTION_PREFETCH_FIRST_HEAD: u32 = 1;
+
 /// The two fields that begin every decoding argument struct.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -679,8 +690,8 @@ pub struct DecodeAttentionArgs {
     /// workspace; nonzero when there is more than one chunk.
     pub epoch: u32,
     /// Lead of the L2 prefetch of the caches, in bytes; zero for none.
-    /// Each item, after invalidating its key block range and value rows,
-    /// requests them by PrefetchVA to L2 in prefetches of
+    /// Each item that `prefetch_scope` names, after invalidating its key
+    /// block range and value rows, requests them by PrefetchVA to L2 in prefetches of
     /// [`MATVEC_PREFETCH_LINES`] lines: the keys to at least this many
     /// bytes beyond its key loads, and the values to the same offset in
     /// the value rows, so that every value row of the item is requested
@@ -688,11 +699,17 @@ pub struct DecodeAttentionArgs {
     pub prefetch_lead_bytes: u32,
     /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
     pub cache_format: u32,
+    /// [`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`] or
+    /// [`DECODE_ATTENTION_PREFETCH_FIRST_HEAD`]: which items issue the
+    /// prefetch of `prefetch_lead_bytes`.
+    pub prefetch_scope: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, five u64 and ten u32 fields, no padding.
+// SAFETY: repr(C), two u32, five u64 and twelve u32 fields, no padding.
 unsafe impl DeviceArgs for DecodeAttentionArgs {}
-const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 88);
+const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 96);
 
 /// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
 /// `[address, address + bytes)` from its L1 and L2 caches and from L3, its

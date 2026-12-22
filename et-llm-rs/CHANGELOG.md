@@ -33,6 +33,14 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   several divisions, and the prefetch leads with f16 caches at long
   contexts, among them the 32:8, `head_dim` 128 shape of Llama 3.1 8B at
   4000 of 4096 positions, which is also timed with f32 caches.
+- The scope of the attention prefetch: `AttentionPrefetchScope`
+  (`EveryHead`, the default and the behaviour of 0.8.0, or `FirstHead`),
+  set by `DecodeLauncher::set_attention_prefetch_scope`. With `FirstHead`
+  only the item of the first query head of each group issues the L2
+  prefetch of the keys and values; the items of the group's other heads
+  read the same lines on the same shire, so each line is requested once
+  per shire rather than once per Minion of the group. The `decode`
+  example times both scopes at each prefetch lead.
 
 ### Changed
 
@@ -43,6 +51,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   sizes of the arguments are unchanged, and a value of zero keeps the f32
   caches, so arguments built by 0.8.0 keep their meaning. `decode-rs`
   rejects any other value.
+- `DecodeAttentionArgs` grows from 88 to 96 bytes, gaining
+  `prefetch_scope` (`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`, zero, or
+  `DECODE_ATTENTION_PREFETCH_FIRST_HEAD`) and a zero `reserved` field, so
+  `decode-rs` and the host crate must be of the same version. `decode-rs`
+  rejects any other scope.
 - `decode::f16_bits_from_f32` and `decode::f16_bits_flushed` delegate to
   the integer conversions of the ABI; their results are unchanged.
 

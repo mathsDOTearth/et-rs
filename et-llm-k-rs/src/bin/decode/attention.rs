@@ -51,9 +51,12 @@
 //! remaining output lines unwritten and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
 //!
-//! With a nonzero `prefetch_lead_bytes`, each item, after invalidating its
-//! keys and values, requests them by PrefetchVA to L2 in prefetches of 16
-//! lines ([`RollingPrefetch`]): before each group of 16 dimensions of a key
+//! With a nonzero `prefetch_lead_bytes`, each item of the scope
+//! `prefetch_scope` (that of every query head, or with
+//! `DECODE_ATTENTION_PREFETCH_FIRST_HEAD` only that of the first head of
+//! each group, whose other heads read the same lines on the same shire),
+//! after invalidating its keys and values, requests them by PrefetchVA to
+//! L2 in prefetches of 16 lines ([`RollingPrefetch`]): before each group of 16 dimensions of a key
 //! block, the keys to at least the lead beyond the group, and the values to
 //! the same offset from the item's first value row. The key and value bytes
 //! of an item are equal but for a final partial block, in either format, so
@@ -81,7 +84,8 @@ use et_kernel::simd::{
 };
 use et_kernel::timestamp;
 use et_llm::abi::{
-    DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
+    DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD, DECODE_BLOCK,
+    DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
     decode_attention_chunks, decode_attention_record_lines, decode_attention_record_offset,
     decode_attention_scores_offset,
 };
@@ -115,6 +119,8 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && args.positions != 0
         && args.positions <= args.context
         && (args.cache_format == DECODE_CACHE_F32 || args.cache_format == DECODE_CACHE_F16)
+        && (args.prefetch_scope == DECODE_ATTENTION_PREFETCH_EVERY_HEAD
+            || args.prefetch_scope == DECODE_ATTENTION_PREFETCH_FIRST_HEAD)
         && line_aligned(args.query)
         && line_aligned(args.key_cache)
         && line_aligned(args.value_cache)
@@ -208,7 +214,13 @@ unsafe fn attend_one_chunk<const F16: bool>(
     let values = args.value_cache as usize + (kv_head * context + first_position) * value_row_bytes;
     let key_bytes = blocks * head_dim * dimension_bytes;
     let value_bytes = positions * value_row_bytes;
-    let prefetch_lead = args.prefetch_lead_bytes as usize;
+    let prefetches =
+        args.prefetch_scope == DECODE_ATTENTION_PREFETCH_EVERY_HEAD || head.is_multiple_of(group);
+    let prefetch_lead = if prefetches {
+        args.prefetch_lead_bytes as usize
+    } else {
+        0
+    };
     let scores = args.workspace as usize
         + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
         + first_position * 4;

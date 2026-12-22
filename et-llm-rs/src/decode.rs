@@ -88,7 +88,8 @@ use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
-    ConvertF16Args, DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION,
+    ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
+    DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION,
     DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
     DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
@@ -1627,6 +1628,8 @@ pub fn decode_attention_args(
         epoch: 0,
         prefetch_lead_bytes: 0,
         cache_format: shape.cache_format.code(),
+        prefetch_scope: DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
+        reserved: 0,
     })
 }
 
@@ -1642,6 +1645,29 @@ pub enum AttentionSplitPolicy {
     /// Chunks of this many blocks of [`DECODE_BLOCK`] positions; zero for
     /// no split.
     ChunkBlocks(u32),
+}
+
+/// Which items of an attention issue the L2 prefetch of the caches (see
+/// [`DecodeAttentionArgs::prefetch_scope`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionPrefetchScope {
+    /// The item of every query head:
+    /// [`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`], as in et-llm 0.8.
+    #[default]
+    EveryHead,
+    /// Only the item of the first query head of each group:
+    /// [`DECODE_ATTENTION_PREFETCH_FIRST_HEAD`].
+    FirstHead,
+}
+
+impl AttentionPrefetchScope {
+    /// The `prefetch_scope` code of [`DecodeAttentionArgs`].
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::EveryHead => DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
+            Self::FirstHead => DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
+        }
+    }
 }
 
 /// Blocks of [`DECODE_BLOCK`] positions in each chunk of an attention of
@@ -1994,6 +2020,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     cooperative_rms_norm: Cell<bool>,
     attention_split_policy: Cell<AttentionSplitPolicy>,
     attention_prefetch_lead_bytes: Cell<u32>,
+    attention_prefetch_scope: Cell<AttentionPrefetchScope>,
     profile: Cell<LaunchProfile>,
     /// The program record, followed by the phase record.
     program_record: DeviceRegion,
@@ -2058,6 +2085,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
             attention_prefetch_lead_bytes: Cell::new(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
+            attention_prefetch_scope: Cell::new(AttentionPrefetchScope::EveryHead),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
             phase_profile: Cell::new(false),
@@ -2552,11 +2580,26 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.attention_prefetch_lead_bytes.set(lead_bytes);
     }
 
+    /// Which items issue the L2 prefetch of the caches in subsequent
+    /// attentions, by [`attention`](Self::attention) or in a program;
+    /// [`AttentionPrefetchScope::EveryHead`] unless changed by
+    /// [`set_attention_prefetch_scope`](Self::set_attention_prefetch_scope).
+    pub fn attention_prefetch_scope(&self) -> AttentionPrefetchScope {
+        self.attention_prefetch_scope.get()
+    }
+
+    /// Sets which items issue the L2 prefetch of the caches in subsequent
+    /// attentions.
+    pub fn set_attention_prefetch_scope(&self, scope: AttentionPrefetchScope) {
+        self.attention_prefetch_scope.set(scope);
+    }
+
     /// `args` divided as the policy directs, under a fresh epoch, with the
-    /// launcher's prefetch lead.
+    /// launcher's prefetch lead and scope.
     fn attention_launch_args(&self, args: DecodeAttentionArgs) -> Result<DecodeAttentionArgs> {
         let args = DecodeAttentionArgs {
             prefetch_lead_bytes: self.attention_prefetch_lead_bytes.get(),
+            prefetch_scope: self.attention_prefetch_scope.get().code(),
             ..args
         };
         let chunk_blocks = match self.attention_split_policy.get() {
@@ -4276,20 +4319,28 @@ mod tests {
         assert_eq!((args.chunk_blocks, args.epoch), (0, 0));
         let split = split_decode_attention_args(args, 1, 7).unwrap();
         assert_eq!((split.chunk_blocks, split.epoch), (1, 7));
-        // No prefetch by default; a split keeps the lead.
+        // No prefetch by default; a split keeps the lead and scope.
         assert_eq!(
-            (args.prefetch_lead_bytes, args.cache_format),
-            (0, DECODE_CACHE_F32)
+            (
+                args.prefetch_lead_bytes,
+                args.cache_format,
+                args.prefetch_scope,
+                args.reserved
+            ),
+            (0, DECODE_CACHE_F32, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, 0)
         );
         let prefetched = DecodeAttentionArgs {
             prefetch_lead_bytes: 1024,
+            prefetch_scope: AttentionPrefetchScope::FirstHead.code(),
             ..args
         };
+        let split_prefetched = split_decode_attention_args(prefetched, 1, 7).unwrap();
         assert_eq!(
-            split_decode_attention_args(prefetched, 1, 7)
-                .unwrap()
-                .prefetch_lead_bytes,
-            1024
+            (
+                split_prefetched.prefetch_lead_bytes,
+                split_prefetched.prefetch_scope
+            ),
+            (1024, DECODE_ATTENTION_PREFETCH_FIRST_HEAD)
         );
         assert!(is_limit(split_decode_attention_args(args, 1, 0)));
         assert_eq!(split_decode_attention_args(args, 3, 0).unwrap(), args);
