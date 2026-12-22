@@ -49,7 +49,9 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   of these operators in one launch, separated by a device-wide barrier
   built from the fast local barriers and credit counters of the shires
   (`src/bin/decode/barrier.rs`), which
-  `BARRIER_PROBE` checks and times. The host launcher is
+  `BARRIER_PROBE` checks and times; worker 0 can record the cycles of
+  each phase of the program, from its start to its exit from the barrier
+  that follows it. The host launcher is
   `et_llm::decode::DecodeLauncher`.
 
 ## Build

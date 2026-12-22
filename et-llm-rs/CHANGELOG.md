@@ -8,6 +8,21 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+Version 0.8.0, requiring the SDK crates at 0.7.0: a per-phase cycle
+record of the program operator, which attributes the cycles of a decoding
+step to each phase with its operator and matrix shape, and split policies
+per matrix shape, with `MatvecSplitPolicy::LastRound`, which splits only
+the last, partial round of a product. `ProgramArgs` grows from 24 to 32
+bytes, so `decode-rs` and the host crate must be of the same version.
+`DecodeLauncher::matvec_whole_groups` takes the columns as well as the
+rows, and the new variant of `MatvecSplitPolicy` breaks exhaustive
+matches over it. The default policies are unchanged: in the gate and up
+projections of Llama 3.1 8B and Qwen2.5 1.5B, the best alternative found
+(2 splits of 2048 columns in 8B) shortened the phase by 2.1 per cent and
+the token by 0.7 per cent.
+
 ### Added
 
 - A per-phase cycle record of the program operator: `ProgramArgs` gains
@@ -790,7 +805,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...HEAD
+[0.8.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...et-llm-v0.8.0
 [0.7.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...et-llm-v0.7.0
 [0.6.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...et-llm-v0.6.0
 [0.5.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.4.0...et-llm-v0.5.0
