@@ -136,6 +136,15 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   to 4 KB to raise the aggregate rate of 4 and 16 KB streams at full
   occupancy (4 KB streams: 62-87 B/cycle against 55-74). `isa` gains
   `prefetch_va` and `PREFETCH_MAX_LINES`, which the stream probe now uses.
+  Since each prefetch is of 16 lines, a lead `L` keeps between `L` and
+  `L + 1024` bytes requested ahead of the loads. On aifoundry3, in the
+  decode example (median of three runs, interleaved), a lead of 1 KB
+  takes 0.930 of the cycles without prefetch for Q4_K 17920 x 1536 (195.4k
+  against 210.1k), 0.953 for 8960 x 1536, 0.973 for 1536 x 8960, 0.955 for
+  Q6_K 256 x 1536, 0.981 for Q8_0 9728 x 896 and 0.870 for f16 896 x 896,
+  but 1.018 for Q6_K 1536 x 8960 and 1.110 for f16 9728 x 896. A lead of
+  2 KB is slower than one of 1 KB in 8 of the 11 products, and one of 4 KB
+  in 10.
 - **`et-llm-rs`**: `MatvecArgs::prefetch_lead_bytes` and
   `MATVEC_PREFETCH_LINES`; `DecodeLauncher::matvec_prefetch_lead_bytes`
   and `set_matvec_prefetch_lead_bytes`, which set the lead of the
