@@ -1059,8 +1059,8 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// # Execution
 /// Every worker runs the phases in order, passing a device-wide barrier
 /// ([`BARRIER_MAX_SHIRES`]) between consecutive phases, so that each phase
-/// begins once every worker has finished the one before; when `record` is
-/// nonzero a barrier also follows the last phase. A phase that fails on a
+/// begins once every worker has finished the one before; when `record` or
+/// `phase_record` is nonzero a barrier also follows the last phase. A phase that fails on a
 /// worker ends that worker's execution of phases, but the worker still
 /// passes the remaining barriers, so that the others complete; the launch
 /// then fails with the status of the first failure. A barrier that times
@@ -1075,8 +1075,13 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// When `record` is nonzero, worker 0 adds, for each phase, one to the
 /// phase count and the cycles from the start of the phase to its exit from
 /// the barrier that follows to the cycle total of the phase's operator
-/// ([`program_record_offset`]), and writes the record back. The record
-/// accumulates over launches until the host clears it.
+/// ([`program_record_offset`]), and writes the record back. When
+/// `phase_record` is nonzero, worker 0 adds the same count and cycles to
+/// the entry of the phase's index ([`program_phase_record_offset`]), so that
+/// phases of one operator but different arguments (the matrix-vector
+/// products of different shapes) are distinguished, and writes back the
+/// `program_phase_record_bytes(phases)` bytes of that record. Both records
+/// accumulate over launches until the host clears them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
@@ -1091,11 +1096,15 @@ pub struct ProgramArgs {
     /// Device address of the record, [`PROGRAM_RECORD_BYTES`] bytes; zero
     /// for none.
     pub record: u64,
+    /// Device address of the phase record,
+    /// [`program_phase_record_bytes`]`(phases)` bytes, 64-byte aligned;
+    /// zero for none.
+    pub phase_record: u64,
 }
 
-// SAFETY: repr(C), four u32 and one u64 fields, no padding.
+// SAFETY: repr(C), four u32 and two u64 fields, no padding.
 unsafe impl DeviceArgs for ProgramArgs {}
-const _: () = assert!(core::mem::size_of::<ProgramArgs>() == 24);
+const _: () = assert!(core::mem::size_of::<ProgramArgs>() == 32);
 
 /// Byte offset of the phase table within the arguments of a program.
 pub const PROGRAM_TABLE_OFFSET: usize = 64;
@@ -1107,6 +1116,12 @@ pub const PROGRAM_MAX_PHASES: u32 = 2048;
 /// Bytes of the record of a program: a phase count and a cycle total (two
 /// u64) for each operator code, rounded up to whole lines.
 pub const PROGRAM_RECORD_BYTES: u64 = (DECODE_OPERATORS as u64 * 16).div_ceil(64) * 64;
+/// Bytes of the phase record of a program of `phases` phases: a phase count
+/// and a cycle total (two u64) for each phase index, rounded up to whole
+/// lines.
+pub const fn program_phase_record_bytes(phases: u32) -> u64 {
+    (phases as u64 * 16).div_ceil(64) * 64
+}
 
 const _: () = assert!(core::mem::size_of::<ConvertF16Args>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<MatvecArgs>() <= PROGRAM_PHASE_BYTES);
@@ -1146,6 +1161,12 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
 /// operator `operator`; its cycle total is the u64 that follows.
 pub const fn program_record_offset(operator: u32) -> u64 {
     operator as u64 * 16
+}
+
+/// Byte offset, within the phase record of a program, of the phase count
+/// of phase `phase`; its cycle total follows at `+ 8`.
+pub const fn program_phase_record_offset(phase: u32) -> u64 {
+    phase as u64 * 16
 }
 
 // ---------------------------------------------------------------------------
@@ -1649,6 +1670,20 @@ mod tests {
         assert!(u64::from(DECODE_OPERATORS) * 16 <= PROGRAM_RECORD_BYTES);
         assert_eq!(PROGRAM_RECORD_BYTES % 64, 0);
         assert_eq!(program_args_bytes(2), 64 + 256);
+    }
+
+    #[test]
+    fn phase_record_holds_whole_lines_of_entries() {
+        assert_eq!(program_phase_record_offset(0), 0);
+        assert_eq!(program_phase_record_offset(3), 48);
+        assert_eq!(program_phase_record_bytes(1), 64);
+        assert_eq!(program_phase_record_bytes(4), 64);
+        assert_eq!(program_phase_record_bytes(5), 128);
+        assert_eq!(
+            program_phase_record_bytes(PROGRAM_MAX_PHASES),
+            program_phase_record_offset(PROGRAM_MAX_PHASES)
+        );
+        assert_eq!(PROGRAM_RECORD_BYTES % 64, 0);
     }
 
     #[test]

@@ -19,7 +19,10 @@
 //! On all `n_shires` shires it then compares a program of `phases` EVICT
 //! phases, each evicting one line, with as many EVICT launches: the
 //! execution time of the program per phase, the phase cycles recorded by
-//! worker 0, and the execution time and host time of one launch.
+//! worker 0, and the execution time and host time of one launch. The
+//! program is then run again with the phase record, which must hold one
+//! phase in each of its `phases` entries and, in sum, the cycles of the
+//! program record; the report gives the execution time of that run.
 //!
 //! Run on hardware:
 //!   cargo run --release -p et-llm-rs --example barrier_probe -- <decode-rs> [n_shires]
@@ -219,6 +222,34 @@ fn compare_program(
         program_result.timing.execute_dur as f64 / f64::from(phases),
         phase.cycles as f64 / f64::from(phases),
         launch_cycles as f64 / f64::from(LAUNCH_REPETITIONS),
+    );
+
+    // The same program with the phase record: one phase in each entry,
+    // whose cycles, taken from the same timestamps, sum to the operator's.
+    launcher.clear_profile()?;
+    launcher.set_phase_profile(true);
+    let recorded_result = program.run();
+    launcher.set_phase_profile(false);
+    let recorded_result = recorded_result?;
+    let operator_total = launcher.profile()?.phase_total(DecodeOperator::Evict);
+    let entries = launcher.phase_profile()?;
+    let entry_cycles: u64 = entries.iter().map(|entry| entry.cycles).sum();
+    if entries.len() != phases as usize
+        || entries.iter().any(|entry| entry.phases != 1)
+        || entry_cycles != operator_total.cycles
+    {
+        return Err(Error::Protocol(format!(
+            "barrier_probe: the phase record holds {} entries ({} with one phase) of {entry_cycles} \
+             cycles, expected {phases} of one phase and {} cycles",
+            entries.len(),
+            entries.iter().filter(|entry| entry.phases == 1).count(),
+            operator_total.cycles
+        )));
+    }
+    println!(
+        "  {phases:>4} phases  with the phase record: program {:>9} cycles ({:+} cycles), entries pass",
+        recorded_result.timing.execute_dur,
+        recorded_result.timing.execute_dur as i64 - program_result.timing.execute_dur as i64,
     );
     Ok(())
 }

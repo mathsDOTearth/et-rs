@@ -8,6 +8,30 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Added
+
+- A per-phase cycle record of the program operator: `ProgramArgs` gains
+  `phase_record`, the device address of one entry (phase count and cycles,
+  16 bytes) per phase index of the program, to which worker 0 adds the
+  cycles of each phase from its start to its exit from the barrier that
+  follows it. `program_phase_record_bytes` and
+  `program_phase_record_offset` give the size and layout of the record.
+  `ProgramArgs` grows from 24 to 32 bytes, so `decode-rs` and the host
+  must be built from the same version.
+- `DecodeLauncher::set_phase_profile` and `DecodeLauncher::phase_profile`
+  enable the phase record and return its totals; `clear_profile` clears
+  it with the operator record.
+- `MatrixShape` (format, rows and columns of the weights of a
+  matrix-vector product), and `DecodeProgram::matrices`, the shape of each
+  phase that is a matrix-vector product.
+- `Decoder::program`, the program of one step, and
+  `Decoder::set_phase_profile` and `Decoder::phase_profile`, which return
+  the totals of each phase index with its operator and matrix shape
+  (`StepPhaseTotal`).
+- The barrier probe reruns the program with the phase record and checks
+  that it holds one phase per index and that its cycles sum to those of
+  the operator record.
+
 ### Changed
 
 - The decode example times the Q4_K and Q6_K products of the Llama 3.1 8B

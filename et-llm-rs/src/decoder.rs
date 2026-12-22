@@ -23,10 +23,15 @@
 //!
 //! [`Decoder::step`] issues the same operators according to the decoder's
 //! [`DecodeSchedule`]: as one launch each, or as the phases of a single
-//! [`DecodeProgram`](crate::decode::DecodeProgram) per token, which replaces
+//! [`DecodeProgram`] per token, which replaces
 //! some 200 launches of about 100 us by one launch and as many device-wide
 //! barriers. Each `MATVEC` is `MATVEC_F16`, `MATVEC_Q8_0`, `MATVEC_Q4_K`
 //! or `MATVEC_Q6_K`, according to the format of its matrix.
+//!
+//! The programs of every step have the same phases, apart from the two of
+//! the logits, so that the cycles of each phase index
+//! ([`Decoder::phase_profile`]) are those of one operation of the model:
+//! the product of one matrix shape, in one layer.
 //!
 //! The query, key and value matrices of a layer ([`DecoderLayer::query`],
 //! [`key`](DecoderLayer::key) and [`value`](DecoderLayer::value)) need not
@@ -55,8 +60,9 @@ use et_soc1::transport::Transport;
 use et_soc1::{DeviceBuffer, DeviceRegion, Result};
 
 use crate::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, OperatorQueue,
-    RopeAppendBuffers, RopeStyle, check_whole_lines, limit,
+    DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram, DeviceMatrix, HeadShape,
+    LaunchProfile, MatrixShape, OperatorQueue, PhaseTotal, RopeAppendBuffers, RopeStyle,
+    check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -311,12 +317,62 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         self.launcher.profile()
     }
 
-    /// Clears the launch profile.
+    /// Clears the launch profile and the phase record.
     ///
     /// # Errors
     /// As [`DecodeLauncher::clear_profile`].
     pub fn clear_profile(&self) -> Result<()> {
         self.launcher.clear_profile()
+    }
+
+    /// Sets whether the programs of later steps add the cycles of each phase
+    /// to the phase record; see [`DecodeLauncher::set_phase_profile`].
+    pub fn set_phase_profile(&self, enabled: bool) {
+        self.launcher.set_phase_profile(enabled);
+    }
+
+    /// The phases and cycles of each phase index of the programs of the
+    /// steps run with the phase record ([`set_phase_profile`]), with the
+    /// operator and matrix of that phase in the program of a step with
+    /// logits; empty when no such program has run. Entries beyond the
+    /// phases of that program (from programs not built by the decoder) are
+    /// omitted.
+    ///
+    /// [`set_phase_profile`]: Self::set_phase_profile
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::phase_profile`] and [`program`](Self::program).
+    pub fn phase_profile(&self) -> Result<Vec<StepPhaseTotal>> {
+        let totals = self.launcher.phase_profile()?;
+        if totals.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The phases of a step do not depend on its position.
+        let program = self.program(0, true)?;
+        Ok(totals
+            .into_iter()
+            .zip(program.operators().iter().zip(program.matrices()))
+            .enumerate()
+            .map(|(phase, (total, (&operator, &matrix)))| StepPhaseTotal {
+                phase: phase as u32,
+                operator,
+                matrix,
+                total,
+            })
+            .collect())
+    }
+
+    /// The program of the step at `position` ([`step`](Self::step) with
+    /// [`DecodeSchedule::Program`]), built but not run.
+    ///
+    /// # Errors
+    /// As [`layers`](Self::layers) and [`logits`](Self::logits), before
+    /// launch; [`et_soc1::Error::Limit`] when the step exceeds
+    /// [`crate::abi::PROGRAM_MAX_PHASES`] phases.
+    pub fn program(&self, position: u32, logits: bool) -> Result<DecodeProgram<'_, 'a, Tr>> {
+        let mut program = self.launcher.program();
+        self.issue_step(&mut program, position, logits)?;
+        Ok(program)
     }
 
     /// Runs every layer on the residual stream for the token at `position`,
@@ -334,11 +390,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                 let mut queue = &self.launcher;
                 self.issue_step(&mut queue, position, logits)
             }
-            DecodeSchedule::Program => {
-                let mut program = self.launcher.program();
-                self.issue_step(&mut program, position, logits)?;
-                program.run().map(drop)
-            }
+            DecodeSchedule::Program => self.program(position, logits)?.run().map(drop),
         }
     }
 
@@ -534,6 +586,21 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         )?;
         Ok(())
     }
+}
+
+/// The phases and cycles of one phase index of the decoding programs
+/// ([`Decoder::phase_profile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepPhaseTotal {
+    /// Index of the phase within the program of a step.
+    pub phase: u32,
+    /// Operator of the phase.
+    pub operator: DecodeOperator,
+    /// Matrix of the phase when a matrix-vector product.
+    pub matrix: Option<MatrixShape>,
+    /// Phases run and their cycles, each including the barrier that
+    /// follows it.
+    pub total: PhaseTotal,
 }
 
 /// One matrix-vector product of the QKV projection of a layer: `rows`

@@ -100,10 +100,11 @@ use crate::abi::{
     Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_chunks,
     decode_attention_pairs_per_shire, decode_attention_workspace_bytes, f16_matrix_bytes,
     f16_matrix_word_index, kv_cache_bytes, matvec_splits, matvec_workspace_bytes,
-    program_args_bytes, program_phase_allowed, program_record_offset, q4_k_chunk_word_offset,
-    q4_k_matrix_bytes, q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes,
-    q6_k_quant_word_offset, q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset,
-    q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
+    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
+    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -694,6 +695,24 @@ impl DeviceMatrix {
             address: self.address + offset,
             ..self
         }
+    }
+}
+
+/// Format and dimensions of the matrix of a matrix-vector product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MatrixShape {
+    /// Format of the weights.
+    pub format: MatrixFormat,
+    /// Rows (output elements).
+    pub rows: u32,
+    /// Columns (input elements).
+    pub cols: u32,
+}
+
+impl MatrixShape {
+    /// Bytes of the packed weights ([`MatrixFormat::matrix_bytes`]).
+    pub const fn bytes(self) -> u64 {
+        self.format.matrix_bytes(self.rows, self.cols)
     }
 }
 
@@ -1922,7 +1941,10 @@ impl LaunchProfile {
 /// [`LaunchProfile`] ([`profile`](Self::profile)).
 ///
 /// For programs ([`program`](Self::program)) it also allocates a program
-/// record ([`PROGRAM_RECORD_BYTES`]), which it evicts and zeroes once.
+/// record ([`PROGRAM_RECORD_BYTES`]) and a phase record of
+/// [`PROGRAM_MAX_PHASES`] entries ([`program_phase_record_bytes`]), which it
+/// evicts and zeroes once; the phase record is passed to programs only when
+/// requested ([`set_phase_profile`](Self::set_phase_profile)).
 pub struct DecodeLauncher<'a, Tr: Transport> {
     dev: &'a Device<Tr>,
     kernel: &'a LoadedKernel,
@@ -1935,8 +1957,12 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     attention_split_policy: Cell<AttentionSplitPolicy>,
     attention_prefetch_lead_bytes: Cell<u32>,
     profile: Cell<LaunchProfile>,
-    /// The program record.
+    /// The program record, followed by the phase record.
     program_record: DeviceRegion,
+    /// Whether programs add to the phase record.
+    phase_profile: Cell<bool>,
+    /// The largest phase count of the programs run with the phase record.
+    phase_profile_phases: Cell<u32>,
 }
 
 impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
@@ -1974,7 +2000,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         // The record must read zero at its first use. Lines left at these
         // addresses by an earlier process are evicted first, so that none is
         // written back over the zeroes or read in their place.
-        let program_record = dev.alloc(PROGRAM_RECORD_BYTES)?;
+        let program_record =
+            dev.alloc(PROGRAM_RECORD_BYTES + program_phase_record_bytes(PROGRAM_MAX_PHASES))?;
         dev.launch_spmd(
             kernel,
             shire_mask,
@@ -1994,6 +2021,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             attention_prefetch_lead_bytes: Cell::new(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
+            phase_profile: Cell::new(false),
+            phase_profile_phases: Cell::new(0),
         })
     }
 
@@ -2028,24 +2057,68 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         Ok(profile)
     }
 
-    /// Clears the launch profile and the program record.
+    /// Clears the launch profile, the program record and the phase record.
     ///
     /// # Errors
-    /// Transport errors zeroing the program record.
+    /// Transport errors zeroing the records.
     pub fn clear_profile(&self) -> Result<()> {
         self.profile.set(LaunchProfile::default());
-        self.dev.fill(
-            DeviceRegion {
-                addr: self.record_address(),
-                size: PROGRAM_RECORD_BYTES,
-            },
-            0,
-        )
+        self.phase_profile_phases.set(0);
+        self.dev.fill(self.program_record, 0)
+    }
+
+    /// Whether programs add the cycles of each phase to the phase record
+    /// ([`phase_profile`](Self::phase_profile)); false by default.
+    pub fn phase_profile_enabled(&self) -> bool {
+        self.phase_profile.get()
+    }
+
+    /// Sets whether later programs add the cycles of each phase to the
+    /// phase record. Worker 0 then also invalidates and writes back
+    /// [`program_phase_record_bytes`]`(phases)` bytes per launch.
+    pub fn set_phase_profile(&self, enabled: bool) {
+        self.phase_profile.set(enabled);
+    }
+
+    /// The phases and cycles of each phase index of the programs run with
+    /// the phase record since the launcher was created or its profile was
+    /// last cleared, up to the largest phase count of those programs. Entry
+    /// `p` totals phase `p` of every such program, so that it describes one
+    /// operation when the programs are built alike (as the decoding steps of
+    /// [`crate::decoder::Decoder`] are); programs of fewer phases contribute
+    /// to the leading entries alone.
+    ///
+    /// # Errors
+    /// Transport errors reading the phase record from the device.
+    pub fn phase_profile(&self) -> Result<Vec<PhaseTotal>> {
+        let phases = self.phase_profile_phases.get();
+        if phases == 0 {
+            return Ok(Vec::new());
+        }
+        let words = self.dev.download_slice::<u64>(
+            self.phase_record_address(),
+            program_phase_record_bytes(phases) as usize / 8,
+        )?;
+        Ok((0..phases)
+            .map(|phase| {
+                let word = program_phase_record_offset(phase) as usize / 8;
+                PhaseTotal {
+                    phases: words[word],
+                    cycles: words[word + 1],
+                }
+            })
+            .collect())
     }
 
     /// Device address of the program record.
     fn record_address(&self) -> u64 {
         self.program_record.addr
+    }
+
+    /// Device address of the phase record, which follows the program
+    /// record.
+    fn phase_record_address(&self) -> u64 {
+        self.program_record.addr + PROGRAM_RECORD_BYTES
     }
 
     /// The column split of subsequent matrix-vector products.
@@ -2137,6 +2210,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             launcher: self,
             phases: Vec::new(),
             operators: Vec::new(),
+            matrices: Vec::new(),
         }
     }
 
@@ -2146,17 +2220,29 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             return Err(limit("a program without phases".to_owned()));
         }
         check_barrier_shires(self.n_shires)?;
+        let phases = program.phases.len() as u32;
+        let phase_profile = self.phase_profile.get();
         let header = ProgramArgs {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: self.n_shires,
-            phases: program.phases.len() as u32,
+            phases,
             reserved: 0,
             record: self.record_address(),
+            phase_record: if phase_profile {
+                self.phase_record_address()
+            } else {
+                0
+            },
         };
-        self.launch_bytes(
+        let result = self.launch_bytes(
             DecodeOperator::Program,
             program_args(&header, &program.phases),
-        )
+        )?;
+        if phase_profile {
+            self.phase_profile_phases
+                .set(self.phase_profile_phases.get().max(phases));
+        }
+        Ok(result)
     }
 
     /// [`DECODE_OPERATOR_BARRIER_PROBE`] with a fresh epoch; see
@@ -2443,6 +2529,7 @@ pub struct DecodeProgram<'l, 'a, Tr: Transport> {
     launcher: &'l DecodeLauncher<'a, Tr>,
     phases: Vec<[u8; PROGRAM_PHASE_BYTES]>,
     operators: Vec<DecodeOperator>,
+    matrices: Vec<Option<MatrixShape>>,
 }
 
 impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
@@ -2461,10 +2548,17 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         &self.operators
     }
 
+    /// The matrix of each phase, in order: that of a matrix-vector product,
+    /// `None` for the other operators.
+    pub fn matrices(&self) -> &[Option<MatrixShape>] {
+        &self.matrices
+    }
+
     /// Removes every phase.
     pub fn clear(&mut self) {
         self.phases.clear();
         self.operators.clear();
+        self.matrices.clear();
     }
 
     /// Launches the program and waits for its completion.
@@ -2477,8 +2571,14 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.launcher.run_program(self)
     }
 
-    /// Appends `args` as the next phase.
-    fn push<A: DeviceArgs>(&mut self, operator: DecodeOperator, args: &A) -> Result<()> {
+    /// Appends `args` as the next phase, of matrix `matrix` if a
+    /// matrix-vector product.
+    fn push<A: DeviceArgs>(
+        &mut self,
+        operator: DecodeOperator,
+        args: &A,
+        matrix: Option<MatrixShape>,
+    ) -> Result<()> {
         if self.phases.len() >= PROGRAM_MAX_PHASES as usize {
             return Err(limit(format!(
                 "a program holds at most {PROGRAM_MAX_PHASES} phases"
@@ -2491,6 +2591,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         phase[..bytes.len()].copy_from_slice(bytes);
         self.phases.push(phase);
         self.operators.push(operator);
+        self.matrices.push(matrix);
         Ok(())
     }
 
@@ -2507,7 +2608,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         words: u32,
     ) -> Result<()> {
         let args = convert_f16_args(self.launcher.n_shires, input, direct, low, high, words)?;
-        self.push(DecodeOperator::ConvertF16, &args)
+        self.push(DecodeOperator::ConvertF16, &args, None)
     }
 
     /// Appends the matrix-vector product of `weights`' format; see
@@ -2528,7 +2629,12 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         let args = self
             .launcher
             .split_product_args(weights, input, addend, output, rows, cols)?;
-        self.push(weights.format.operator(), &args)
+        let matrix = MatrixShape {
+            format: weights.format,
+            rows,
+            cols,
+        };
+        self.push(weights.format.operator(), &args, Some(matrix))
     }
 
     /// Appends [`DECODE_OPERATOR_MATVEC_F16`] of the f16 matrix at
@@ -2595,7 +2701,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             epsilon,
         )?;
         let args = self.launcher.rms_norm_launch_args(args)?;
-        self.push(DecodeOperator::RmsNorm, &args)
+        self.push(DecodeOperator::RmsNorm, &args, None)
     }
 
     /// Appends [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
@@ -2618,7 +2724,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             buffers,
             position,
         )?;
-        self.push(DecodeOperator::RopeAppend, &args)
+        self.push(DecodeOperator::RopeAppend, &args, None)
     }
 
     /// Appends [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
@@ -2627,7 +2733,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     /// As [`swiglu_args`]; [`Error::Limit`] when the program is full.
     pub fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
         let args = swiglu_args(self.launcher.n_shires, gate_up, output, length)?;
-        self.push(DecodeOperator::Swiglu, &args)
+        self.push(DecodeOperator::Swiglu, &args, None)
     }
 
     /// Appends [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
@@ -2647,7 +2753,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     ) -> Result<()> {
         let args = decode_attention_args(self.launcher.n_shires, shape, positions, scale, buffers)?;
         let args = self.launcher.attention_launch_args(args)?;
-        self.push(DecodeOperator::Attention, &args)
+        self.push(DecodeOperator::Attention, &args, None)
     }
 
     /// Appends [`DECODE_OPERATOR_EVICT`]; see [`evict_args`].
@@ -2656,7 +2762,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     /// As [`evict_args`]; [`Error::Limit`] when the program is full.
     pub fn evict(&mut self, address: u64, bytes: u64) -> Result<()> {
         let args = evict_args(self.launcher.n_shires, address, bytes)?;
-        self.push(DecodeOperator::Evict, &args)
+        self.push(DecodeOperator::Evict, &args, None)
     }
 }
 
@@ -2851,6 +2957,7 @@ mod tests {
             phases: 2,
             reserved: 0,
             record: BASE,
+            phase_record: BASE + 0x40000,
         };
         let header_bytes = header.as_bytes().len();
         let swiglu = swiglu_args(2, BASE + 0x10000, BASE + 0x20000, 32).unwrap();

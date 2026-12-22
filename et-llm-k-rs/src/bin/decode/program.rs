@@ -17,7 +17,8 @@ use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::timestamp;
 use et_llm::abi::{
     DecodeHeader, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, program_phase_allowed, program_record_offset,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset,
 };
 
 use crate::barrier::{Barrier, barrier_arguments_valid};
@@ -46,6 +47,7 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         || args.phases == 0
         || args.phases > PROGRAM_MAX_PHASES
         || (args.record != 0 && !line_aligned(args.record))
+        || (args.phase_record != 0 && !line_aligned(args.phase_record))
     {
         return STATUS_BAD_ARGUMENTS;
     }
@@ -57,12 +59,25 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         }
     }
 
-    let recording = args.record != 0 && worker.index == 0;
+    // Worker 0 times the phases when either record is requested; the
+    // barrier after the last phase then closes the last phase's timing.
+    let timed = args.record != 0 || args.phase_record != 0;
+    let recording = timed && worker.index == 0;
     let record = args.record as usize;
+    let phase_record = args.phase_record as usize;
+    let phase_record_bytes = program_phase_record_bytes(args.phases) as usize;
     if recording {
-        // SAFETY: the host allocated PROGRAM_RECORD_BYTES at the record,
-        // which only worker 0 accesses.
-        unsafe { cache_invalidate(record, PROGRAM_RECORD_BYTES as usize) };
+        // SAFETY: the host allocated PROGRAM_RECORD_BYTES at the record and
+        // program_phase_record_bytes(phases) at the phase record, which
+        // only worker 0 accesses.
+        unsafe {
+            if record != 0 {
+                cache_invalidate(record, PROGRAM_RECORD_BYTES as usize);
+            }
+            if phase_record != 0 {
+                cache_invalidate(phase_record, phase_record_bytes);
+            }
+        }
     }
     let mut barrier = Barrier::new(args.n_shires, worker);
     let mut status = 0;
@@ -79,9 +94,9 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
                 status = phase_status;
             }
         }
-        // A barrier separates consecutive phases; when recording, one also
+        // A barrier separates consecutive phases; when timing, one also
         // closes the last phase, so that its cycles span every worker.
-        if phase + 1 < args.phases || args.record != 0 {
+        if phase + 1 < args.phases || timed {
             // SAFETY: every worker passes the same number of barriers,
             // failed phases included, and no phase operator uses the FLB or
             // credit counters other than through barrier::wait_shire, which
@@ -94,20 +109,51 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         }
         if recording {
             let cycles = timestamp().saturating_sub(start);
-            let entry = record + program_record_offset(operator) as usize;
-            // SAFETY: the entry lies within the record (operator codes are
-            // below DECODE_OPERATORS), which only worker 0 accesses.
-            unsafe {
-                let count = entry as *mut u64;
-                let total = (entry + 8) as *mut u64;
-                write_volatile(count, read_volatile(count) + 1);
-                write_volatile(total, read_volatile(total) + cycles);
+            if record != 0 {
+                // SAFETY: the entry lies within the record (operator codes
+                // are below DECODE_OPERATORS), which only worker 0 accesses.
+                unsafe {
+                    add_to_entry(record + program_record_offset(operator) as usize, cycles);
+                }
+            }
+            if phase_record != 0 {
+                // SAFETY: the entry lies within the phase record (phase is
+                // below phases), which only worker 0 accesses.
+                unsafe {
+                    add_to_entry(
+                        phase_record + program_phase_record_offset(phase) as usize,
+                        cycles,
+                    );
+                }
             }
         }
     }
     if recording {
         // SAFETY: as for the invalidation above.
-        unsafe { cache_writeback(record, PROGRAM_RECORD_BYTES as usize) };
+        unsafe {
+            if record != 0 {
+                cache_writeback(record, PROGRAM_RECORD_BYTES as usize);
+            }
+            if phase_record != 0 {
+                cache_writeback(phase_record, phase_record_bytes);
+            }
+        }
     }
     status
+}
+
+/// Adds one to the count at `entry` and `cycles` to the total that follows
+/// it.
+///
+/// # Safety
+/// `entry` must address two u64 of a record that only the calling worker
+/// accesses.
+unsafe fn add_to_entry(entry: usize, cycles: u64) {
+    let count = entry as *mut u64;
+    let total = (entry + 8) as *mut u64;
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        write_volatile(count, read_volatile(count) + 1);
+        write_volatile(total, read_volatile(total) + cycles);
+    }
 }
