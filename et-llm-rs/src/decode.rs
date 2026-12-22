@@ -1143,6 +1143,16 @@ pub const MATVEC_SATURATION_GROUPS: u32 = 512;
 /// up to this bound.
 pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 
+/// Initial L2 prefetch lead of the caches in the attentions of a
+/// [`DecodeLauncher`], in bytes (see
+/// [`DecodeAttentionArgs::prefetch_lead_bytes`]). On aifoundry3, in the
+/// `decode` example, a lead of 512 bytes takes 0.69 to 0.87 of the cycles
+/// without prefetch over shapes of 0.5B- and 1.5B-parameter models at 32
+/// to 1000 positions, with leads of 1 and 2 KB within 0.02 of it; with
+/// Qwen2.5 1.5B it reduces the attention phases of a token from 1.56M to
+/// 0.82M cycles.
+pub const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
+
 /// Columns of each split of a `rows x cols` f16 matrix-vector product on
 /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for an
 /// unsplit product. [`MatrixFormat::split_columns`] applies the same policy
@@ -1981,7 +1991,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
-            attention_prefetch_lead_bytes: Cell::new(0),
+            attention_prefetch_lead_bytes: Cell::new(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
         })
@@ -2370,8 +2380,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
 
     /// The L2 prefetch lead of the caches in subsequent attentions, by
     /// [`attention`](Self::attention) or in a program, in bytes (see
-    /// [`DecodeAttentionArgs::prefetch_lead_bytes`]); zero, the initial
-    /// value, for none.
+    /// [`DecodeAttentionArgs::prefetch_lead_bytes`]); initially
+    /// [`DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES`], zero for none.
     pub fn attention_prefetch_lead_bytes(&self) -> u32 {
         self.attention_prefetch_lead_bytes.get()
     }

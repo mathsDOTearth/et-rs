@@ -177,11 +177,13 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   with Qwen2.5 1.5B Q4_K_M and the haiku prompt, leads of 256 to 1024
   bytes reduce the attention phases from 1.56M to 0.82M cycles per token
   and the token from 12.46M to 11.71M cycles (0.940: 45.9 tokens/s against
-  43.0); 2048 bytes 11.72M. The launcher's default remains zero.
+  43.0); 2048 bytes 11.72M.
 - **`et-llm-rs`**: `DecodeAttentionArgs::prefetch_lead_bytes`;
   `DecodeLauncher::attention_prefetch_lead_bytes` and
   `set_attention_prefetch_lead_bytes`, which set the lead of the
-  launcher's attentions (launched or in programs), zero by default.
+  launcher's attentions (launched or in programs), initially
+  `DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES` (512); zero disables the
+  prefetch.
 - **`et-llm-rs`**: an attention prefetch comparison in the `decode`
   example: shapes of the 0.5B- and 1.5B-parameter models at 32 to 37 and
   at 1000 positions, and 32:8 d 128 at 100, under the launcher's split

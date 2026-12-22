@@ -51,7 +51,7 @@
 //!   cache positions holding NaN; each with the positions divided into
 //!   chunks by the launcher's policy and unsplit, and some with chosen
 //!   chunks of several blocks, a shorter last chunk, and fewer chunks than
-//!   output lines;
+//!   output lines, under the launcher's default prefetch lead;
 //! - the L2 prefetch of the key/value cache in attention: shapes of the
 //!   0.5B- and 1.5B-parameter models at short and long contexts, and one of
 //!   8 key/value heads, under the launcher's policy without prefetch and
@@ -1801,7 +1801,8 @@ fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) 
 const ATTENTION_PREFETCH_LEADS: [u32; 4] = [0, 512, 1024, 2048];
 
 /// The attention of [`attention_case`] under the launcher's split policy
-/// with each of [`ATTENTION_PREFETCH_LEADS`], [`PREFETCH_REPEATS`] times,
+/// with each of [`ATTENTION_PREFETCH_LEADS`], [`PREFETCH_REPEATS`] times
+/// (the launcher's lead restored after each run),
 /// the output refilled with NaN before every run (each item invalidates
 /// its keys and values, so every run reads them from memory); each run is
 /// checked, and the minimum, median and maximum cycle counts of each lead
@@ -1821,6 +1822,7 @@ fn attention_prefetch_case(
     let output = bench.nan_buffer(elements)?;
     let unwritten = vec![f32::NAN; elements];
     let read_bytes = attention_read_bytes(shape, positions);
+    let initial_lead = bench.launcher.attention_prefetch_lead_bytes();
 
     let mut check = Check::new(&name);
     let mut cycles = vec![Vec::with_capacity(PREFETCH_REPEATS); ATTENTION_PREFETCH_LEADS.len()];
@@ -1829,7 +1831,9 @@ fn attention_prefetch_case(
             bench.dev.write_buffer(&output, &unwritten)?;
             bench.launcher.set_attention_prefetch_lead_bytes(lead);
             let result = operands.attend(bench, shape, positions, output.addr());
-            bench.launcher.set_attention_prefetch_lead_bytes(0);
+            bench
+                .launcher
+                .set_attention_prefetch_lead_bytes(initial_lead);
             let result = result?;
             let device = bench.dev.download(&output)?;
             check.absorb(operands.check(
