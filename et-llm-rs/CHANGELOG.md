@@ -106,7 +106,14 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   ahead, two lines per block of four columns to L1 or 16 lines per 1 KB to
   L2 or L3, one or two streams per Minion. The tensor error status is
   recorded in these modes, since a prefetch of uncacheable or unreadable
-  memory sets its bit 7.
+  memory sets its bit 7. On aifoundry3 (32 shires, 64 KB per stream) one
+  stream reads 0.65-0.71 B/cycle with L2 prefetch (lead 1 KB) against
+  0.29-0.31 for the matrix-vector loop, 0.40-0.45 with L3 and 0.34-0.39
+  with L1 (lead 256 bytes); no tensor error was recorded. The aggregate
+  peaks at 103.3 B/cycle with 256 streams (two per Minion on 128 Minions)
+  against 97.3 for the matrix-vector loop with 1024, but with 1024 or more
+  streams L2 prefetch lowers it to 46-94 B/cycle, with very unequal
+  stream durations.
 - **`et-llm-rs`**: `STREAM_PROBE_MATVEC_PREFETCH_L1`,
   `STREAM_PROBE_MATVEC_PREFETCH_L2`, `STREAM_PROBE_MATVEC_PREFETCH_L3`,
   `STREAM_PROBE_PREFETCH_L1_LINES`, `STREAM_PROBE_PREFETCH_LINES` and
