@@ -31,9 +31,24 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - The barrier probe reruns the program with the phase record and checks
   that it holds one phase per index and that its cycles sum to those of
   the operator record.
+- `MatvecSplitPolicy::LastRound(columns)`: the row groups of the full
+  rounds whole, as under `Auto`, and those of the last, partial round in
+  splits of `columns`, whether or not their items fit in one round (28672
+  x 4096 in 4 splits of 1024 columns: one whole row group and three
+  quarters per worker on 32 shires). `MatvecSplitPolicy::split` gives the
+  whole row groups and split width of any policy.
+- Split policies per shape: `DecodeLauncher::set_matvec_split_override`,
+  `matvec_split_overrides` and `matvec_split_policy_of`. An override
+  applies to the products of its shape in every format, in launches and in
+  the programs built after it is set.
 
 ### Changed
 
+- `DecodeLauncher::matvec_whole_groups` takes the columns as well as the
+  rows, since the policy may depend on the shape.
+- The decode example checks `LastRound` products (Q4_K and Q6_K, 28672 x
+  1024 in 4 splits of 256 columns) and times 28672 x 4096 with
+  `LastRound(1024)` beside the swept widths.
 - The decode example times the Q4_K and Q6_K products of the Llama 3.1 8B
   shapes (4096 x 4096, 1024 x 4096, 28672 x 4096 and 4096 x 14336) in both
   formats, in split-width sweeps and in the prefetch comparison, so that

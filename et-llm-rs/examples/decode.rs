@@ -269,7 +269,7 @@ fn main() -> Result<()> {
     let mut outcomes = vec![convert_probe(&bench)?];
 
     use MatrixFormat::{F16, Q4_K, Q6_K, Q8_0};
-    use MatvecSplitPolicy::{Auto, Columns, Unsplit};
+    use MatvecSplitPolicy::{Auto, Columns, LastRound, Unsplit};
     for (name, format, rows, cols, addend, policy) in [
         ("matvec 48 x 32", F16, 48, 32, Addend::None, Auto),
         (
@@ -418,6 +418,13 @@ fn main() -> Result<()> {
                 Addend::InPlace,
                 Columns(256),
             ),
+            (
+                "matvec 28672 x 1024, last round in 4 splits, in place",
+                28672,
+                1024,
+                Addend::InPlace,
+                LastRound(256),
+            ),
         ] {
             outcomes.push(matvec_case(
                 &bench, name, format, rows, cols, addend, policy,
@@ -462,6 +469,18 @@ fn main() -> Result<()> {
                 )?);
             }
         }
+        // The gate/up projection of the 8B-parameter model with the 768 row
+        // groups of its last round in 4 splits of 1024 columns: one whole
+        // row group and three quarters per worker.
+        outcomes.push(matvec_case(
+            &bench,
+            "matvec 28672 x 4096 sweep, last round",
+            format,
+            28672,
+            4096,
+            Addend::InPlace,
+            LastRound(1024),
+        )?);
     }
     // Split-width sweeps over the products of a 0.5B-parameter model; the
     // Q8_0 widths are multiples of 32.
@@ -1123,7 +1142,7 @@ fn matvec_case(
     bench.launcher.set_matvec_split_policy(policy);
     let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
     let splits = matvec_splits(cols, split_columns);
-    let whole_groups = bench.launcher.matvec_whole_groups(rows);
+    let whole_groups = bench.launcher.matvec_whole_groups(rows, cols);
     let split_groups = rows / 16 - whole_groups;
     let split = match (splits, whole_groups) {
         (1, _) => "unsplit".to_string(),

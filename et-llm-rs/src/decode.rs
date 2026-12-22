@@ -82,7 +82,7 @@ use et_abi::{CACHE_LINE, DeviceArgs};
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, Error, LaunchOptions, LaunchResult, LoadedKernel, Result};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use et_abi::MINIONS_PER_SHIRE;
 
@@ -1278,6 +1278,38 @@ pub enum MatvecSplitPolicy {
     /// [`Q8_0_BLOCK_COLUMNS`] for Q8_0 and 256 for Q4_K and Q6_K); products
     /// of no more columns are unsplit.
     Columns(u32),
+    /// The row groups of the full rounds whole ([`matvec_whole_groups`]),
+    /// as under [`Auto`](Self::Auto), and those of the last, partial round
+    /// in splits of this many columns (a multiple as for
+    /// [`Columns`](Self::Columns)), whether or not their items fit in one
+    /// round; a product with no partial round, or of no more columns, is
+    /// unsplit. The items must fit the launcher's workspace, at most
+    /// [`MATVEC_SPLIT_ITEMS_PER_WORKER`] split items per worker. With `W`
+    /// workers and `G` row groups, splits of `S` columns divide the row
+    /// groups evenly when `(G mod W) (cols / S)` is a multiple of `W`: for
+    /// 28672 x 4096 on 32 shires, 1024 whole row groups and 768 in 4
+    /// splits of 1024 columns give each worker one whole row group and
+    /// three quarters.
+    LastRound(u32),
+}
+
+impl MatvecSplitPolicy {
+    /// The whole row groups and the columns of each split that the policy
+    /// gives a `rows x cols` product in `format` on `n_shires` shires, as
+    /// [`DecodeLauncher::matvec_whole_groups`] and
+    /// [`DecodeLauncher::matvec_split_columns`] report them; the whole row
+    /// groups do not depend on `format`.
+    pub fn split(self, format: MatrixFormat, rows: u32, cols: u32, n_shires: u32) -> (u32, u32) {
+        match self {
+            Self::Auto => (
+                matvec_whole_groups(rows, n_shires),
+                format.split_columns(rows, cols, n_shires),
+            ),
+            Self::Unsplit => (0, cols),
+            Self::Columns(columns) => (0, columns.min(cols)),
+            Self::LastRound(columns) => (matvec_whole_groups(rows, n_shires), columns.min(cols)),
+        }
+    }
 }
 
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`] for one vector of `length`
@@ -1951,6 +1983,9 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     n_shires: u32,
     matvec_workspace: DeviceRegion,
     matvec_split_policy: Cell<MatvecSplitPolicy>,
+    /// Policies of particular shapes, `(rows, cols, policy)`, taking
+    /// precedence over `matvec_split_policy`.
+    matvec_split_overrides: RefCell<Vec<(u32, u32, MatvecSplitPolicy)>>,
     matvec_prefetch_lead_bytes: Cell<u32>,
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
@@ -2014,6 +2049,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             n_shires,
             matvec_workspace,
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
+            matvec_split_overrides: RefCell::new(Vec::new()),
             matvec_prefetch_lead_bytes: Cell::new(0),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
@@ -2121,14 +2157,50 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.program_record.addr + PROGRAM_RECORD_BYTES
     }
 
-    /// The column split of subsequent matrix-vector products.
+    /// The column split of subsequent matrix-vector products whose shape
+    /// has no override ([`set_matvec_split_override`](Self::set_matvec_split_override)).
     pub fn matvec_split_policy(&self) -> MatvecSplitPolicy {
         self.matvec_split_policy.get()
     }
 
-    /// Sets the column split of subsequent matrix-vector products.
+    /// Sets the column split of subsequent matrix-vector products whose
+    /// shape has no override.
     pub fn set_matvec_split_policy(&self, policy: MatvecSplitPolicy) {
         self.matvec_split_policy.set(policy);
+    }
+
+    /// Sets the column split of subsequent `rows x cols` matrix-vector
+    /// products, in every format, in place of
+    /// [`matvec_split_policy`](Self::matvec_split_policy); `None` removes
+    /// the override. Programs take their splits when they are built.
+    pub fn set_matvec_split_override(
+        &self,
+        rows: u32,
+        cols: u32,
+        policy: Option<MatvecSplitPolicy>,
+    ) {
+        let mut overrides = self.matvec_split_overrides.borrow_mut();
+        overrides.retain(|&(r, c, _)| (r, c) != (rows, cols));
+        if let Some(policy) = policy {
+            overrides.push((rows, cols, policy));
+        }
+    }
+
+    /// The overrides of [`set_matvec_split_override`](Self::set_matvec_split_override),
+    /// as `(rows, cols, policy)` in the order set.
+    pub fn matvec_split_overrides(&self) -> Vec<(u32, u32, MatvecSplitPolicy)> {
+        self.matvec_split_overrides.borrow().clone()
+    }
+
+    /// The column split of subsequent `rows x cols` products: the override
+    /// of the shape, if any, otherwise
+    /// [`matvec_split_policy`](Self::matvec_split_policy).
+    pub fn matvec_split_policy_of(&self, rows: u32, cols: u32) -> MatvecSplitPolicy {
+        self.matvec_split_overrides
+            .borrow()
+            .iter()
+            .find(|&&(r, c, _)| (r, c) == (rows, cols))
+            .map_or(self.matvec_split_policy.get(), |&(_, _, policy)| policy)
     }
 
     /// The L2 prefetch lead of subsequent matrix-vector products, in bytes
@@ -2145,23 +2217,22 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     }
 
     /// Columns of each split of a `rows x cols` product in `format` under
-    /// the current policy; `cols` when the product is unsplit.
+    /// its policy ([`matvec_split_policy_of`](Self::matvec_split_policy_of));
+    /// `cols` when the product is unsplit.
     pub fn matvec_split_columns(&self, format: MatrixFormat, rows: u32, cols: u32) -> u32 {
-        match self.matvec_split_policy.get() {
-            MatvecSplitPolicy::Auto => format.split_columns(rows, cols, self.n_shires),
-            MatvecSplitPolicy::Unsplit => cols,
-            MatvecSplitPolicy::Columns(columns) => columns.min(cols),
-        }
+        self.matvec_split_policy_of(rows, cols)
+            .split(format, rows, cols, self.n_shires)
+            .1
     }
 
-    /// Row groups of a split `rows`-row product computed whole under the
-    /// current policy: [`matvec_whole_groups`] under
-    /// [`MatvecSplitPolicy::Auto`], otherwise zero (every row group split).
-    pub fn matvec_whole_groups(&self, rows: u32) -> u32 {
-        match self.matvec_split_policy.get() {
-            MatvecSplitPolicy::Auto => matvec_whole_groups(rows, self.n_shires),
-            MatvecSplitPolicy::Unsplit | MatvecSplitPolicy::Columns(_) => 0,
-        }
+    /// Row groups of a split `rows x cols` product computed whole under its
+    /// policy: [`matvec_whole_groups`] under [`MatvecSplitPolicy::Auto`]
+    /// and [`MatvecSplitPolicy::LastRound`], otherwise zero (every row
+    /// group split).
+    pub fn matvec_whole_groups(&self, rows: u32, cols: u32) -> u32 {
+        self.matvec_split_policy_of(rows, cols)
+            .split(MatrixFormat::F16, rows, cols, self.n_shires)
+            .0
     }
 
     fn launch<A: DeviceArgs>(&self, operator: DecodeOperator, args: &A) -> Result<LaunchResult> {
@@ -2196,7 +2267,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             ..matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?
         };
         let split = MatvecSplit {
-            whole_groups: self.matvec_whole_groups(rows),
+            whole_groups: self.matvec_whole_groups(rows, cols),
             columns: self.matvec_split_columns(weights.format, rows, cols),
             epoch: next_launch_epoch(),
             workspace: self.matvec_workspace,
@@ -3710,6 +3781,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn last_round_policy_splits_only_the_partial_round() {
+        use MatvecSplitPolicy::{Auto, Columns, LastRound, Unsplit};
+        let q4_k = MatrixFormat::Q4_K;
+        // 28672 x 4096: Auto leaves the 768 row groups of the last round
+        // unsplit, so the product is unsplit; LastRound(1024) splits them in
+        // four, 3072 items, three per worker, within the workspace.
+        assert_eq!(Auto.split(q4_k, 28_672, 4096, 32), (1024, 4096));
+        assert_eq!(LastRound(1024).split(q4_k, 28_672, 4096, 32), (1024, 1024));
+        let split_items = (28_672 / 16 - 1024) * matvec_splits(4096, 1024);
+        assert_eq!(split_items, 3 * 1024);
+        assert!(split_items <= 32 * MINIONS_PER_SHIRE * MATVEC_SPLIT_ITEMS_PER_WORKER);
+        assert_eq!(Columns(1024).split(q4_k, 28_672, 4096, 32), (0, 1024));
+        assert_eq!(Unsplit.split(q4_k, 28_672, 4096, 32), (0, 4096));
+        // Wider than the product, or with no partial round: unsplit.
+        assert_eq!(LastRound(8192).split(q4_k, 28_672, 4096, 32), (1024, 4096));
+        assert_eq!(LastRound(256).split(q4_k, 16_384, 1536, 32).0, 1024);
+        // 17920 x 1536: Auto already splits the 96 row groups of the last
+        // round in six of 256 columns.
+        assert_eq!(Auto.split(q4_k, 17_920, 1536, 32), (1024, 256));
+        assert_eq!(LastRound(256).split(q4_k, 17_920, 1536, 32), (1024, 256));
     }
 
     #[test]
