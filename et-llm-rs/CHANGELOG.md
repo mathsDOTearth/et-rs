@@ -145,6 +145,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   but 1.018 for Q6_K 1536 x 8960 and 1.110 for f16 9728 x 896. A lead of
   2 KB is slower than one of 1 KB in 8 of the 11 products, and one of 4 KB
   in 10.
+  In `et-llama`, with Qwen2.5 1.5B Q4_K_M and the haiku prompt, leads of
+  256, 512 and 1024 bytes take 12.57M, 12.56M and 12.57M cycles per token
+  against 12.74M without prefetch (0.986 at 512: 42.8 tokens/s against
+  42.2), and 2048 bytes 12.89M. The launcher's default remains zero.
 - **`et-llm-rs`**: `MatvecArgs::prefetch_lead_bytes` and
   `MATVEC_PREFETCH_LINES`; `DecodeLauncher::matvec_prefetch_lead_bytes`
   and `set_matvec_prefetch_lead_bytes`, which set the lead of the
