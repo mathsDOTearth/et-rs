@@ -8,6 +8,15 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Changed
+
+- The decode example times the Q4_K and Q6_K products of the Llama 3.1 8B
+  shapes (4096 x 4096, 1024 x 4096, 28672 x 4096 and 4096 x 14336) in both
+  formats, in split-width sweeps and in the prefetch comparison, so that
+  the bytes per cycle of the two formats compare shape for shape. The
+  prefetch comparison uses leads of 0, 512, 1024 and 2048 bytes (from 0,
+  1024, 2048 and 4096), and timings report bytes per cycle besides GB/s.
+
 ## [0.7.0] - 2026-12-22
 
 Version 0.7.0, requiring the SDK crates at 0.7.0: the Q4_K and Q6_K

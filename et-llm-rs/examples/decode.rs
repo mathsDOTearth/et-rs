@@ -23,17 +23,21 @@
 //!   scales of either sign, against an f64 product of the exact weights;
 //! - the Q4_K and Q6_K matrix-vector products over shapes of a
 //!   1.5B-parameter and an 8B-parameter model, including the 17920-row
-//!   gate/up projection of the former, with sweeps of the split
-//!   width (multiples of 256), from GGUF tensors of random quantised
-//!   values, scales and minima whose rows have subnormal factors only, the
-//!   largest admitted factor, or random normal factors of either sign,
-//!   against an f64 product of the exact weights; the Q4_K tolerance
-//!   accounts for the cancellation of `d sc q` and `dmin m`;
+//!   gate/up projection of the former, with sweeps of the split width
+//!   (multiples of 256) over the shapes of both, those of the latter (4096
+//!   x 4096, 1024 x 4096, 28672 x 4096 and 4096 x 14336) in both formats,
+//!   so that their bytes per cycle compare shape for shape; from GGUF
+//!   tensors of random quantised values, scales and minima whose rows have
+//!   subnormal factors only, the largest admitted factor, or random normal
+//!   factors of either sign, against an f64 product of the exact weights;
+//!   the Q4_K tolerance accounts for the cancellation of `d sc q` and
+//!   `dmin m`;
 //! - the rolling L2 prefetch of the matrix-vector weights: products of
-//!   each format under the launcher's split policy without prefetch and
-//!   with leads of 1, 2 and 4 KB, interleaved over three repeats, each run
-//!   checked, with the minimum, median and maximum cycle counts of each
-//!   lead;
+//!   each format, among them the four shapes of the 8B-parameter model in
+//!   both K-quant formats, under the launcher's split policy without
+//!   prefetch and with leads of 512 bytes, 1 KB and 2 KB, interleaved over
+//!   three repeats, each run checked, with the minimum, median and maximum
+//!   cycle counts of each lead;
 //! - eviction: a weight buffer overwritten by the host is read stale or
 //!   fresh before eviction (reported) and must be read fresh after it;
 //! - RMS normalisation, with more output lines than the workers of one
@@ -205,16 +209,34 @@ struct Bench<'a> {
 }
 
 impl Bench<'_> {
-    /// The device cycle count of a launch, with the rate of `bytes` moved in
-    /// that time when the clock is known.
+    /// The device cycle count of a launch, with the bytes per cycle of
+    /// `bytes` moved in that time and, when the clock is known, the rate in
+    /// GB/s.
     fn timing(&self, result: &LaunchResult, bytes: Option<u64>) -> String {
         let cycles = result.timing.execute_dur;
-        match (bytes, self.clock_mhz.filter(|_| cycles > 0)) {
-            (Some(bytes), Some(mhz)) => {
+        match bytes.filter(|_| cycles > 0) {
+            Some(bytes) => format!("{cycles} cycles{}", self.rates(bytes, cycles)),
+            None => format!("{cycles} cycles"),
+        }
+    }
+
+    /// The bytes per cycle of `bytes` moved in `cycles` and, when the clock
+    /// is known, the rate in GB/s, each preceded by a comma; empty when
+    /// `cycles` is zero.
+    fn rates(&self, bytes: u64, cycles: u64) -> String {
+        if cycles == 0 {
+            return String::new();
+        }
+        let per_cycle = bytes as f64 / cycles as f64;
+        match self.clock_mhz {
+            Some(mhz) => {
                 let seconds = cycles as f64 / (f64::from(mhz) * 1e6);
-                format!("{cycles} cycles, {:.1} GB/s", bytes as f64 / seconds / 1e9)
+                format!(
+                    ", {per_cycle:.1} B/cycle, {:.1} GB/s",
+                    bytes as f64 / seconds / 1e9
+                )
             }
-            _ => format!("{cycles} cycles"),
+            None => format!(", {per_cycle:.1} B/cycle"),
         }
     }
 
@@ -409,7 +431,11 @@ fn main() -> Result<()> {
     // workers; 768 and 512 columns spread its 2240 and 3360 items over
     // three and four rounds of shorter items. The 16384 x 1536 product, of
     // exactly one round of row groups, gives the cost of the 96 groups of
-    // the second round.
+    // the second round. The products of the 8B-parameter model (Llama 3.1
+    // 8B: query and output projections 4096 x 4096, key and value 1024 x
+    // 4096, gate/up 28672 x 4096, down 4096 x 14336) are swept in both
+    // formats, so that the rates of Q4_K and Q6_K are compared shape for
+    // shape under each split.
     for format in [Q4_K, Q6_K] {
         for (rows, cols, widths) in [
             (1536, 1536, &[0, 768, 512, 256][..]),
@@ -418,6 +444,9 @@ fn main() -> Result<()> {
             (16384, 1536, &[0][..]),
             (17920, 1536, &[0, 768, 512][..]),
             (4096, 4096, &[0, 2048, 1024, 512, 256][..]),
+            (1024, 4096, &[0, 2048, 1024, 512, 256][..]),
+            (28672, 4096, &[0, 2048, 1024][..]),
+            (4096, 14336, &[0, 7168, 3584, 2048, 1024][..]),
         ] {
             for &width in widths {
                 let policy = if width == 0 { Unsplit } else { Columns(width) };
@@ -467,7 +496,8 @@ fn main() -> Result<()> {
     }
     // The rolling L2 prefetch of the weights at each lead, on the products
     // of the 1.5B-parameter model (Q4_K, and Q6_K for the down and value
-    // projections) and of the 0.5B-parameter model (Q8_0 and f16).
+    // projections), of the 8B-parameter model in both K-quant formats, and
+    // of the 0.5B-parameter model (Q8_0 and f16).
     for (format, rows, cols) in [
         (Q4_K, 1536, 1536),
         (Q4_K, 256, 1536),
@@ -476,6 +506,14 @@ fn main() -> Result<()> {
         (Q4_K, 1536, 8960),
         (Q6_K, 1536, 8960),
         (Q6_K, 256, 1536),
+        (Q4_K, 4096, 4096),
+        (Q6_K, 4096, 4096),
+        (Q4_K, 1024, 4096),
+        (Q6_K, 1024, 4096),
+        (Q4_K, 28672, 4096),
+        (Q6_K, 28672, 4096),
+        (Q4_K, 4096, 14336),
+        (Q6_K, 4096, 14336),
         (Q8_0, 896, 4864),
         (Q8_0, 9728, 896),
         (F16, 9728, 896),
@@ -1153,7 +1191,7 @@ fn matvec_case(
 
 /// Leads, in bytes, of the rolling L2 prefetch compared by
 /// [`matvec_prefetch_case`]; zero disables the prefetch.
-const PREFETCH_LEADS: [u32; 4] = [0, 1024, 2048, 4096];
+const PREFETCH_LEADS: [u32; 4] = [0, 512, 1024, 2048];
 
 /// Runs of each lead in [`matvec_prefetch_case`]. The leads alternate
 /// within each repeat, so that a drift of the clock between runs affects
@@ -1241,13 +1279,7 @@ fn matvec_prefetch_case(bench: &Bench, format: MatrixFormat, rows: u32, cols: u3
         })
         .collect();
     for ((runs, &median), &lead) in cycles.iter().zip(&medians).zip(&PREFETCH_LEADS) {
-        let rate = match bench.clock_mhz.filter(|_| median > 0) {
-            Some(mhz) => {
-                let seconds = median as f64 / (f64::from(mhz) * 1e6);
-                format!(", {:.1} GB/s", matrix_bytes as f64 / seconds / 1e9)
-            }
-            None => String::new(),
-        };
+        let rate = bench.rates(matrix_bytes, median);
         println!(
             "    lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
             median as f64 / medians[0].max(1) as f64,
