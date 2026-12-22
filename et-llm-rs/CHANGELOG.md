@@ -168,7 +168,16 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   the values, read only after the scores, are requested during the score
   pass; the remainder is requested when the scores are complete. The
   rolling prefetch of the matrix-vector products moves to the module
-  `prefetch` as `RollingPrefetch`, shared by both operators.
+  `prefetch` as `RollingPrefetch`, shared by both operators. On
+  aifoundry3, in the decode example (median of three runs, interleaved),
+  a lead of 512 bytes takes 0.688 of the cycles without prefetch for 12:2
+  d 128 at 32 positions (72.6k against 105.6k, a launch included), 0.809
+  at 1000, 0.781 for 14:2 d 64 at 37, 0.867 at 1000 and 0.707 for 32:8
+  d 128 at 100; leads of 1 and 2 KB are within 0.02 of it. In `et-llama`,
+  with Qwen2.5 1.5B Q4_K_M and the haiku prompt, leads of 256 to 1024
+  bytes reduce the attention phases from 1.56M to 0.82M cycles per token
+  and the token from 12.46M to 11.71M cycles (0.940: 45.9 tokens/s against
+  43.0); 2048 bytes 11.72M. The launcher's default remains zero.
 - **`et-llm-rs`**: `DecodeAttentionArgs::prefetch_lead_bytes`;
   `DecodeLauncher::attention_prefetch_lead_bytes` and
   `set_attention_prefetch_lead_bytes`, which set the lead of the
