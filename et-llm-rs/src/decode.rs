@@ -89,19 +89,20 @@ use et_abi::MINIONS_PER_SHIRE;
 use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
     ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
-    DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION,
-    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES,
-    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
-    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs,
-    SwigluArgs, decode_attention_chunks, decode_attention_pairs_per_shire,
-    decode_attention_workspace_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
+    DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
+    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
+    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecArgs,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
+    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_chunks,
+    decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
+    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
     matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
     program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
     q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
@@ -1629,7 +1630,7 @@ pub fn decode_attention_args(
         prefetch_lead_bytes: 0,
         cache_format: shape.cache_format.code(),
         prefetch_scope: DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
-        reserved: 0,
+        value_prefetch: DECODE_ATTENTION_VALUES_WITH_SCORES,
     })
 }
 
@@ -1653,11 +1654,39 @@ pub enum AttentionSplitPolicy {
 pub enum AttentionPrefetchScope {
     /// The item of every query head:
     /// [`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`], as in et-llm 0.8.
-    #[default]
     EveryHead,
     /// Only the item of the first query head of each group:
-    /// [`DECODE_ATTENTION_PREFETCH_FIRST_HEAD`].
+    /// [`DECODE_ATTENTION_PREFETCH_FIRST_HEAD`]. On aifoundry3, in the
+    /// `decode` example with a lead of 512 bytes, it takes 0.93 of the
+    /// cycles of `EveryHead` in the 32:8, `head_dim` 128 shape of Llama
+    /// 3.1 8B at 4000 positions with f16 caches and 0.97 with f32 caches,
+    /// and 0.97 to 1.00 in the shapes of the 0.5B- and 1.5B-parameter
+    /// models; it is not slower in any shape measured.
+    #[default]
     FirstHead,
+}
+
+/// When the items of an attention that prefetch request their value rows
+/// (see [`DecodeAttentionArgs::value_prefetch`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionValuePrefetch {
+    /// While the scores are computed:
+    /// [`DECODE_ATTENTION_VALUES_WITH_SCORES`], as in et-llm 0.8.
+    #[default]
+    WithScores,
+    /// While the output accumulates:
+    /// [`DECODE_ATTENTION_VALUES_WITH_OUTPUT`].
+    WithOutput,
+}
+
+impl AttentionValuePrefetch {
+    /// The `value_prefetch` code of [`DecodeAttentionArgs`].
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::WithScores => DECODE_ATTENTION_VALUES_WITH_SCORES,
+            Self::WithOutput => DECODE_ATTENTION_VALUES_WITH_OUTPUT,
+        }
+    }
 }
 
 impl AttentionPrefetchScope {
@@ -2021,6 +2050,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     attention_split_policy: Cell<AttentionSplitPolicy>,
     attention_prefetch_lead_bytes: Cell<u32>,
     attention_prefetch_scope: Cell<AttentionPrefetchScope>,
+    attention_value_prefetch: Cell<AttentionValuePrefetch>,
     profile: Cell<LaunchProfile>,
     /// The program record, followed by the phase record.
     program_record: DeviceRegion,
@@ -2085,7 +2115,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
             attention_prefetch_lead_bytes: Cell::new(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
-            attention_prefetch_scope: Cell::new(AttentionPrefetchScope::EveryHead),
+            attention_prefetch_scope: Cell::new(AttentionPrefetchScope::default()),
+            attention_value_prefetch: Cell::new(AttentionValuePrefetch::default()),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
             phase_profile: Cell::new(false),
@@ -2582,7 +2613,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
 
     /// Which items issue the L2 prefetch of the caches in subsequent
     /// attentions, by [`attention`](Self::attention) or in a program;
-    /// [`AttentionPrefetchScope::EveryHead`] unless changed by
+    /// [`AttentionPrefetchScope::FirstHead`] unless changed by
     /// [`set_attention_prefetch_scope`](Self::set_attention_prefetch_scope).
     pub fn attention_prefetch_scope(&self) -> AttentionPrefetchScope {
         self.attention_prefetch_scope.get()
@@ -2594,12 +2625,27 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.attention_prefetch_scope.set(scope);
     }
 
+    /// When the items that prefetch request their value rows in subsequent
+    /// attentions, by [`attention`](Self::attention) or in a program;
+    /// [`AttentionValuePrefetch::WithScores`] unless changed by
+    /// [`set_attention_value_prefetch`](Self::set_attention_value_prefetch).
+    pub fn attention_value_prefetch(&self) -> AttentionValuePrefetch {
+        self.attention_value_prefetch.get()
+    }
+
+    /// Sets when the items that prefetch request their value rows in
+    /// subsequent attentions.
+    pub fn set_attention_value_prefetch(&self, value_prefetch: AttentionValuePrefetch) {
+        self.attention_value_prefetch.set(value_prefetch);
+    }
+
     /// `args` divided as the policy directs, under a fresh epoch, with the
-    /// launcher's prefetch lead and scope.
+    /// launcher's prefetch lead, scope and value prefetch.
     fn attention_launch_args(&self, args: DecodeAttentionArgs) -> Result<DecodeAttentionArgs> {
         let args = DecodeAttentionArgs {
             prefetch_lead_bytes: self.attention_prefetch_lead_bytes.get(),
             prefetch_scope: self.attention_prefetch_scope.get().code(),
+            value_prefetch: self.attention_value_prefetch.get().code(),
             ..args
         };
         let chunk_blocks = match self.attention_split_policy.get() {
@@ -4325,22 +4371,33 @@ mod tests {
                 args.prefetch_lead_bytes,
                 args.cache_format,
                 args.prefetch_scope,
-                args.reserved
+                args.value_prefetch
             ),
-            (0, DECODE_CACHE_F32, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, 0)
+            (
+                0,
+                DECODE_CACHE_F32,
+                DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
+                DECODE_ATTENTION_VALUES_WITH_SCORES
+            )
         );
         let prefetched = DecodeAttentionArgs {
             prefetch_lead_bytes: 1024,
             prefetch_scope: AttentionPrefetchScope::FirstHead.code(),
+            value_prefetch: AttentionValuePrefetch::WithOutput.code(),
             ..args
         };
         let split_prefetched = split_decode_attention_args(prefetched, 1, 7).unwrap();
         assert_eq!(
             (
                 split_prefetched.prefetch_lead_bytes,
-                split_prefetched.prefetch_scope
+                split_prefetched.prefetch_scope,
+                split_prefetched.value_prefetch
             ),
-            (1024, DECODE_ATTENTION_PREFETCH_FIRST_HEAD)
+            (
+                1024,
+                DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
+                DECODE_ATTENTION_VALUES_WITH_OUTPUT
+            )
         );
         assert!(is_limit(split_decode_attention_args(args, 1, 0)));
         assert_eq!(split_decode_attention_args(args, 3, 0).unwrap(), args);

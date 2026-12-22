@@ -21,7 +21,11 @@
 //! broadcast `q[j]` with line `(b, j)`: the 16 scores of the block
 //! accumulate in the lanes of one register pair, with no reduction across
 //! lanes. Values are stored by position; output line `r` accumulates `p[t]`
-//! (broadcast) times line `r` of value row `t`.
+//! (broadcast) times line `r` of value row `t`. The output lines are
+//! accumulated four at a time (64 dimensions, two lines of an f16 value row
+//! or four of an f32 row), and the remainder one at a time, in one pass over
+//! the positions each, so that each line of a value row is loaded once per
+//! item.
 //!
 //! In an f16 cache (`cache_format` `DECODE_CACHE_F16`) a key dimension of a
 //! block, and a group of 16 dimensions of a value row, occupy 32 bytes, word
@@ -56,21 +60,26 @@
 //! `DECODE_ATTENTION_PREFETCH_FIRST_HEAD` only that of the first head of
 //! each group, whose other heads read the same lines on the same shire),
 //! after invalidating its keys and values, requests them by PrefetchVA to
-//! L2 in prefetches of 16 lines ([`RollingPrefetch`]): before each group of 16 dimensions of a key
-//! block, the keys to at least the lead beyond the group, and the values to
-//! the same offset from the item's first value row. The key and value bytes
-//! of an item are equal but for a final partial block, in either format, so
-//! the value
-//! requests keep pace with the keys; the remaining value rows are requested
-//! when the scores are complete. No prefetch is awaited, and the caches are
-//! not written during the operator, so a line prefetched by one hart and
-//! invalidated by another is reloaded on demand.
+//! L2 in prefetches of 16 lines ([`RollingPrefetch`]): before each group of
+//! 16 dimensions of a key block, the keys to at least the lead beyond the
+//! group. With `value_prefetch` `DECODE_ATTENTION_VALUES_WITH_SCORES` the
+//! values are requested at the same points, to the same offset from the
+//! item's first value row; the key and value bytes of an item are equal but
+//! for a final partial block, in either format, so the value requests keep
+//! pace with the keys, and the remaining value rows are requested when the
+//! scores are complete. With `DECODE_ATTENTION_VALUES_WITH_OUTPUT` they are
+//! requested during the first pass over the positions of the output, before
+//! each pair of positions to at least the lead beyond the pair's rows. No
+//! prefetch is awaited, and the caches are not written during the operator,
+//! so a line prefetched by one hart and invalidated by another is reloaded
+//! on demand.
 //!
 //! Registers of an item: scores f0..f3 (two accumulator pairs, for even and
-//! odd dimensions), keys f4..f7, broadcast queries f8, f9; output f0..f3 (two
-//! pairs, for even and odd positions), broadcast probabilities f10, f11,
-//! values f12..f15; the scale f31; the maximum f20; the sum f21, or its
-//! reciprocal. Registers of a combination: `O` f0, f1; `M` f20; `L` f21;
+//! odd dimensions), keys f4..f7, broadcast queries f8, f9; output of four
+//! lines f0..f7 (a pair per line), or of one line f0..f3 (two pairs, for even
+//! and odd positions), broadcast probabilities f10, f11, values f12..f19 and
+//! f22..f29 (of one line f12..f15); the scale f31; the maximum f20; the sum
+//! f21, or its reciprocal. Registers of a combination: `O` f0, f1; `M` f20; `L` f21;
 //! `m_c'` f2; `l_c'` f3; `M'` f4; the factors `2^(M - M')` f5 and
 //! `2^(m_c' - M')` f6; `o_c',r` f7, f8.
 
@@ -84,7 +93,8 @@ use et_kernel::simd::{
 };
 use et_kernel::timestamp;
 use et_llm::abi::{
-    DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD, DECODE_BLOCK,
+    DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
+    DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
     DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
     decode_attention_chunks, decode_attention_record_lines, decode_attention_record_offset,
     decode_attention_scores_offset,
@@ -106,6 +116,10 @@ const BLOCK: usize = DECODE_BLOCK as usize;
 /// published without waiting, so the bound is reached only if a worker does
 /// not run.
 const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
+/// Output lines accumulated together in one pass over the positions of an
+/// item: 64 dimensions, two lines of an f16 value row or four of an f32
+/// row.
+const TILE_LINES: usize = 4;
 
 /// `DECODE_OPERATOR_ATTENTION`: the items of this worker, then, when the
 /// positions form more than one chunk, the output lines it combines.
@@ -121,6 +135,8 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && (args.cache_format == DECODE_CACHE_F32 || args.cache_format == DECODE_CACHE_F16)
         && (args.prefetch_scope == DECODE_ATTENTION_PREFETCH_EVERY_HEAD
             || args.prefetch_scope == DECODE_ATTENTION_PREFETCH_FIRST_HEAD)
+        && (args.value_prefetch == DECODE_ATTENTION_VALUES_WITH_SCORES
+            || args.value_prefetch == DECODE_ATTENTION_VALUES_WITH_OUTPUT)
         && line_aligned(args.query)
         && line_aligned(args.key_cache)
         && line_aligned(args.value_cache)
@@ -235,8 +251,12 @@ unsafe fn attend_one_chunk<const F16: bool>(
         cache_invalidate(values, value_bytes);
         cache_invalidate(scores, scores_bytes);
         let mut key_prefetch = RollingPrefetch::start(keys, keys + key_bytes, prefetch_lead);
-        let mut value_prefetch =
-            RollingPrefetch::start(values, values + value_bytes, prefetch_lead);
+        let values_with_scores = args.value_prefetch == DECODE_ATTENTION_VALUES_WITH_SCORES;
+        let mut value_prefetch = RollingPrefetch::start(
+            values,
+            values + value_bytes,
+            if values_with_scores { prefetch_lead } else { 0 },
+        );
 
         // s = (q . K) scale log2(e), 16 positions at a time.
         broadcast_ps_bits(args.scale_log2_bits, 31);
@@ -266,6 +286,11 @@ unsafe fn attend_one_chunk<const F16: bool>(
             store_ps(1, scores + block * LINE + HIGH_HALF);
         }
         value_prefetch.finish();
+        // With `DECODE_ATTENTION_VALUES_WITH_OUTPUT` the value rows are
+        // requested from here, ahead of the first pass over the positions.
+        if !values_with_scores {
+            value_prefetch = RollingPrefetch::start(values, values + value_bytes, prefetch_lead);
+        }
         // Positions beyond the last of the final block are excluded.
         for position in positions..blocks * BLOCK {
             write_volatile((scores + position * 4) as *mut u32, NEGATIVE_INFINITY_BITS);
@@ -315,8 +340,17 @@ unsafe fn attend_one_chunk<const F16: bool>(
             store_ps(21, record + HIGH_HALF);
             (record + LINE, record)
         };
-        for line in 0..head_dim / BLOCK {
-            for register in 0..4 {
+        // o = sum_t p[t] V[t], TILE_LINES output lines at a time while as
+        // many remain, then one at a time.
+        let output_lines = head_dim / BLOCK;
+        let mut line = 0;
+        while line < output_lines {
+            let tile = if output_lines - line >= TILE_LINES {
+                TILE_LINES
+            } else {
+                1
+            };
+            for register in 0..8 {
                 broadcast_ps_bits(0, register);
             }
             let column = values + line * dimension_bytes;
@@ -324,30 +358,58 @@ unsafe fn attend_one_chunk<const F16: bool>(
             while position + 2 <= positions {
                 let probabilities = scores + position * 4;
                 let row = column + position * value_row_bytes;
-                if F16 {
-                    accumulate_two_positions_f16(probabilities, row, value_row_bytes);
-                } else {
-                    accumulate_two_positions(probabilities, row, value_row_bytes);
+                value_prefetch.advance(values + (position + 2) * value_row_bytes);
+                match (tile, F16) {
+                    (TILE_LINES, true) => {
+                        accumulate_tile_two_positions_f16(probabilities, row, value_row_bytes);
+                    }
+                    (TILE_LINES, false) => {
+                        accumulate_tile_two_positions(probabilities, row, value_row_bytes);
+                    }
+                    (_, true) => accumulate_two_positions_f16(probabilities, row, value_row_bytes),
+                    (_, false) => accumulate_two_positions(probabilities, row, value_row_bytes),
                 }
                 position += 2;
             }
             if position < positions {
                 let probability = scores + position * 4;
                 let row = column + position * value_row_bytes;
-                if F16 {
-                    accumulate_one_position_f16(probability, row);
-                } else {
-                    accumulate_one_position(probability, row);
+                match (tile, F16) {
+                    (TILE_LINES, true) => accumulate_tile_one_position_f16(probability, row),
+                    (TILE_LINES, false) => accumulate_tile_one_position(probability, row),
+                    (_, true) => accumulate_one_position_f16(probability, row),
+                    (_, false) => accumulate_one_position(probability, row),
                 }
             }
-            fadd_ps::<0, 0, 2>();
-            fadd_ps::<1, 1, 3>();
+            if tile == 1 {
+                // The even and odd positions of the single line.
+                fadd_ps::<0, 0, 2>();
+                fadd_ps::<1, 1, 3>();
+            }
             if chunks == 1 {
                 fmul_ps::<0, 0, 21>();
                 fmul_ps::<1, 1, 21>();
+                if tile == TILE_LINES {
+                    fmul_ps::<2, 2, 21>();
+                    fmul_ps::<3, 3, 21>();
+                    fmul_ps::<4, 4, 21>();
+                    fmul_ps::<5, 5, 21>();
+                    fmul_ps::<6, 6, 21>();
+                    fmul_ps::<7, 7, 21>();
+                }
             }
-            store_ps(0, destination + line * LINE);
-            store_ps(1, destination + line * LINE + HIGH_HALF);
+            let output = destination + line * LINE;
+            store_ps(0, output);
+            store_ps(1, output + HIGH_HALF);
+            if tile == TILE_LINES {
+                store_ps(2, output + LINE);
+                store_ps(3, output + LINE + HIGH_HALF);
+                store_ps(4, output + 2 * LINE);
+                store_ps(5, output + 2 * LINE + HIGH_HALF);
+                store_ps(6, output + 3 * LINE);
+                store_ps(7, output + 3 * LINE + HIGH_HALF);
+            }
+            line += tile;
         }
 
         cache_writeback(scores, scores_bytes);
@@ -622,6 +684,210 @@ unsafe fn accumulate_one_position_f16(probability: usize, values: usize) {
             ".insn r 0x7b, 0, 104, f13, f13, f10",
             ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
             ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            p = in(reg) probability,
+            v = in(reg) values,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates positions `t` and `t + 1` into [`TILE_LINES`] output lines:
+/// `f(2k), f(2k + 1) += p[t] V[t] + p[t + 1] V[t + 1]` over lines `k` of
+/// the tile, where `values` addresses the tile's first line in row `t` and
+/// the row of `t + 1` follows at `row_bytes`.
+///
+/// # Safety
+/// `probabilities` must address two readable f32 and `values`, `values +
+/// row_bytes` four readable lines each; f0..f7 hold the accumulators and
+/// f10..f19, f22..f29 no live values.
+#[inline(always)]
+unsafe fn accumulate_tile_two_positions(probabilities: usize, values: usize, row_bytes: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x0b, 0, f11, 4({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn i 0x07, 5, f13, 32({v})",
+            ".insn i 0x07, 5, f14, 64({v})",
+            ".insn i 0x07, 5, f15, 96({v})",
+            ".insn i 0x07, 5, f16, 128({v})",
+            ".insn i 0x07, 5, f17, 160({v})",
+            ".insn i 0x07, 5, f18, 192({v})",
+            ".insn i 0x07, 5, f19, 224({v})",
+            ".insn i 0x07, 5, f22, 0({w})",
+            ".insn i 0x07, 5, f23, 32({w})",
+            ".insn i 0x07, 5, f24, 64({w})",
+            ".insn i 0x07, 5, f25, 96({w})",
+            ".insn i 0x07, 5, f26, 128({w})",
+            ".insn i 0x07, 5, f27, 160({w})",
+            ".insn i 0x07, 5, f28, 192({w})",
+            ".insn i 0x07, 5, f29, 224({w})",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f14, f10, f2",
+            ".insn r4 0x5b, 0, 0, f3, f15, f10, f3",
+            ".insn r4 0x5b, 0, 0, f4, f16, f10, f4",
+            ".insn r4 0x5b, 0, 0, f5, f17, f10, f5",
+            ".insn r4 0x5b, 0, 0, f6, f18, f10, f6",
+            ".insn r4 0x5b, 0, 0, f7, f19, f10, f7",
+            ".insn r4 0x5b, 0, 0, f0, f22, f11, f0",
+            ".insn r4 0x5b, 0, 0, f1, f23, f11, f1",
+            ".insn r4 0x5b, 0, 0, f2, f24, f11, f2",
+            ".insn r4 0x5b, 0, 0, f3, f25, f11, f3",
+            ".insn r4 0x5b, 0, 0, f4, f26, f11, f4",
+            ".insn r4 0x5b, 0, 0, f5, f27, f11, f5",
+            ".insn r4 0x5b, 0, 0, f6, f28, f11, f6",
+            ".insn r4 0x5b, 0, 0, f7, f29, f11, f7",
+            p = in(reg) probabilities,
+            v = in(reg) values,
+            w = in(reg) values + row_bytes,
+            options(nostack),
+        )
+    }
+}
+
+/// Accumulates one position into [`TILE_LINES`] output lines:
+/// `f(2k), f(2k + 1) += p[t] V[t]`.
+///
+/// # Safety
+/// As for [`accumulate_tile_two_positions`], for one position.
+#[inline(always)]
+unsafe fn accumulate_tile_one_position(probability: usize, values: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn i 0x07, 5, f13, 32({v})",
+            ".insn i 0x07, 5, f14, 64({v})",
+            ".insn i 0x07, 5, f15, 96({v})",
+            ".insn i 0x07, 5, f16, 128({v})",
+            ".insn i 0x07, 5, f17, 160({v})",
+            ".insn i 0x07, 5, f18, 192({v})",
+            ".insn i 0x07, 5, f19, 224({v})",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f14, f10, f2",
+            ".insn r4 0x5b, 0, 0, f3, f15, f10, f3",
+            ".insn r4 0x5b, 0, 0, f4, f16, f10, f4",
+            ".insn r4 0x5b, 0, 0, f5, f17, f10, f5",
+            ".insn r4 0x5b, 0, 0, f6, f18, f10, f6",
+            ".insn r4 0x5b, 0, 0, f7, f19, f10, f7",
+            p = in(reg) probability,
+            v = in(reg) values,
+            options(nostack),
+        )
+    }
+}
+
+/// [`accumulate_tile_two_positions`] for f16 value rows: `values` addresses
+/// the 128 bytes of the tile's dimensions in row `t`, 32 bytes per output
+/// line, and those of row `t + 1` follow at `row_bytes`.
+///
+/// # Safety
+/// `probabilities` must address two readable f32 and `values`, `values +
+/// row_bytes` 128 readable bytes each; f0..f7 hold the accumulators and
+/// f10..f19, f22..f29 no live values.
+#[inline(always)]
+unsafe fn accumulate_tile_two_positions_f16(probabilities: usize, values: usize, row_bytes: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x0b, 0, f11, 4({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn i 0x07, 5, f14, 32({v})",
+            ".insn i 0x07, 5, f16, 64({v})",
+            ".insn i 0x07, 5, f18, 96({v})",
+            ".insn i 0x07, 5, f22, 0({w})",
+            ".insn i 0x07, 5, f24, 32({w})",
+            ".insn i 0x07, 5, f26, 64({w})",
+            ".insn i 0x07, 5, f28, 96({w})",
+            // Dimensions 8..16 of each 16 to the low halves; then all to f32.
+            ".insn r 0x7b, 5, 39, f13, f12, f16",
+            ".insn r 0x7b, 5, 39, f15, f14, f16",
+            ".insn r 0x7b, 5, 39, f17, f16, f16",
+            ".insn r 0x7b, 5, 39, f19, f18, f16",
+            ".insn r 0x7b, 5, 39, f23, f22, f16",
+            ".insn r 0x7b, 5, 39, f25, f24, f16",
+            ".insn r 0x7b, 5, 39, f27, f26, f16",
+            ".insn r 0x7b, 5, 39, f29, f28, f16",
+            ".insn r 0x7b, 0, 104, f12, f12, f10",
+            ".insn r 0x7b, 0, 104, f13, f13, f10",
+            ".insn r 0x7b, 0, 104, f14, f14, f10",
+            ".insn r 0x7b, 0, 104, f15, f15, f10",
+            ".insn r 0x7b, 0, 104, f16, f16, f10",
+            ".insn r 0x7b, 0, 104, f17, f17, f10",
+            ".insn r 0x7b, 0, 104, f18, f18, f10",
+            ".insn r 0x7b, 0, 104, f19, f19, f10",
+            ".insn r 0x7b, 0, 104, f22, f22, f10",
+            ".insn r 0x7b, 0, 104, f23, f23, f10",
+            ".insn r 0x7b, 0, 104, f24, f24, f10",
+            ".insn r 0x7b, 0, 104, f25, f25, f10",
+            ".insn r 0x7b, 0, 104, f26, f26, f10",
+            ".insn r 0x7b, 0, 104, f27, f27, f10",
+            ".insn r 0x7b, 0, 104, f28, f28, f10",
+            ".insn r 0x7b, 0, 104, f29, f29, f10",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f14, f10, f2",
+            ".insn r4 0x5b, 0, 0, f3, f15, f10, f3",
+            ".insn r4 0x5b, 0, 0, f4, f16, f10, f4",
+            ".insn r4 0x5b, 0, 0, f5, f17, f10, f5",
+            ".insn r4 0x5b, 0, 0, f6, f18, f10, f6",
+            ".insn r4 0x5b, 0, 0, f7, f19, f10, f7",
+            ".insn r4 0x5b, 0, 0, f0, f22, f11, f0",
+            ".insn r4 0x5b, 0, 0, f1, f23, f11, f1",
+            ".insn r4 0x5b, 0, 0, f2, f24, f11, f2",
+            ".insn r4 0x5b, 0, 0, f3, f25, f11, f3",
+            ".insn r4 0x5b, 0, 0, f4, f26, f11, f4",
+            ".insn r4 0x5b, 0, 0, f5, f27, f11, f5",
+            ".insn r4 0x5b, 0, 0, f6, f28, f11, f6",
+            ".insn r4 0x5b, 0, 0, f7, f29, f11, f7",
+            p = in(reg) probabilities,
+            v = in(reg) values,
+            w = in(reg) values + row_bytes,
+            options(nostack),
+        )
+    }
+}
+
+/// [`accumulate_tile_one_position`] for an f16 value row.
+///
+/// # Safety
+/// As for [`accumulate_tile_two_positions_f16`], for one position.
+#[inline(always)]
+unsafe fn accumulate_tile_one_position_f16(probability: usize, values: usize) {
+    // SAFETY: as stated by the caller.
+    unsafe {
+        fp_asm!(
+            ".insn i 0x0b, 0, f10, 0({p})",
+            ".insn i 0x07, 5, f12, 0({v})",
+            ".insn i 0x07, 5, f14, 32({v})",
+            ".insn i 0x07, 5, f16, 64({v})",
+            ".insn i 0x07, 5, f18, 96({v})",
+            // Dimensions 8..16 of each 16 to the low halves; then all to f32.
+            ".insn r 0x7b, 5, 39, f13, f12, f16",
+            ".insn r 0x7b, 5, 39, f15, f14, f16",
+            ".insn r 0x7b, 5, 39, f17, f16, f16",
+            ".insn r 0x7b, 5, 39, f19, f18, f16",
+            ".insn r 0x7b, 0, 104, f12, f12, f10",
+            ".insn r 0x7b, 0, 104, f13, f13, f10",
+            ".insn r 0x7b, 0, 104, f14, f14, f10",
+            ".insn r 0x7b, 0, 104, f15, f15, f10",
+            ".insn r 0x7b, 0, 104, f16, f16, f10",
+            ".insn r 0x7b, 0, 104, f17, f17, f10",
+            ".insn r 0x7b, 0, 104, f18, f18, f10",
+            ".insn r 0x7b, 0, 104, f19, f19, f10",
+            ".insn r4 0x5b, 0, 0, f0, f12, f10, f0",
+            ".insn r4 0x5b, 0, 0, f1, f13, f10, f1",
+            ".insn r4 0x5b, 0, 0, f2, f14, f10, f2",
+            ".insn r4 0x5b, 0, 0, f3, f15, f10, f3",
+            ".insn r4 0x5b, 0, 0, f4, f16, f10, f4",
+            ".insn r4 0x5b, 0, 0, f5, f17, f10, f5",
+            ".insn r4 0x5b, 0, 0, f6, f18, f10, f6",
+            ".insn r4 0x5b, 0, 0, f7, f19, f10, f7",
             p = in(reg) probability,
             v = in(reg) values,
             options(nostack),

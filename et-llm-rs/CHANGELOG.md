@@ -34,13 +34,20 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   contexts, among them the 32:8, `head_dim` 128 shape of Llama 3.1 8B at
   4000 of 4096 positions, which is also timed with f32 caches.
 - The scope of the attention prefetch: `AttentionPrefetchScope`
-  (`EveryHead`, the default and the behaviour of 0.8.0, or `FirstHead`),
-  set by `DecodeLauncher::set_attention_prefetch_scope`. With `FirstHead`
-  only the item of the first query head of each group issues the L2
-  prefetch of the keys and values; the items of the group's other heads
-  read the same lines on the same shire, so each line is requested once
-  per shire rather than once per Minion of the group. The `decode`
-  example times both scopes at each prefetch lead.
+  (`EveryHead`, the behaviour of 0.8.0, or `FirstHead`), set by
+  `DecodeLauncher::set_attention_prefetch_scope`. With `FirstHead` only
+  the item of the first query head of each group issues the L2 prefetch
+  of the keys and values; the items of the group's other heads read the
+  same lines on the same shire, so each line is requested once per shire
+  rather than once per Minion of the group.
+- The placement of the value prefetch: `AttentionValuePrefetch`
+  (`WithScores`, the default and the behaviour of 0.8.0, or `WithOutput`),
+  set by `DecodeLauncher::set_attention_value_prefetch`. With `WithOutput`
+  the value rows are requested ahead of the value loop rather than during
+  the scores, so that a long context does not request every value line of
+  the shire before the first is used.
+- The `decode` example times the prefetch scopes and value placements at
+  several leads.
 
 ### Changed
 
@@ -53,9 +60,22 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   rejects any other value.
 - `DecodeAttentionArgs` grows from 88 to 96 bytes, gaining
   `prefetch_scope` (`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`, zero, or
-  `DECODE_ATTENTION_PREFETCH_FIRST_HEAD`) and a zero `reserved` field, so
-  `decode-rs` and the host crate must be of the same version. `decode-rs`
-  rejects any other scope.
+  `DECODE_ATTENTION_PREFETCH_FIRST_HEAD`) and `value_prefetch`
+  (`DECODE_ATTENTION_VALUES_WITH_SCORES`, zero, or
+  `DECODE_ATTENTION_VALUES_WITH_OUTPUT`), so `decode-rs` and the host
+  crate must be of the same version. `decode-rs` rejects any other value
+  of either field.
+- The launcher's attention prefetch scope defaults to `FirstHead`. On
+  aifoundry3 it took 0.93 of the cycles of `EveryHead` for the 32:8,
+  `head_dim` 128 shape at 4000 positions with f16 caches, 0.97 with f32
+  caches, and 0.97 to 1.00 on the shapes of Qwen2.5 0.5B and 1.5B, never
+  more.
+- The value loop of `DECODE_OPERATOR_ATTENTION` accumulates four output
+  lines of 16 dimensions per pass over the positions, the remainder one
+  line at a time, rather than one line per pass. Each value line is then
+  loaded once per item rather than once per output line it holds, so an
+  f16 cache, whose value line holds two output lines, halves the value
+  misses of L1 rather than leaving them unchanged.
 - `decode::f16_bits_from_f32` and `decode::f16_bits_flushed` delegate to
   the integer conversions of the ABI; their results are unchanged.
 

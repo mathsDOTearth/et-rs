@@ -63,8 +63,9 @@
 //! - the L2 prefetch of the key/value cache in attention: shapes of the
 //!   0.5B- and 1.5B-parameter models at short and long contexts, and one of
 //!   8 key/value heads, under the launcher's policy without prefetch and
-//!   with leads of 512 bytes, 1 KB and 2 KB, issued by the item of every
-//!   query head and by that of the first head of each group only,
+//!   with leads of 512 bytes, 1 KB and 2 KB, issued by the item of the first
+//!   head of each group (and, at 512 bytes, by that of every query head),
+//!   with the values requested during the scores or during the output,
 //!   interleaved over three repeats, each run checked, with the minimum,
 //!   median and maximum cycle counts of each configuration;
 //! - an unknown operator code, which the kernel must reject with a nonzero
@@ -87,12 +88,12 @@ use et_llm::abi::{
     value_cache_f16_index, value_cache_index,
 };
 use et_llm::decode::{
-    AttentionPrefetchScope, AttentionSplitPolicy, DecodeAttentionBuffers, DecodeLauncher,
-    DeviceMatrix, HeadShape, KvCacheFormat, MatrixFormat, MatvecSplitPolicy, RopeAppendBuffers,
-    RopeStyle, decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
-    is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix, pack_q4_k_matrix,
-    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
-    rope_table,
+    AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, DecodeAttentionBuffers,
+    DecodeLauncher, DeviceMatrix, HeadShape, KvCacheFormat, MatrixFormat, MatvecSplitPolicy,
+    RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks, f16_bits_flushed, f16_round,
+    f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix,
+    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
+    q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -2034,19 +2035,22 @@ fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) 
         .report(&bench.timing(&result, Some(attention_read_bytes(shape, positions)))))
 }
 
-/// Scopes and leads, in bytes, of the L2 prefetch of the caches compared
-/// by [`attention_prefetch_case`]; a lead of zero disables the prefetch,
-/// and the first configuration is the reference of the others.
-const ATTENTION_PREFETCH_CONFIGURATIONS: [(AttentionPrefetchScope, u32); 7] = {
+/// Scopes, value prefetches and leads, in bytes, of the L2 prefetch of the
+/// caches compared by [`attention_prefetch_case`]; a lead of zero disables
+/// the prefetch, and the first configuration is the reference of the
+/// others.
+const ATTENTION_PREFETCH_CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValuePrefetch, u32);
+    7] = {
     use AttentionPrefetchScope::{EveryHead, FirstHead};
+    use AttentionValuePrefetch::{WithOutput, WithScores};
     [
-        (EveryHead, 0),
-        (EveryHead, 512),
-        (EveryHead, 1024),
-        (EveryHead, 2048),
-        (FirstHead, 512),
-        (FirstHead, 1024),
-        (FirstHead, 2048),
+        (FirstHead, WithScores, 0),
+        (EveryHead, WithScores, 512),
+        (FirstHead, WithScores, 512),
+        (FirstHead, WithScores, 1024),
+        (FirstHead, WithOutput, 512),
+        (FirstHead, WithOutput, 1024),
+        (FirstHead, WithOutput, 2048),
     ]
 };
 
@@ -2075,24 +2079,31 @@ fn attention_prefetch_case(
     let read_bytes = attention_read_bytes(shape, positions);
     let initial_lead = bench.launcher.attention_prefetch_lead_bytes();
     let initial_scope = bench.launcher.attention_prefetch_scope();
+    let initial_value_prefetch = bench.launcher.attention_value_prefetch();
 
     let mut check = Check::new(&name);
     let mut cycles =
         vec![Vec::with_capacity(PREFETCH_REPEATS); ATTENTION_PREFETCH_CONFIGURATIONS.len()];
     for _ in 0..PREFETCH_REPEATS {
-        for (runs, &(scope, lead)) in cycles.iter_mut().zip(&ATTENTION_PREFETCH_CONFIGURATIONS) {
+        for (runs, &(scope, value_prefetch, lead)) in
+            cycles.iter_mut().zip(&ATTENTION_PREFETCH_CONFIGURATIONS)
+        {
             bench.dev.write_buffer(&output, &unwritten)?;
             bench.launcher.set_attention_prefetch_lead_bytes(lead);
             bench.launcher.set_attention_prefetch_scope(scope);
+            bench.launcher.set_attention_value_prefetch(value_prefetch);
             let result = operands.attend(bench, shape, positions, output.addr());
             bench
                 .launcher
                 .set_attention_prefetch_lead_bytes(initial_lead);
             bench.launcher.set_attention_prefetch_scope(initial_scope);
+            bench
+                .launcher
+                .set_attention_value_prefetch(initial_value_prefetch);
             let result = result?;
             let device = bench.dev.download(&output)?;
             check.absorb(operands.check(
-                &format!("{name}, {scope:?} lead {lead}"),
+                &format!("{name}, {scope:?} {value_prefetch:?} lead {lead}"),
                 shape,
                 positions,
                 &device,
@@ -2112,7 +2123,7 @@ fn attention_prefetch_case(
             runs[runs.len() / 2]
         })
         .collect();
-    for ((runs, &median), &(scope, lead)) in cycles
+    for ((runs, &median), &(scope, value_prefetch, lead)) in cycles
         .iter()
         .zip(&medians)
         .zip(&ATTENTION_PREFETCH_CONFIGURATIONS)
@@ -2125,8 +2136,8 @@ fn attention_prefetch_case(
             None => String::new(),
         };
         println!(
-            "    {:<10} lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
-            format!("{scope:?}"),
+            "    {:<21} lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
+            format!("{scope:?} {value_prefetch:?}"),
             median as f64 / medians[0].max(1) as f64,
             runs[0],
             runs[runs.len() - 1],

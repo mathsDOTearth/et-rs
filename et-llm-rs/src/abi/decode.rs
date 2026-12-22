@@ -245,6 +245,18 @@ pub const DECODE_ATTENTION_PREFETCH_EVERY_HEAD: u32 = 0;
 /// L2 once requested, so each line is requested once per shire.
 pub const DECODE_ATTENTION_PREFETCH_FIRST_HEAD: u32 = 1;
 
+/// `value_prefetch` of [`DecodeAttentionArgs`]: the value rows are
+/// requested by PrefetchVA while the scores are computed, at the offset of
+/// the key loads from the item's first key line, and the rows not yet
+/// requested when the scores are complete, so that every value row of the
+/// item is requested before the output accumulates.
+pub const DECODE_ATTENTION_VALUES_WITH_SCORES: u32 = 0;
+/// `value_prefetch` of [`DecodeAttentionArgs`]: the value rows are
+/// requested by PrefetchVA while the output accumulates, to at least
+/// `prefetch_lead_bytes` beyond the rows read, so that the lines held in L2
+/// for an item are those of the lead rather than all of its value rows.
+pub const DECODE_ATTENTION_VALUES_WITH_OUTPUT: u32 = 1;
+
 /// The two fields that begin every decoding argument struct.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,11 +703,10 @@ pub struct DecodeAttentionArgs {
     pub epoch: u32,
     /// Lead of the L2 prefetch of the caches, in bytes; zero for none.
     /// Each item that `prefetch_scope` names, after invalidating its key
-    /// block range and value rows, requests them by PrefetchVA to L2 in prefetches of
-    /// [`MATVEC_PREFETCH_LINES`] lines: the keys to at least this many
-    /// bytes beyond its key loads, and the values to the same offset in
-    /// the value rows, so that every value row of the item is requested
-    /// by the end of its scores.
+    /// block range and value rows, requests them by PrefetchVA to L2 in
+    /// prefetches of [`MATVEC_PREFETCH_LINES`] lines: the keys to at least
+    /// this many bytes beyond its key loads, and the values as
+    /// `value_prefetch` directs.
     pub prefetch_lead_bytes: u32,
     /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
     pub cache_format: u32,
@@ -703,8 +714,10 @@ pub struct DecodeAttentionArgs {
     /// [`DECODE_ATTENTION_PREFETCH_FIRST_HEAD`]: which items issue the
     /// prefetch of `prefetch_lead_bytes`.
     pub prefetch_scope: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// [`DECODE_ATTENTION_VALUES_WITH_SCORES`] or
+    /// [`DECODE_ATTENTION_VALUES_WITH_OUTPUT`]: when the items of
+    /// `prefetch_scope` request their value rows.
+    pub value_prefetch: u32,
 }
 
 // SAFETY: repr(C), two u32, five u64 and twelve u32 fields, no padding.
