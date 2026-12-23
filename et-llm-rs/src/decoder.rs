@@ -226,6 +226,11 @@ impl DecoderActivations {
         let dev = launcher.device();
         let embedding_length = shape.embedding_length as usize;
         let feed_forward_length = shape.feed_forward_length as usize;
+        // As for the workspaces of the launcher, no dirty line left by an
+        // earlier process may be written back over the partial results of a
+        // split attention.
+        let workspace = dev.alloc(shape.heads.attention_workspace_bytes())?;
+        launcher.evict_workspace(workspace)?;
         Ok(Self {
             residual: dev.alloc_array(embedding_length)?,
             normalised: dev.alloc_array(embedding_length)?,
@@ -234,7 +239,7 @@ impl DecoderActivations {
             gate_up: dev.alloc_array(2 * feed_forward_length)?,
             gated: dev.alloc_array(feed_forward_length)?,
             logits: dev.alloc_array(shape.vocabulary_size as usize)?,
-            workspace: dev.alloc(shape.heads.attention_workspace_bytes())?,
+            workspace,
         })
     }
 }
@@ -254,11 +259,13 @@ pub struct Decoder<'a, Tr: Transport> {
 
 impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// A decoder of the model `shape` whose weights are at `weights`, with
-    /// activation buffers allocated on the device of `launcher`.
+    /// activation buffers allocated on the device of `launcher` and the
+    /// attention workspace evicted from its caches once.
     ///
     /// # Errors
     /// As [`DecoderShape::validate`]; [`et_soc1::Error::Limit`] when
-    /// `weights` has no layers; allocation errors.
+    /// `weights` has no layers; allocation errors; launch and transport
+    /// errors evicting the attention workspace.
     pub fn new(
         launcher: DecodeLauncher<'a, Tr>,
         shape: DecoderShape,

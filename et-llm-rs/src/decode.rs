@@ -721,8 +721,10 @@ pub fn rope_table(inverse_frequencies: &[f32], context: u32) -> Vec<f32> {
 // Argument builders
 // ---------------------------------------------------------------------------
 
-/// Element format of the key and value caches.
+/// Element format of the key and value caches. Further formats may be added
+/// in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum KvCacheFormat {
     /// f32 elements, laid out by [`key_cache_index`](crate::abi::key_cache_index)
     /// and [`value_cache_index`](crate::abi::value_cache_index).
@@ -1277,8 +1279,10 @@ pub fn matvec_split_workspace_capacity(n_shires: u32) -> u64 {
         * MATVEC_SLOT_BYTES
 }
 
-/// How [`DecodeLauncher::matvec`] divides the columns of a product.
+/// How [`DecodeLauncher::matvec`] divides the columns of a product. Further
+/// policies may be added in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MatvecSplitPolicy {
     /// [`MatrixFormat::split_columns`].
     #[default]
@@ -1565,6 +1569,10 @@ pub struct DecodeAttentionBuffers {
     pub output: u64,
     /// Workspace of at least [`HeadShape::attention_workspace_bytes`]
     /// bytes; it may be reused by launches that do not run concurrently.
+    /// It is to be evicted once before its first use
+    /// ([`DecodeLauncher::evict`]), so that no dirty line left at its
+    /// addresses by an earlier process is written back over the partial
+    /// results of a split attention.
     pub workspace: DeviceRegion,
 }
 
@@ -1642,8 +1650,10 @@ pub fn decode_attention_args(
 }
 
 /// How [`DecodeLauncher::attention`] divides the positions of an attention
-/// among workers (see [`DecodeAttentionArgs`]).
+/// among workers (see [`DecodeAttentionArgs`]). Further policies may be added
+/// in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionSplitPolicy {
     /// [`decode_attention_chunk_blocks`].
     #[default]
@@ -1656,8 +1666,10 @@ pub enum AttentionSplitPolicy {
 }
 
 /// Which items of an attention issue the L2 prefetch of the caches (see
-/// [`DecodeAttentionArgs::prefetch_scope`]).
+/// [`DecodeAttentionArgs::prefetch_scope`]). Further scopes may be added in
+/// minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionPrefetchScope {
     /// The item of every query head:
     /// [`DECODE_ATTENTION_PREFETCH_EVERY_HEAD`], as in et-llm 0.8.
@@ -1674,8 +1686,10 @@ pub enum AttentionPrefetchScope {
 }
 
 /// When the items of an attention that prefetch request their value rows
-/// (see [`DecodeAttentionArgs::value_prefetch`]).
+/// (see [`DecodeAttentionArgs::value_prefetch`]). Further placements may be
+/// added in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionValuePrefetch {
     /// While the scores are computed:
     /// [`DECODE_ATTENTION_VALUES_WITH_SCORES`], as in et-llm 0.8.
@@ -2068,8 +2082,8 @@ impl LaunchProfile {
 ///
 /// The launcher allocates, once, a workspace of
 /// [`matvec_split_workspace_capacity`] bytes for the partial sums of split
-/// matrix-vector products, and one of [`rms_norm_workspace_bytes`] bytes,
-/// evicted once, for the partial sums of cooperative RMS normalisations.
+/// matrix-vector products, and one of [`rms_norm_workspace_bytes`] bytes for
+/// the partial sums of cooperative RMS normalisations, and evicts each once.
 /// Launches through one launcher are sequential, so they share them.
 ///
 /// The launcher adds the execution cycles of each successful launch to a
@@ -2113,8 +2127,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// [`Error::Limit`] when `n_shires` is outside `1..=63` or shires
     /// `0..n_shires` are not all present; transport errors reading the
     /// topology; allocation errors for the workspaces and the program
-    /// record; launch and transport errors evicting the normalisation
-    /// workspace and evicting and zeroing the record.
+    /// record; launch and transport errors evicting the workspaces and
+    /// evicting and zeroing the record.
     pub fn new(dev: &'a Device<Tr>, kernel: &'a LoadedKernel, n_shires: u32) -> Result<Self> {
         check_shires(n_shires)?;
         // The kernel assigns work by physical shire index.
@@ -2126,27 +2140,20 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
                  but the device provides mask {available:#x}"
             )));
         }
+        // A dirty line left at the addresses of a workspace by an earlier
+        // process, in the cache of a shire, must not be written back over
+        // the partial sums that the kernel publishes there, nor be read in
+        // their place: each workspace is evicted once.
         let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
-        // A dirty line left at these addresses by an earlier process, in the
-        // cache of a shire, must not be written back over the partial sums
-        // of the normalisation, which the kernel writes back to memory and
-        // reads with the L1 alone invalidated: the workspace is evicted once.
+        evict_region(dev, kernel, n_shires, matvec_workspace)?;
         let rms_norm_workspace = dev.alloc(rms_norm_workspace_bytes(n_shires))?;
-        dev.launch_spmd(
-            kernel,
-            shire_mask,
-            &evict_args(n_shires, rms_norm_workspace.addr, rms_norm_workspace.size)?,
-        )?;
+        evict_region(dev, kernel, n_shires, rms_norm_workspace)?;
         // The record must read zero at its first use. Lines left at these
         // addresses by an earlier process are evicted first, so that none is
         // written back over the zeroes or read in their place.
         let program_record =
             dev.alloc(PROGRAM_RECORD_BYTES + program_phase_record_bytes(PROGRAM_MAX_PHASES))?;
-        dev.launch_spmd(
-            kernel,
-            shire_mask,
-            &evict_args(n_shires, program_record.addr, program_record.size)?,
-        )?;
+        evict_region(dev, kernel, n_shires, program_record)?;
         dev.fill(program_record, 0)?;
         Ok(Self {
             dev,
@@ -2718,6 +2725,25 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             &evict_args(self.n_shires, address, bytes)?,
         )
     }
+
+    /// Evicts `region`, a newly allocated workspace, without adding the
+    /// launch to the profile.
+    pub(crate) fn evict_workspace(&self, region: DeviceRegion) -> Result<()> {
+        evict_region(self.dev, self.kernel, self.n_shires, region)
+    }
+}
+
+/// Evicts `region` from the caches of shires `0..n_shires` and from L3, by a
+/// launch of [`DECODE_OPERATOR_EVICT`] of `kernel`.
+fn evict_region<Tr: Transport>(
+    dev: &Device<Tr>,
+    kernel: &LoadedKernel,
+    n_shires: u32,
+    region: DeviceRegion,
+) -> Result<()> {
+    let args = evict_args(n_shires, region.addr, region.size)?;
+    dev.launch_spmd(kernel, (1_u64 << n_shires) - 1, &args)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

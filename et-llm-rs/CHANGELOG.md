@@ -51,6 +51,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ### Changed
 
+- `KvCacheFormat`, `MatvecSplitPolicy`, `AttentionSplitPolicy`,
+  `AttentionPrefetchScope` and `AttentionValuePrefetch` are
+  `#[non_exhaustive]`, so that variants can be added in minor releases; a
+  `match` over one of them outside the crate requires a wildcard arm.
 - `HeadShape` gains the field `cache_format`, which every literal must
   now give; `HeadShape::cache_bytes` follows the format.
 - The `reserved` field of `RopeAppendArgs` and of `DecodeAttentionArgs`
@@ -113,6 +117,13 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `AttentionShape::q_elements` and `kv_elements`, and those of `abi`
   beneath them) now saturate, and the builders reject such shapes with
   `Error::Limit`. No size that fits in 64 bits changes.
+- `DecodeLauncher::new` evicts the workspace of the split matrix-vector
+  products once, as it already did that of the cooperative normalisations,
+  and `Decoder::new` that of the split attentions. A dirty line left at
+  those addresses by an earlier process could otherwise have been written
+  back over the partial results; this has not been observed. Callers that
+  allocate an attention workspace themselves are to evict it once with
+  `DecodeLauncher::evict`.
 
 ## [0.8.0] - 2026-12-22
 

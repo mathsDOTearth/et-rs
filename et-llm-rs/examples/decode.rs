@@ -265,6 +265,14 @@ impl Bench<'_> {
     fn nan_buffer(&self, elements: usize) -> Result<et_soc1::DeviceBuffer<f32>> {
         self.dev.upload(&vec![f32::NAN; elements])
     }
+
+    /// An attention workspace for `shape`, evicted before its first use as
+    /// `DecodeAttentionBuffers::workspace` requires.
+    fn attention_workspace(&self, shape: &HeadShape) -> Result<DeviceRegion> {
+        let workspace = self.dev.alloc(shape.attention_workspace_bytes())?;
+        self.launcher.evict(workspace.addr, workspace.size)?;
+        Ok(workspace)
+    }
 }
 
 fn main() -> Result<()> {
@@ -825,6 +833,7 @@ fn main() -> Result<()> {
             let name = match cache_format {
                 KvCacheFormat::F32 => name.to_owned(),
                 KvCacheFormat::F16 => format!("{name}, f16"),
+                other => format!("{name}, {other:?}"),
             };
             let label = match policy {
                 Auto => {
@@ -838,6 +847,7 @@ fn main() -> Result<()> {
                     let chunks = decode_attention_chunks(positions, chunk_blocks);
                     format!("attention {name}, {chunks} x {chunk_blocks} blocks")
                 }
+                other => format!("attention {name}, {other:?}"),
             };
             bench.launcher.set_attention_split_policy(policy);
             outcomes.push(attention_case(&bench, &label, &shape, positions)?);
@@ -1654,6 +1664,7 @@ fn device_cache_words(shape: &HeadShape, logical: &[f32], cache: Cache) -> Vec<u
                 .map(|&[low, high]| u32::from(low) | (u32::from(high) << 16))
                 .collect()
         }
+        other => unimplemented!("no host layout for the cache format {other:?}"),
     }
 }
 
@@ -1819,7 +1830,7 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
     // Attention for the last token, from the caches as appended.
     let attention_name = format!("{} -> attention", case.name);
     let output = bench.nan_buffer(query_elements)?;
-    let workspace = bench.dev.alloc(shape.attention_workspace_bytes())?;
+    let workspace = bench.attention_workspace(shape)?;
     let scale = 1.0 / (shape.head_dim as f32).sqrt();
     let result = bench.launcher.attention(
         shape,
@@ -1970,7 +1981,7 @@ impl AttentionOperands {
                 &value_cache_host,
                 Cache::Value,
             ))?,
-            workspace: bench.dev.alloc(shape.attention_workspace_bytes())?,
+            workspace: bench.attention_workspace(shape)?,
             scale: 1.0 / (shape.head_dim as f32).sqrt(),
             query_host,
             key_cache_host,
