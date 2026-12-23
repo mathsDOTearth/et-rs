@@ -6,7 +6,7 @@ compute kernels, launches them across the chip's compute shires, moves results
 back over DMA, and decodes on-device trace buffers, all without wrapping the
 vendor C++ runtime.
 
-The repository is a Cargo workspace of three crates:
+The SDK consists of three crates:
 
 | Crate | Library | Side | Role |
 |-------|---------|------|------|
@@ -16,7 +16,9 @@ The repository is a Cargo workspace of three crates:
 
 `et-rs` and `et-abi` are host crates; `et-k-rs` cross-compiles to
 `riscv64imac-unknown-none-elf`. Both `et-rs` and `et-k-rs` depend on `et-abi`;
-neither depends on the other.
+neither depends on the other. The repository also holds two optional crates
+above the SDK, `et-llm-rs` and `et-llm-k-rs`, with transformer operators; see
+[Fused attention](developer-guide/fused-attention.md).
 
 ## What this book covers, and what it does not
 

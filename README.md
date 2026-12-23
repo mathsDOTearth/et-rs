@@ -10,8 +10,8 @@ workspace of five crates that publish independently to crates.io.
 | [`et-abi/`](et-abi/) | `et_abi` | shared (`no_std`) | Launch-argument structs plus shared constants (cache line, geometry), defined once so host and device cannot drift. |
 | [`et-rs/`](et-rs/) | `et_soc1` | host (`std`) | Loads kernels, launches them on shires, moves results over DMA, decodes trace buffers. Pure Rust, no vendor C++ runtime. |
 | [`et-k-rs/`](et-k-rs/) | `et_kernel` | device (`no_std`) | Library for writing ET-SoC-1 compute kernels in Rust, plus demo kernels. |
-| [`et-llm-rs/`](et-llm-rs/) | `et_llm` | host (`std`); ABI `no_std` | Transformer operators: launch arguments and validating host launchers (fused attention). |
-| [`et-llm-k-rs/`](et-llm-k-rs/) | (binaries only) | device (`no_std`) | Kernels for `et-llm-rs`: `attention-rs`, fused attention with an online softmax. |
+| [`et-llm-rs/`](et-llm-rs/) | `et_llm` | host (`std`); ABI `no_std` | Transformer operators: launch arguments, validating host launchers, and a decoding step for Llama-form models with f16, Q8_0, Q4_K and Q6_K weights. |
+| [`et-llm-k-rs/`](et-llm-k-rs/) | (binaries only) | device (`no_std`) | Kernels for `et-llm-rs`: `attention-rs`, fused attention with an online softmax, and `decode-rs`, the operators of single-token decoding. |
 
 `et-rs`, `et-abi` and `et-llm-rs` are host crates and form the workspace;
 `default-members` makes bare `cargo` commands operate on `et-rs`. `et-k-rs` and
@@ -40,6 +40,8 @@ examples).
   ([`et_soc1`](https://docs.rs/et-rs), [`et_kernel`](https://docs.rs/et-k-rs),
   [`et_abi`](https://docs.rs/et-abi), [`et_llm`](https://docs.rs/et-llm-rs)). The guide links into these rather than
   duplicating them.
+
+The plan for the SDK and the et-llm crates is in [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 
