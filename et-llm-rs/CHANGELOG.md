@@ -105,6 +105,14 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   then overwritten while in use, giving wrong results without an error.
   These arguments are now rejected with `Error::Limit`. The output may
   still coincide with Q, and Q, K and V may overlap one another.
+- Buffer sizes that exceed 64 bits wrapped to small values in release
+  builds, so that the argument builders of `decode` accepted shapes no
+  buffer can hold, and panicked in debug builds. The size functions
+  (`MatrixFormat::matrix_bytes`, `HeadShape::cache_bytes`,
+  `HeadShape::qkv_elements`, `HeadShape::attention_workspace_bytes`,
+  `AttentionShape::q_elements` and `kv_elements`, and those of `abi`
+  beneath them) now saturate, and the builders reject such shapes with
+  `Error::Limit`. No size that fits in 64 bits changes.
 
 ## [0.8.0] - 2026-12-22
 

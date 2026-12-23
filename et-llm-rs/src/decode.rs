@@ -573,7 +573,8 @@ impl MatrixFormat {
         }
     }
 
-    /// Bytes of a packed `rows x cols` matrix.
+    /// Bytes of a packed `rows x cols` matrix; `u64::MAX` if the count
+    /// overflows.
     pub const fn matrix_bytes(self, rows: u32, cols: u32) -> u64 {
         match self {
             MatrixFormat::F16 => f16_matrix_bytes(rows, cols),
@@ -647,10 +648,11 @@ impl DeviceMatrix {
         }
     }
 
-    /// This matrix at `address + offset`.
+    /// This matrix at `address + offset`, or at `u64::MAX`, which no
+    /// operator accepts, if the sum overflows.
     pub const fn offset(self, offset: u64) -> Self {
         Self {
-            address: self.address + offset,
+            address: self.address.saturating_add(offset),
             ..self
         }
     }
@@ -790,12 +792,14 @@ impl HeadShape {
     }
 
     /// f32 elements of the concatenated query, key and value projections of
-    /// one token.
+    /// one token; `u64::MAX` if the count overflows.
     pub fn qkv_elements(&self) -> u64 {
-        self.query_elements() + 2 * self.kv_elements()
+        self.query_elements()
+            .saturating_add(self.kv_elements().saturating_mul(2))
     }
 
-    /// Bytes of one layer's key cache, and of its value cache.
+    /// Bytes of one layer's key cache, and of its value cache; `u64::MAX`
+    /// if the count overflows.
     pub fn cache_bytes(&self) -> u64 {
         match self.cache_format {
             KvCacheFormat::F32 => kv_cache_bytes(self.kv_heads, self.head_dim, self.context),
@@ -803,7 +807,8 @@ impl HeadShape {
         }
     }
 
-    /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`].
+    /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`]; `u64::MAX`
+    /// if the count overflows.
     pub fn attention_workspace_bytes(&self) -> u64 {
         decode_attention_workspace_bytes(self.query_heads, self.head_dim, self.context)
     }
@@ -843,7 +848,9 @@ fn check_shires(n_shires: u32) -> Result<()> {
     Ok(())
 }
 
-/// A buffer argument: its name, device address and extent in bytes.
+/// A buffer argument: its name, device address and extent in bytes. A size
+/// that overflows is given as `u64::MAX` bytes, which [`Extent::check`]
+/// rejects at every address.
 #[derive(Clone, Copy)]
 struct Extent {
     name: &'static str,
@@ -879,7 +886,7 @@ impl Extent {
     }
 
     fn end(self) -> u64 {
-        self.address + self.bytes
+        self.address.saturating_add(self.bytes)
     }
 
     fn overlaps(self, other: Extent) -> bool {
@@ -1365,7 +1372,7 @@ pub fn rms_norm_vectors_args(
         )));
     }
     let bytes = u64::from(length) * 4;
-    let vectors_bytes = bytes * u64::from(vectors);
+    let vectors_bytes = bytes.saturating_mul(u64::from(vectors));
     let input_extent = Extent::new("input", input, vectors_bytes).check()?;
     let weight_extent = Extent::new("weight", weight, bytes).check()?;
     let output_extent = Extent::new("output", output, vectors_bytes).check()?;
@@ -1484,7 +1491,7 @@ pub fn rope_append_args(
             shape.head_dim
         )));
     }
-    let table_bytes = u64::from(shape.context) * u64::from(rotated_dimensions) * 4;
+    let table_bytes = (u64::from(shape.context) * u64::from(rotated_dimensions)).saturating_mul(4);
     if buffers.rope_table.size < table_bytes {
         return Err(limit(format!(
             "rope table of {} bytes is smaller than the {table_bytes} bytes of {} positions",
@@ -1492,7 +1499,7 @@ pub fn rope_append_args(
         )));
     }
     let extents = [
-        Extent::new("qkv", buffers.qkv, shape.qkv_elements() * 4).check()?,
+        Extent::new("qkv", buffers.qkv, shape.qkv_elements().saturating_mul(4)).check()?,
         Extent::new("rope_table", buffers.rope_table.addr, table_bytes).check()?,
         Extent::new("key_cache", buffers.key_cache, shape.cache_bytes()).check()?,
         Extent::new("value_cache", buffers.value_cache, shape.cache_bytes()).check()?,
@@ -1598,7 +1605,7 @@ pub fn decode_attention_args(
             buffers.workspace.size
         )));
     }
-    let query_bytes = shape.query_elements() * 4;
+    let query_bytes = shape.query_elements().saturating_mul(4);
     let extents = [
         Extent::new("query", buffers.query, query_bytes).check()?,
         Extent::new("key_cache", buffers.key_cache, shape.cache_bytes()).check()?,
@@ -4332,6 +4339,133 @@ mod tests {
             16,
             1e-6
         )));
+    }
+
+    #[test]
+    fn size_overflow_saturates_and_is_rejected() {
+        // Shapes whose sizes in bytes are at least 2^64 and would wrap to
+        // zero or to a small extent.
+        fn overflows<T>(result: Result<T>) -> bool {
+            matches!(result, Err(Error::Limit(message)) if message.contains("overflows"))
+        }
+        // Buffers far enough apart that only an overflow is at fault.
+        let [first, second, third, fourth] = [1 << 50, 1 << 52, 1 << 54, 1 << 56];
+        let whole = DeviceRegion {
+            addr: 64,
+            size: u64::MAX,
+        };
+        let half = 1 << 31;
+        assert!(overflows(rms_norm_vectors_args(
+            1, BASE, 64, BASE, half, half, 1e-6
+        )));
+
+        for (format, rows, cols) in [
+            (MatrixFormat::F16, half, u32::MAX - 15),
+            (MatrixFormat::F16, u32::MAX - 15, u32::MAX - 15),
+            (MatrixFormat::Q8_0, u32::MAX - 15, u32::MAX - 31),
+        ] {
+            let exact = match format {
+                MatrixFormat::Q8_0 => u128::from(rows) * u128::from(cols / 32) * 34,
+                _ => u128::from(rows) * u128::from(cols) * 2,
+            };
+            let expected = u64::try_from(exact).unwrap_or(u64::MAX);
+            assert_eq!(format.matrix_bytes(rows, cols), expected);
+            let weights = DeviceMatrix {
+                address: BASE,
+                format,
+            };
+            if expected == u64::MAX {
+                assert!(overflows(matvec_args(
+                    1, weights, first, None, second, rows, cols
+                )));
+            }
+        }
+        // The K-quant sizes fit in 64 bits for every shape.
+        for (format, block_bytes) in [
+            (MatrixFormat::Q4_K, Q4_K_BLOCK_BYTES),
+            (MatrixFormat::Q6_K, Q6_K_BLOCK_BYTES),
+        ] {
+            let blocks = u32::MAX / 256;
+            assert_eq!(
+                u128::from(format.matrix_bytes(u32::MAX, u32::MAX)),
+                u128::from(u32::MAX) * u128::from(blocks) * u128::from(block_bytes)
+            );
+        }
+
+        for cache_format in [KvCacheFormat::F32, KvCacheFormat::F16] {
+            // Caches of 2^65 or 2^66 bytes and a workspace above 2^66; the
+            // projections and the rotation table fit.
+            let shape = HeadShape {
+                query_heads: 1 << 24,
+                kv_heads: 1 << 20,
+                head_dim: 1 << 22,
+                context: 1 << 22,
+                cache_format,
+            };
+            assert_eq!(shape.cache_bytes(), u64::MAX);
+            assert_eq!(shape.attention_workspace_bytes(), u64::MAX);
+            let buffers = RopeAppendBuffers {
+                qkv: first,
+                rope_table: whole,
+                key_cache: second,
+                value_cache: third,
+            };
+            assert!(overflows(rope_append_args(
+                1,
+                &shape,
+                RopeStyle::Halves,
+                16,
+                &buffers,
+                0
+            )));
+            let mut buffers = DecodeAttentionBuffers {
+                query: first,
+                key_cache: second,
+                value_cache: third,
+                output: fourth,
+                workspace: whole,
+            };
+            assert!(overflows(decode_attention_args(
+                1, &shape, 1, 1.0, &buffers
+            )));
+            buffers.workspace.size -= 1;
+            assert!(is_limit(decode_attention_args(1, &shape, 1, 1.0, &buffers)));
+        }
+
+        // The rotation table and the projections alone overflow.
+        let shape = HeadShape {
+            query_heads: half,
+            kv_heads: half,
+            head_dim: half,
+            context: half,
+            cache_format: KvCacheFormat::F16,
+        };
+        assert_eq!(shape.qkv_elements(), 3 << 62);
+        let buffers = RopeAppendBuffers {
+            qkv: BASE,
+            rope_table: DeviceRegion {
+                addr: BASE,
+                size: 0,
+            },
+            key_cache: BASE,
+            value_cache: BASE,
+        };
+        assert!(is_limit(rope_append_args(
+            1,
+            &shape,
+            RopeStyle::Halves,
+            half,
+            &buffers,
+            0
+        )));
+        let widest = HeadShape {
+            query_heads: u32::MAX,
+            kv_heads: u32::MAX,
+            head_dim: u32::MAX - 15,
+            ..shape
+        };
+        assert_eq!(widest.qkv_elements(), u64::MAX);
+        assert_eq!(DeviceMatrix::f16(BASE).offset(u64::MAX).address, u64::MAX);
     }
 
     #[test]

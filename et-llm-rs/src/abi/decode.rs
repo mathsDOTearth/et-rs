@@ -1251,9 +1251,9 @@ pub const fn f16_matrix_word_index(row: u32, column: u32, cols: u32) -> (u64, bo
     (word, within >= half)
 }
 
-/// Bytes of a `rows x cols` f16 matrix.
+/// Bytes of a `rows x cols` f16 matrix; `u64::MAX` if the count overflows.
 pub const fn f16_matrix_bytes(rows: u32, cols: u32) -> u64 {
-    rows as u64 * cols as u64 * 2
+    (rows as u64 * cols as u64).saturating_mul(2)
 }
 
 /// Elements of a Q8_0 block, and the granularity of the columns of a Q8_0
@@ -1273,8 +1273,9 @@ pub const Q8_0_SCALE_EXPONENT_BIAS: u32 = 10;
 
 /// Bytes of a `rows x cols` Q8_0 matrix, in GGUF and in the device layout
 /// alike; `cols` must be a multiple of [`Q8_0_BLOCK_COLUMNS`].
+/// `u64::MAX` if the count overflows.
 pub const fn q8_0_matrix_bytes(rows: u32, cols: u32) -> u64 {
-    rows as u64 * (cols / Q8_0_BLOCK_COLUMNS) as u64 * Q8_0_BLOCK_BYTES as u64
+    (rows as u64 * (cols / Q8_0_BLOCK_COLUMNS) as u64).saturating_mul(Q8_0_BLOCK_BYTES as u64)
 }
 
 /// Byte offset of the device block of row group `row / 16` and column block
@@ -1461,9 +1462,12 @@ pub const fn value_cache_index(
     (kv_head as u64 * context as u64 + position as u64) * head_dim as u64 + dimension as u64
 }
 
-/// Bytes of one layer's f32 key cache, and of its value cache.
+/// Bytes of one layer's f32 key cache, and of its value cache; `u64::MAX`
+/// if the count overflows.
 pub const fn kv_cache_bytes(kv_heads: u32, head_dim: u32, context: u32) -> u64 {
-    kv_heads as u64 * head_dim as u64 * context as u64 * 4
+    (kv_heads as u64 * head_dim as u64)
+        .saturating_mul(context as u64)
+        .saturating_mul(4)
 }
 
 /// Offset, in f16 elements within 32 bytes, of element `element` (below
@@ -1507,9 +1511,12 @@ pub const fn value_cache_f16_index(
         + f16_cache_lane(lane) as u64
 }
 
-/// Bytes of one layer's f16 key cache, and of its value cache.
+/// Bytes of one layer's f16 key cache, and of its value cache; `u64::MAX`
+/// if the count overflows.
 pub const fn kv_cache_f16_bytes(kv_heads: u32, head_dim: u32, context: u32) -> u64 {
-    kv_heads as u64 * head_dim as u64 * context as u64 * 2
+    (kv_heads as u64 * head_dim as u64)
+        .saturating_mul(context as u64)
+        .saturating_mul(2)
 }
 
 /// Converts the f32 of bit pattern `bits` to the nearest IEEE 754 binary16
@@ -1609,13 +1616,15 @@ pub const fn decode_attention_workspace_bytes_per_head(head_dim: u32, context: u
 
 /// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION`]: one
 /// [`decode_attention_workspace_bytes_per_head`] region for each query head,
-/// head `h` at offset `h` times that size.
+/// head `h` at offset `h` times that size; `u64::MAX` if the count
+/// overflows.
 pub const fn decode_attention_workspace_bytes(
     query_heads: u32,
     head_dim: u32,
     context: u32,
 ) -> u64 {
-    query_heads as u64 * decode_attention_workspace_bytes_per_head(head_dim, context)
+    (query_heads as u64)
+        .saturating_mul(decode_attention_workspace_bytes_per_head(head_dim, context))
 }
 
 /// Byte offset, within the workspace of [`DECODE_OPERATOR_ATTENTION`], of

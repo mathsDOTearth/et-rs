@@ -157,14 +157,20 @@ impl AttentionShape {
         }
     }
 
-    /// Number of f32 elements of Q (and of O).
+    /// Number of f32 elements of Q (and of O); `usize::MAX` if the count
+    /// overflows.
     pub fn q_elements(&self) -> usize {
-        self.batch_heads as usize * self.seq_q as usize * self.head_dim as usize
+        (self.batch_heads as usize)
+            .saturating_mul(self.seq_q as usize)
+            .saturating_mul(self.head_dim as usize)
     }
 
-    /// Number of f32 elements of K (and of V, in either layout).
+    /// Number of f32 elements of K (and of V, in either layout);
+    /// `usize::MAX` if the count overflows.
     pub fn kv_elements(&self) -> usize {
-        self.batch_heads as usize * self.seq_kv as usize * self.head_dim as usize
+        (self.batch_heads as usize)
+            .saturating_mul(self.seq_kv as usize)
+            .saturating_mul(self.head_dim as usize)
     }
 
     /// Floating-point operations of the two matrix products as the kernel
