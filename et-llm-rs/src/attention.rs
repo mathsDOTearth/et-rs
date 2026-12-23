@@ -41,6 +41,7 @@
 //! }
 //! ```
 
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -257,6 +258,10 @@ pub fn next_launch_epoch() -> u32 {
 }
 
 /// Device buffers of one attention launch.
+///
+/// Q, K and V are only read and may overlap one another. O may coincide with
+/// Q, which it then replaces, and must otherwise be disjoint from the inputs.
+/// The workspace must be disjoint from every other buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionBuffers {
     /// Device address of Q, `[batch_heads][seq_q][head_dim]` f32.
@@ -289,6 +294,44 @@ fn limit(message: String) -> Error {
     Error::Limit(format!("attention: {message}"))
 }
 
+/// Bytes of an f32 tensor of `sequence` rows of `head_dim` elements per head
+/// of `shape`, or `None` if the count overflows.
+fn tensor_bytes(shape: &AttentionShape, sequence: u32) -> Option<u64> {
+    (u64::from(shape.batch_heads) * u64::from(sequence))
+        .checked_mul(u64::from(shape.head_dim))?
+        .checked_mul(4)
+}
+
+/// The address range of the buffer `name` of `bytes` bytes at `base`.
+///
+/// # Errors
+/// [`Error::Limit`] when `base` is zero or not [`TENSOR_ALIGN`]-byte
+/// aligned, `bytes` is `None`, or the range overflows the address space.
+fn buffer_range(name: &str, base: u64, bytes: Option<u64>) -> Result<Range<u64>> {
+    if base == 0 || !base.is_multiple_of(TENSOR_ALIGN as u64) {
+        return Err(limit(format!(
+            "{name} at {base:#x} must be nonzero and {TENSOR_ALIGN}-byte aligned"
+        )));
+    }
+    match bytes.and_then(|bytes| base.checked_add(bytes)) {
+        Some(end) => Ok(base..end),
+        None => Err(limit(format!(
+            "{name} at {base:#x} overflows the address space"
+        ))),
+    }
+}
+
+/// Checks that two named buffers are disjoint.
+fn check_disjoint(first: (&str, &Range<u64>), second: (&str, &Range<u64>)) -> Result<()> {
+    if first.1.start < second.1.end && second.1.start < first.1.end {
+        return Err(limit(format!(
+            "{} at {:#x} overlaps {} at {:#x}",
+            first.0, first.1.start, second.0, second.1.start
+        )));
+    }
+    Ok(())
+}
+
 /// Validates `shape`, `buffers` and `n_shires` and builds the kernel
 /// arguments for a launch with the given `epoch` (see [`next_launch_epoch`]).
 /// Shire presence is not checked here; [`attention`] checks it against the
@@ -304,9 +347,11 @@ fn limit(message: String) -> Error {
 /// - `epoch` is zero;
 /// - the schedule requires causal masking and `causal` is not set, or is
 ///   [`Schedule::SplitPairs`] with more than `32 n_shires` tasks;
-/// - an address is not [`TENSOR_ALIGN`]-byte aligned, or a buffer extent
-///   overflows the address space;
-/// - the workspace is smaller than [`attention_workspace_bytes`].
+/// - an address is zero or not [`TENSOR_ALIGN`]-byte aligned, or a buffer
+///   extent overflows the address space;
+/// - the workspace is smaller than [`attention_workspace_bytes`];
+/// - O overlaps K or V, or overlaps Q without coinciding with it, or the
+///   workspace overlaps another buffer.
 pub fn attention_args(
     shape: &AttentionShape,
     buffers: &AttentionBuffers,
@@ -361,30 +406,6 @@ pub fn attention_args(
         )));
     }
 
-    let q_bytes = (shape.q_elements() as u64).checked_mul(4);
-    let kv_bytes = (shape.kv_elements() as u64).checked_mul(4);
-    for (name, base, bytes) in [
-        ("Q", buffers.q, q_bytes),
-        ("K", buffers.k, kv_bytes),
-        ("V", buffers.v, kv_bytes),
-        ("O", buffers.o, q_bytes),
-        (
-            "workspace",
-            buffers.workspace.addr,
-            Some(buffers.workspace.size),
-        ),
-    ] {
-        if base % TENSOR_ALIGN as u64 != 0 {
-            return Err(limit(format!(
-                "{name} at {base:#x} is not {TENSOR_ALIGN}-byte aligned"
-            )));
-        }
-        if bytes.and_then(|bytes| base.checked_add(bytes)).is_none() {
-            return Err(limit(format!(
-                "{name} at {base:#x} overflows the address space"
-            )));
-        }
-    }
     let required = attention_workspace_bytes(shape.head_dim, n_shires);
     if buffers.workspace.size < required {
         return Err(limit(format!(
@@ -392,6 +413,23 @@ pub fn attention_args(
              head_dim {} on {n_shires} shires",
             buffers.workspace.size, shape.head_dim
         )));
+    }
+    let q = buffer_range("Q", buffers.q, tensor_bytes(shape, shape.seq_q))?;
+    let k = buffer_range("K", buffers.k, tensor_bytes(shape, shape.seq_kv))?;
+    let v = buffer_range("V", buffers.v, tensor_bytes(shape, shape.seq_kv))?;
+    let o = buffer_range("O", buffers.o, tensor_bytes(shape, shape.seq_q))?;
+    let workspace = buffer_range("workspace", buffers.workspace.addr, Some(required))?;
+    // The inputs are only read, so they may overlap one another. O may
+    // coincide with Q, since every task reads its rows of Q before the same
+    // rows of O are written; at any other offset a task would overwrite
+    // queries that another has yet to read.
+    if o != q {
+        check_disjoint(("O", &o), ("Q", &q))?;
+    }
+    check_disjoint(("O", &o), ("K", &k))?;
+    check_disjoint(("O", &o), ("V", &v))?;
+    for other in [("Q", &q), ("K", &k), ("V", &v), ("O", &o)] {
+        check_disjoint(("workspace", &workspace), other)?;
     }
 
     Ok(AttentionArgs {
@@ -537,6 +575,65 @@ mod tests {
         let mut small = buffers(&shape, 2);
         small.workspace.size = attention_workspace_bytes(16, 2) - 64;
         assert!(is_limit(attention_args(&shape, &small, 2, 1)));
+    }
+
+    #[test]
+    fn rejects_zero_addresses_and_overlapping_buffers() {
+        // Q and O differ in extent from K and V.
+        let shape = AttentionShape::new(2, 16, 32, 16);
+        let valid = buffers(&shape, 1);
+        assert!(attention_args(&shape, &valid, 1, 1).is_ok());
+
+        let rejects = |case: &str, change: &dyn Fn(&mut AttentionBuffers)| {
+            let mut changed = valid;
+            change(&mut changed);
+            assert!(is_limit(attention_args(&shape, &changed, 1, 1)), "{case}");
+        };
+        rejects("Q at zero", &|b| b.q = 0);
+        rejects("K at zero", &|b| b.k = 0);
+        rejects("V at zero", &|b| b.v = 0);
+        rejects("O at zero", &|b| b.o = 0);
+        rejects("workspace at zero", &|b| b.workspace.addr = 0);
+        rejects("O on K", &|b| b.o = b.k);
+        rejects("O on V", &|b| b.o = b.v);
+        rejects("O on the last line of V", &|b| b.o -= 64);
+        rejects("O one line into Q", &|b| b.o = b.q + 64);
+        rejects("workspace on Q", &|b| b.workspace.addr = b.q);
+        rejects("workspace on K", &|b| b.workspace.addr = b.k);
+        rejects("workspace on V", &|b| b.workspace.addr = b.v);
+        rejects("workspace on O", &|b| b.workspace.addr = b.o);
+        rejects("workspace on the last line of O", &|b| {
+            b.workspace.addr -= 64
+        });
+    }
+
+    #[test]
+    fn accepts_shared_inputs_and_output_in_place_of_q() {
+        let shape = AttentionShape::new(2, 32, 32, 16);
+        let mut shared = buffers(&shape, 1);
+        shared.k = shared.q;
+        shared.v = shared.q;
+        assert!(attention_args(&shape, &shared, 1, 1).is_ok());
+
+        let mut in_place = buffers(&shape, 1);
+        in_place.o = in_place.q;
+        assert!(attention_args(&shape, &in_place, 1, 1).is_ok());
+        // Q, and therefore O, coincides with K.
+        in_place.k = in_place.q;
+        assert!(is_limit(attention_args(&shape, &in_place, 1, 1)));
+    }
+
+    #[test]
+    fn rejects_extents_that_overflow() {
+        // 2^31 * 2^31 * 16 elements wrap to zero in 64 bits.
+        let shape = AttentionShape::new(1 << 31, 1 << 31, 1 << 31, 16);
+        let valid = buffers(&AttentionShape::new(1, 16, 16, 16), 1);
+        assert!(is_limit(attention_args(&shape, &valid, 1, 1)));
+
+        let small = AttentionShape::new(1, 16, 16, 16);
+        let mut last = valid;
+        last.o = u64::MAX - 63;
+        assert!(is_limit(attention_args(&small, &last, 1, 1)));
     }
 
     #[test]

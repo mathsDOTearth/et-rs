@@ -99,6 +99,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   results without an error. Each run now gives every split matrix-vector
   product and split attention a fresh epoch. Programs built anew for each
   run, as `Decoder` builds them, were not affected.
+- `attention::attention_args`, and with it `attention::attention`, accepted
+  zero addresses and overlapping buffers, and extents that overflow 64
+  bits. An output over K or V, or a workspace over any other buffer, was
+  then overwritten while in use, giving wrong results without an error.
+  These arguments are now rejected with `Error::Limit`. The output may
+  still coincide with Q, and Q, K and V may overlap one another.
 
 ## [0.8.0] - 2026-12-22
 

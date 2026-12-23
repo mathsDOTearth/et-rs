@@ -397,8 +397,10 @@ impl AttentionSchedule {
 ///
 /// # Constraints
 /// `seq_q`, `seq_kv` and `head_dim` are nonzero multiples of
-/// [`ATTENTION_BLOCK`]; all addresses are 64-byte aligned; with `causal`
-/// set, `seq_q == seq_kv`; [`schedule`](Self::schedule) is valid for the
+/// [`ATTENTION_BLOCK`]; all addresses are nonzero and 64-byte aligned; O is
+/// disjoint from K and V, and either coincides with Q or is disjoint from it;
+/// the workspace is disjoint from every other buffer; with `causal` set,
+/// `seq_q == seq_kv`; [`schedule`](Self::schedule) is valid for the
 /// shape (see [`AttentionSchedule::new`]); `epoch` is nonzero. The host
 /// launcher `et_llm::attention::attention` checks these before launch.
 ///
