@@ -161,6 +161,10 @@ same image. It needs an image built with the feature
 cargo run --release -p et-llm-rs --example attention_timing -- et-llm-k-rs/target/attention-timing/riscv64imac-unknown-none-elf/release/decode-rs [launches] [n_shires]
 ```
 
+With the feature `attention-late-chunk` in place of `attention-timing`, one
+chunk is started late in half of the launches, which shows whether the polling
+of its flags by the other shires slows its computation.
+
 The host-only unit tests run with `cargo test -p et-llm-rs`.
 
 ## Licence

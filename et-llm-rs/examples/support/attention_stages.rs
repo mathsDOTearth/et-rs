@@ -127,6 +127,29 @@ pub fn print_stages(
         Extreme::of(combinations().map(|(h, c)| (line(h, c, 1)[word], (h, c))))
             .print(stage, shape, chunks, n_shires);
     }
+    // The shires of the items that took longer than half a stall.
+    let mut late = vec![0_u32; n_shires as usize];
+    for (head, chunk) in items() {
+        let item = line(head, chunk, 0);
+        if item[1] + item[2] + item[3] > STALL_CYCLES / 2 {
+            let (shire, _) = decode_attention_worker(
+                head,
+                chunk,
+                chunks,
+                shape.query_heads,
+                shape.kv_heads,
+                n_shires,
+            );
+            late[shire as usize] += 1;
+        }
+    }
+    if late.iter().any(|&count| count > 0) {
+        print!("      items above {} cycles:", STALL_CYCLES / 2);
+        for (shire, count) in late.iter().enumerate().filter(|&(_, &count)| count > 0) {
+            print!(" {count} of shire {shire};");
+        }
+        println!();
+    }
     // The flag waited for longest, with the stages of the item that raised
     // it.
     if let Some((head, chunk)) = combinations().max_by_key(|&(h, c)| line(h, c, 1)[2]) {

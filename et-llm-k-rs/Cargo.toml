@@ -18,6 +18,10 @@ build = "build.rs"
 # in its workspace, and pauses between polls in launches of odd epoch; for the
 # et-llm-rs `attention_timing` example only.
 attention-timing = []
+# As `attention-timing`; in addition, the workers of one chunk start late in
+# two launches of every four, so that the other shires poll the flags of that
+# chunk whilst it is computed.
+attention-late-chunk = ["attention-timing"]
 
 [dependencies]
 et-abi = { path = "../et-abi", version = "0.7.0" }

@@ -33,6 +33,14 @@
 //! - a long wait with every item short: a raised flag was not observed;
 //! - a long single poll: the eviction or the load of a flag line was delayed.
 //!
+//! With the feature `attention-late-chunk` in place of `attention-timing`,
+//! the 32 workers of chunk 5 start about a million cycles late in two
+//! launches of every four, so that the combining workers of the other shires
+//! poll the flags of that chunk throughout its computation. The durations of
+//! that chunk are reported for each polling mode, with and without the
+//! delay: if they grow with the delay under continuous polling only, the
+//! polling slows the shire that it waits for.
+//!
 //! Every output must be free of NaN, with which it is prefilled, and equal
 //! bit for bit to that of the first launch; the `decode` example compares
 //! the operator with a reference.
@@ -50,7 +58,7 @@
 use std::env;
 use std::time::{Duration, Instant};
 
-use et_llm::abi::decode_attention_chunks;
+use et_llm::abi::{decode_attention_chunks, decode_attention_scores_offset};
 use et_llm::decode::{
     AttentionPrefetchScope, AttentionValuePrefetch, DecodeAttentionBuffers, DecodeLauncher,
     HeadShape, KvCacheFormat, decode_attention_chunk_blocks, f16_bits_flushed,
@@ -82,6 +90,10 @@ const CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValuePrefetch, u32); 6]
 /// Times, in milliseconds, for which the device is left idle before each
 /// launch, the host being occupied.
 const IDLE_MILLISECONDS: [u64; 4] = [0, 20, 100, 500];
+
+/// The chunk whose workers the feature `attention-late-chunk` delays, as in
+/// the kernel.
+const LATE_CHUNK: u32 = 5;
 
 const QUERY_HEADS: u32 = 32;
 const KV_HEADS: u32 = 8;
@@ -170,6 +182,9 @@ fn repeat_attention(
     let mut wrong_outputs = 0;
     for idle in IDLE_MILLISECONDS {
         let mut cycles: [Vec<u64>; 2] = Default::default();
+        // Longest computation and longest publication of the late chunk in
+        // each launch, by polling mode and by whether it was delayed.
+        let mut late_chunk: [[Vec<(u64, u64)>; 2]; 2] = Default::default();
         let mut stalls = [0; CONFIGURATIONS.len()];
         let (mut ordinary_printed, mut stalls_printed) = (0, 0);
         for launch in 0..launches {
@@ -208,6 +223,17 @@ fn repeat_attention(
             };
             let duration = result.timing.execute_dur;
             cycles[(epoch % 2) as usize].push(duration);
+            let (mut computation, mut publication, mut delayed) = (0, 0, false);
+            for head in 0..QUERY_HEADS {
+                let line = workspace.addr
+                    + decode_attention_scores_offset(head, HEAD_DIM, CONTEXT)
+                    + u64::from(LATE_CHUNK * chunk_blocks) * 64;
+                let words = dev.download_slice::<u64>(line, 8)?;
+                computation = computation.max(words[1]);
+                publication = publication.max(words[2] + words[3]);
+                delayed |= words[6] != 0;
+            }
+            late_chunk[(epoch % 2) as usize][usize::from(delayed)].push((computation, publication));
             let stalled = duration > STALL_CYCLES;
             let (printed, limit) = if stalled {
                 stalls[index] += 1;
@@ -243,6 +269,27 @@ fn repeat_attention(
                 durations[durations.len() * 9 / 10],
                 durations[durations.len() - 1],
             );
+        }
+        for (parity, by_delay) in late_chunk.iter_mut().enumerate() {
+            for (delayed, durations) in by_delay.iter_mut().enumerate() {
+                if durations.is_empty() {
+                    continue;
+                }
+                let count = durations.len();
+                let mut summary = |select: fn(&(u64, u64)) -> u64| {
+                    durations.sort_unstable_by_key(select);
+                    (select(&durations[count / 2]), select(&durations[count - 1]))
+                };
+                let (computation, longest_computation) = summary(|d| d.0);
+                let (publication, longest_publication) = summary(|d| d.1);
+                println!(
+                    "  idle {idle:>3} ms, {:<18} chunk {LATE_CHUNK} {:<8} {count:>3} launches: \
+                     computation median {computation}, max {longest_computation}; publication \
+                     median {publication}, max {longest_publication}",
+                    polling_mode(parity as u64),
+                    if delayed == 1 { "late," } else { "on time," },
+                );
+            }
         }
         println!("  idle {idle:>3} ms, stalls of each prefetch configuration: {stalls:?}");
     }

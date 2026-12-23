@@ -243,6 +243,8 @@ unsafe fn attend_one_chunk<const F16: bool>(
     let scores_bytes = blocks * LINE;
     let mut line_buffer = LineBuffer::new();
     #[cfg(feature = "attention-timing")]
+    let delay = timing::delay_late_chunk(args.epoch, chunk, chunks);
+    #[cfg(feature = "attention-timing")]
     let started = timestamp();
 
     // SAFETY: the caller guarantees the buffers; the code between the PS
@@ -439,7 +441,7 @@ unsafe fn attend_one_chunk<const F16: bool>(
                         published.saturating_sub(recorded),
                         started,
                         published,
-                        0,
+                        delay,
                         0,
                     ],
                 );
@@ -567,7 +569,8 @@ unsafe fn combine_output_lines(
 /// the item, which no later stage reads, with eight u64: the epoch; the
 /// cycles of the computation, of the write-back of the scores and record,
 /// and of the write-back of the flag; the times of the start and of the
-/// publication; and two zeros. After its combination it overwrites the
+/// publication; the cycles for which the start was delayed
+/// ([`timing::delay_late_chunk`]); and a zero. After its combination it overwrites the
 /// second score line, if the item has one, with those of
 /// [`Waits::finish`]. Times are those of the hart's own cycle counter.
 ///
@@ -586,6 +589,32 @@ mod timing {
 
     /// Cycles between a failed poll and the next in a launch of odd epoch.
     const POLL_PAUSE_CYCLES: u64 = 1024;
+    /// The chunk whose workers start late with `attention-late-chunk`.
+    const LATE_CHUNK: u32 = 5;
+    /// Cycles by which they start late: longer than an undisturbed launch
+    /// over 4000 positions, so that every other item is published first.
+    const LATE_CYCLES: u64 = 1 << 20;
+
+    /// With the feature `attention-late-chunk`, in launches whose epoch has
+    /// bit 1 set, holds a worker of chunk [`LATE_CHUNK`] for
+    /// [`LATE_CYCLES`] without accessing memory. Returns the cycles of the
+    /// delay, zero if none.
+    pub fn delay_late_chunk(epoch: u32, chunk: u32, chunks: u32) -> u64 {
+        if !cfg!(feature = "attention-late-chunk")
+            || epoch & 2 == 0
+            || chunk != LATE_CHUNK
+            || chunks == 1
+        {
+            return 0;
+        }
+        let start = timestamp();
+        loop {
+            let elapsed = timestamp().saturating_sub(start);
+            if elapsed >= LATE_CYCLES {
+                return elapsed;
+            }
+        }
+    }
 
     /// Writes `words` to the line at `address` and back to memory.
     ///

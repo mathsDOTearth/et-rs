@@ -99,10 +99,15 @@ known. The `attention_timing` example, with an image built with the feature
 `attention-timing`, records the durations of the computation, publication and
 waits of every worker. In 800 consecutive launches under the default prefetch
 no launch stalled, whether the workers polled the flags continuously or with
-a pause, so continuous polling alone does not cause the stalls. The example
-now also varies the prefetch configuration and the idle time before each
-launch, which differ in the `decode` example, and `decode` reports the stages
-of any attention that stalls.
+a pause, so continuous polling alone does not cause the stalls. With
+the prefetch configurations of `decode` and idle times of up to 500 ms before
+a launch, one launch in 384 stalled, for 192M cycles (f16, continuous
+polling): the longest computation and the longest write-back were both in
+shire 5, and every combination waited for chunk 5, whilst single polls
+remained short. One explanation, not yet tested, is that the workers waiting
+for a late chunk, all polling lines of equal low address bits, delay the
+memory accesses of the shire that computes it. The feature
+`attention-late-chunk` tests it by starting one chunk late.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
