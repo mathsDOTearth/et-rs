@@ -3,10 +3,9 @@
 //! the rotary table, validating argument builders and a launcher.
 //!
 //! The operators, their argument structs and the memory layouts they share
-//! with the kernels are described in [`crate::abi`] (see
-//! [`DecodeHeader`](crate::abi::DecodeHeader) and the `DECODE_OPERATOR_*`
-//! codes). One decoding step of a transformer layer is a sequence of
-//! launches:
+//! with the kernels are described in [`crate::abi`] (see [`DecodeHeader`]
+//! and the `DECODE_OPERATOR_*` codes). One decoding step of a transformer
+//! layer is a sequence of launches:
 //!
 //! ```text
 //! RMS_NORM        x -> h                       attention norm
@@ -83,6 +82,7 @@ use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, Error, LaunchOptions, LaunchResult, LoadedKernel, Result};
 
 use std::cell::{Cell, RefCell};
+use std::mem::offset_of;
 
 use et_abi::MINIONS_PER_SHIRE;
 
@@ -95,14 +95,14 @@ use crate::abi::{
     DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
     DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, EvictArgs, MATVEC_SLOT_BYTES, MatvecArgs,
-    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
-    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
-    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, SwigluArgs, decode_attention_chunks,
-    decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
-    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, EvictArgs, MATVEC_SLOT_BYTES,
+    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
+    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs,
+    SwigluArgs, decode_attention_chunks, decode_attention_pairs_per_shire,
+    decode_attention_workspace_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
     matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
     program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
     q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
@@ -1846,13 +1846,45 @@ pub fn barrier_probe_args(
     })
 }
 
-/// The launch arguments of a program: `header` followed by the phase table.
+/// Byte offset of the launch epoch within the arguments of a phase of
+/// operator `operator`, or `None` for an operator without one.
+const fn phase_epoch_offset(operator: u32) -> Option<usize> {
+    match operator {
+        DECODE_OPERATOR_MATVEC_F16
+        | DECODE_OPERATOR_MATVEC_Q8_0
+        | DECODE_OPERATOR_MATVEC_Q4_K
+        | DECODE_OPERATOR_MATVEC_Q6_K => Some(offset_of!(MatvecArgs, epoch)),
+        DECODE_OPERATOR_ATTENTION => Some(offset_of!(DecodeAttentionArgs, epoch)),
+        _ => None,
+    }
+}
+
+/// Replaces the epoch of `phase` by a fresh one ([`next_launch_epoch`]). A
+/// zero epoch, that of an unsplit phase, is kept.
+fn refresh_phase_epoch(phase: &mut [u8; PROGRAM_PHASE_BYTES]) {
+    let word = |phase: &[u8; PROGRAM_PHASE_BYTES], offset: usize| {
+        u32::from_ne_bytes(core::array::from_fn(|byte| phase[offset + byte]))
+    };
+    let operator = word(phase, offset_of!(DecodeHeader, operator));
+    if let Some(offset) = phase_epoch_offset(operator)
+        && word(phase, offset) != 0
+    {
+        phase[offset..offset + 4].copy_from_slice(&next_launch_epoch().to_ne_bytes());
+    }
+}
+
+/// The arguments of one launch of a program: `header` followed by the phase
+/// table, every split phase under a fresh epoch. The flags that a launch
+/// raises remain in the workspaces, so a second launch under the same epochs
+/// would accept the partial results of the first as its own.
 fn program_args(header: &ProgramArgs, phases: &[[u8; PROGRAM_PHASE_BYTES]]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(program_args_bytes(phases.len() as u32));
     bytes.extend_from_slice(header.as_bytes());
     bytes.resize(PROGRAM_TABLE_OFFSET, 0);
     for phase in phases {
-        bytes.extend_from_slice(phase);
+        let mut phase = *phase;
+        refresh_phase_epoch(&mut phase);
+        bytes.extend_from_slice(&phase);
     }
     bytes
 }
@@ -2691,9 +2723,9 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
 ///
 /// Each method validates its arguments as the launcher method of the same
 /// name does and appends the operator as a phase; [`run`](Self::run)
-/// launches the program. Each matrix-vector product receives an epoch of
-/// its own, so that the products of one program share the launcher's
-/// workspace. A program may be run more than once.
+/// launches the program. Each run gives every split matrix-vector product
+/// and split attention an epoch of its own, so that the phases of one
+/// program may share a workspace and a program may be run more than once.
 pub struct DecodeProgram<'l, 'a, Tr: Transport> {
     launcher: &'l DecodeLauncher<'a, Tr>,
     phases: Vec<[u8; PROGRAM_PHASE_BYTES]>,
@@ -3116,6 +3148,91 @@ mod tests {
         };
         assert_eq!(profile.phases(), 4);
         assert_eq!(profile.phase_total(DecodeOperator::Swiglu).cycles, 40);
+    }
+
+    #[test]
+    fn each_run_of_a_program_has_fresh_epochs() {
+        fn slot<A: DeviceArgs>(args: &A) -> [u8; PROGRAM_PHASE_BYTES] {
+            let mut phase = [0; PROGRAM_PHASE_BYTES];
+            phase[..args.as_bytes().len()].copy_from_slice(args.as_bytes());
+            phase
+        }
+        let shape = HeadShape {
+            query_heads: 4,
+            kv_heads: 2,
+            head_dim: 64,
+            context: 64,
+            cache_format: KvCacheFormat::F16,
+        };
+        let buffers = DecodeAttentionBuffers {
+            query: BASE,
+            key_cache: BASE + 0x10_0000,
+            value_cache: BASE + 0x20_0000,
+            output: BASE + 0x30_0000,
+            workspace: DeviceRegion {
+                addr: BASE + 0x40_0000,
+                size: shape.attention_workspace_bytes(),
+            },
+        };
+        let unsplit = decode_attention_args(1, &shape, 64, 0.125, &buffers).unwrap();
+        let split = split_decode_attention_args(unsplit, 1, 7).unwrap();
+        let mut phases = vec![slot(&split), slot(&unsplit)];
+        let matvec = MatvecArgs {
+            operator: DECODE_OPERATOR_MATVEC_F16,
+            n_shires: 1,
+            weights: BASE,
+            input: BASE,
+            addend: 0,
+            output: BASE,
+            rows: 16,
+            cols: 512,
+            split_columns: 256,
+            epoch: 7,
+            workspace: BASE,
+            whole_groups: 0,
+            prefetch_lead_bytes: 0,
+        };
+        for operator in [
+            DECODE_OPERATOR_MATVEC_F16,
+            DECODE_OPERATOR_MATVEC_Q8_0,
+            DECODE_OPERATOR_MATVEC_Q4_K,
+            DECODE_OPERATOR_MATVEC_Q6_K,
+        ] {
+            phases.push(slot(&MatvecArgs { operator, ..matvec }));
+        }
+        phases.push(slot(&swiglu_args(1, BASE, BASE, 64).unwrap()));
+        let header = ProgramArgs {
+            operator: DECODE_OPERATOR_PROGRAM,
+            n_shires: 1,
+            phases: phases.len() as u32,
+            reserved: 0,
+            record: 0,
+            phase_record: 0,
+        };
+
+        let mut epochs = vec![7];
+        for _ in 0..2 {
+            let bytes = program_args(&header, &phases);
+            for (index, phase) in phases.iter().enumerate() {
+                let start = PROGRAM_TABLE_OFFSET + index * PROGRAM_PHASE_BYTES;
+                let mut sent = bytes[start..start + PROGRAM_PHASE_BYTES].to_vec();
+                // The unsplit attention (1) and the SwiGLU (6) are unchanged.
+                if index != 1 && index != 6 {
+                    let offset = if index == 0 {
+                        offset_of!(DecodeAttentionArgs, epoch)
+                    } else {
+                        offset_of!(MatvecArgs, epoch)
+                    };
+                    let epoch = u32::from_ne_bytes(sent[offset..offset + 4].try_into().unwrap());
+                    assert_ne!(epoch, 0);
+                    assert!(!epochs.contains(&epoch), "epoch {epoch} is repeated");
+                    epochs.push(epoch);
+                    sent[offset..offset + 4].copy_from_slice(&7_u32.to_ne_bytes());
+                }
+                assert_eq!(sent, phase, "phase {index}");
+            }
+        }
+        assert_eq!(epochs.len(), 1 + 2 * 5);
     }
 
     #[test]

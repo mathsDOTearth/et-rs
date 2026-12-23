@@ -1133,10 +1133,9 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// then fails with the status of the first failure. A barrier that times
 /// out fails the launch at once.
 ///
-/// Split matrix-vector products of different phases may share a workspace,
-/// as the barrier between them orders their use of it, provided each has an
-/// epoch distinct from that of the phase before it which used the
-/// workspace.
+/// Split phases may share a workspace, as the barrier between them orders
+/// their use of it, provided each has an epoch distinct from that of every
+/// earlier use of the workspace, in this launch or a previous one.
 ///
 /// # Record
 /// When `record` is nonzero, worker 0 adds, for each phase, one to the

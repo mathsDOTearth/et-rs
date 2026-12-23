@@ -90,6 +90,16 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - `decode::f16_bits_from_f32` and `decode::f16_bits_flushed` delegate to
   the integer conversions of the ABI; their results are unchanged.
 
+### Fixed
+
+- A `DecodeProgram` run more than once launched every run under the epochs
+  assigned when its phases were appended. The flags left in the workspace
+  by the first run then satisfied the combining workers of the next, which
+  could read partial results before they were recomputed and return wrong
+  results without an error. Each run now gives every split matrix-vector
+  product and split attention a fresh epoch. Programs built anew for each
+  run, as `Decoder` builds them, were not affected.
+
 ## [0.8.0] - 2026-12-22
 
 Version 0.8.0, requiring the SDK crates at 0.7.0: a per-phase cycle
