@@ -28,7 +28,7 @@ operators are unchanged. Source changes are required where a `DecoderShape`,
   with any whole number of value heads for each key head. Retrieval and
   update take two passes over an f32 state laid out by groups of 16 rows
   (`abi::delta_rule_state_index`), with a rolling L2 prefetch of the state
-  (`DecodeLauncher::set_delta_rule_prefetch_lead_bytes`, initially 1 KB). At
+  (`DecodeLauncher::set_delta_rule_prefetch_lead_bytes`, initially 2 KB). At
   position 0 the state is not read, so that a sequence begins without a
   reset.
 - `DECODE_OPERATOR_GATE` (`gate`, `GateActivation`, `GateNorm`,

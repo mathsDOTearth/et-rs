@@ -1190,8 +1190,10 @@ pub const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
 /// Initial L2 prefetch lead of the state in the delta rules of a
 /// [`DecodeLauncher`], in bytes (see [`DeltaRuleArgs::prefetch_lead_bytes`]).
-/// The `decode` example compares it with other leads.
-pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 1024;
+/// On aifoundry3, in the `decode` example, a lead of 2 KB takes 0.84 of the
+/// cycles without prefetch for 16 value heads of 128 and 0.90 for 32; leads
+/// of 512 bytes and 1 KB lie within 0.04 of it.
+pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 2048;
 
 /// Columns of each split of a `rows x cols` f16 matrix-vector product on
 /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for an

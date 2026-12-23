@@ -86,9 +86,14 @@ llama.cpp through et-llama.
 
 ### 0.10.0: hybrid layers (milestone 5, Qwen3.5)
 
-The items below are written and pass the host tests; they are ticked once
-the `decode` example passes on hardware and et-llama agrees with its host
-reference on Qwen3.5.
+The items below are written, and pass the host tests and the `decode`
+example on hardware (2026-12-23); they are ticked once et-llama agrees with
+its host reference on Qwen3.5.
+
+One observation of that run is open. Attention over 4000 positions of an f16
+cache (32:8, d 128) gave correct results in all 18 launches, but some took up
+to 126M cycles (0.2 s at 600 MHz), against 0.3M to 0.6M earlier the same day
+with the same attention kernel. The cause is not known.
 
 - [ ] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
