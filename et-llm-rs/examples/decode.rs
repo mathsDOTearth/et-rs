@@ -93,6 +93,7 @@
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 
 use std::env;
+use std::time::Instant;
 
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
@@ -111,6 +112,10 @@ use et_llm::decode::{
     rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+
+#[path = "support/attention_stages.rs"]
+mod attention_stages;
+use attention_stages::{STALL_CYCLES, polling_mode, print_stages, recorded_epoch};
 
 /// Absolute tolerance of each attention output, as in the `attention`
 /// example: every output is a convex combination of values in [-1, 1), and
@@ -242,6 +247,7 @@ struct Bench<'a> {
     dev: &'a Device,
     launcher: DecodeLauncher<'a, et_soc1::transport::IoctlTransport>,
     clock_mhz: Option<u32>,
+    n_shires: u32,
 }
 
 impl Bench<'_> {
@@ -307,6 +313,7 @@ fn main() -> Result<()> {
         dev: &dev,
         launcher: DecodeLauncher::new(&dev, &kernel, n_shires)?,
         clock_mhz: dev.properties()?.minion_boot_freq,
+        n_shires,
     };
     println!("decode-rs on {n_shires} shires");
 
@@ -2797,7 +2804,9 @@ const ATTENTION_PREFETCH_CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValu
 /// keys and values, so every run reads them from memory); each run is
 /// checked, and the minimum, median and maximum cycle counts of each
 /// configuration are reported with the median relative to that without
-/// prefetch.
+/// prefetch. A launch above [`STALL_CYCLES`] is reported separately, with
+/// the durations of its stages if the image was built with the feature
+/// `attention-timing`.
 fn attention_prefetch_case(
     bench: &Bench,
     name: &str,
@@ -2818,6 +2827,7 @@ fn attention_prefetch_case(
     let initial_value_prefetch = bench.launcher.attention_value_prefetch();
 
     let mut check = Check::new(&name);
+    let mut previous_end: Option<Instant> = None;
     let mut cycles =
         vec![Vec::with_capacity(PREFETCH_REPEATS); ATTENTION_PREFETCH_CONFIGURATIONS.len()];
     for _ in 0..PREFETCH_REPEATS {
@@ -2828,7 +2838,11 @@ fn attention_prefetch_case(
             bench.launcher.set_attention_prefetch_lead_bytes(lead);
             bench.launcher.set_attention_prefetch_scope(scope);
             bench.launcher.set_attention_value_prefetch(value_prefetch);
+            let launched = Instant::now();
             let result = operands.attend(bench, shape, positions, output.addr());
+            let wall = launched.elapsed();
+            let idle = previous_end.map(|end| launched.duration_since(end));
+            previous_end = Some(Instant::now());
             bench
                 .launcher
                 .set_attention_prefetch_lead_bytes(initial_lead);
@@ -2838,6 +2852,31 @@ fn attention_prefetch_case(
                 .set_attention_value_prefetch(initial_value_prefetch);
             let result = result?;
             let device = bench.dev.download(&output)?;
+            if result.timing.execute_dur > STALL_CYCLES {
+                print!(
+                    "    STALLED: {scope:?} {value_prefetch:?} lead {lead}, {} cycles, {:.3} ms \
+                     on the host",
+                    result.timing.execute_dur,
+                    wall.as_secs_f64() * 1e3,
+                );
+                if let Some(idle) = idle {
+                    print!(", {:.1} ms after the last", idle.as_secs_f64() * 1e3);
+                }
+                match recorded_epoch(bench.dev, operands.workspace)? {
+                    Some(epoch) => {
+                        println!(", {}", polling_mode(epoch));
+                        print_stages(
+                            bench.dev,
+                            operands.workspace,
+                            shape,
+                            positions,
+                            epoch,
+                            bench.n_shires,
+                        )?;
+                    }
+                    None => println!(),
+                }
+            }
             check.absorb(operands.check(
                 &format!("{name}, {scope:?} {value_prefetch:?} lead {lead}"),
                 shape,

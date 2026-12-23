@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["esperanto", "et-soc-1", "attention", "transformer", "llm"]
 categories = ["hardware-support", "science", "no-std"]
 rust-version = "1.98"
-include = ["src/**/*.rs", "examples/*.rs", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["src/**/*.rs", "examples/**/*.rs", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 # The library is `et_llm`. Its `abi` module (kernel launch-argument structs) is
 # no_std and dependency-free apart from et-abi, so that the device crate

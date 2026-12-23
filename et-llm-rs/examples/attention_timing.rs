@@ -16,10 +16,15 @@
 //!   launch of odd epoch.
 //!
 //! Consecutive launches have consecutive epochs, so the two modes alternate
-//! under the same conditions. For each cache format the example reports the
-//! distribution of the launch cycles of each mode, the number of launches
-//! above the stall threshold, and the stage durations of the first launches
-//! of each mode and of the first stalls:
+//! under the same conditions. In 800 launches without a pause between them,
+//! under the default prefetch, no launch stalled. The example therefore
+//! reproduces two further conditions of the `decode` example, in which the
+//! stalls were seen: the launches cycle through its six prefetch
+//! configurations, and the device is left idle before each launch, for 0,
+//! 20, 100 or 500 ms, as whilst the host checks an output. For each cache
+//! format and idle time it reports the distribution of the launch cycles of
+//! each mode, the stalls of each mode and configuration, and the stage
+//! durations of the first launch and of the first stalls:
 //!
 //! - all stages short in a stalled launch: the time was lost outside the
 //!   operator;
@@ -38,30 +43,45 @@
 //!   cargo run --release -p et-llm-rs --example attention_timing --
 //!      <decode-rs> [launches] [n_shires]
 //!
-//! `launches` is the number of launches of each cache format, 400 by
-//! default; `n_shires` defaults to the number of consecutive shires present
+//! `launches` is the number of launches of each cache format and idle time,
+//! 48 by default; `n_shires` defaults to the number of consecutive shires present
 //! from shire 0.
 
 use std::env;
+use std::time::{Duration, Instant};
 
-use et_llm::abi::{
-    DECODE_BLOCK, decode_attention_chunks, decode_attention_scores_offset, decode_attention_worker,
-};
+use et_llm::abi::decode_attention_chunks;
 use et_llm::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, KvCacheFormat,
-    decode_attention_chunk_blocks, f16_bits_flushed,
+    AttentionPrefetchScope, AttentionValuePrefetch, DecodeAttentionBuffers, DecodeLauncher,
+    HeadShape, KvCacheFormat, decode_attention_chunk_blocks, f16_bits_flushed,
 };
-use et_soc1::{Device, DeviceRegion, Error, Result};
+use et_soc1::{Device, Error, Result};
 
-/// Launches longer than this, in cycles, count as stalled; undisturbed
-/// launches of this shape take 0.3 to 1.1 million.
-const STALL_CYCLES: u64 = 2_000_000;
-/// Undisturbed launches of each polling mode whose stages are printed.
-const DETAILED_ORDINARY: usize = 2;
-/// Stalled launches of each polling mode whose stages are printed.
-const DETAILED_STALLS: usize = 6;
-/// Words of one timing line.
-const LINE_WORDS: usize = 8;
+#[path = "support/attention_stages.rs"]
+mod attention_stages;
+use attention_stages::{STALL_CYCLES, polling_mode, print_stages, recorded_epoch};
+
+/// Undisturbed launches of each idle time whose stages are printed.
+const DETAILED_ORDINARY: usize = 1;
+/// Stalled launches of each idle time whose stages are printed.
+const DETAILED_STALLS: usize = 4;
+/// Leads, in bytes, scopes and value prefetches of the prefetch, as compared
+/// by the `decode` example, in its order.
+const CONFIGURATIONS: [(AttentionPrefetchScope, AttentionValuePrefetch, u32); 6] = {
+    use AttentionPrefetchScope::{EveryHead, FirstHead};
+    use AttentionValuePrefetch::{WithOutput, WithScores};
+    [
+        (FirstHead, WithOutput, 0),
+        (EveryHead, WithScores, 512),
+        (FirstHead, WithScores, 512),
+        (FirstHead, WithOutput, 512),
+        (FirstHead, WithOutput, 1024),
+        (FirstHead, WithOutput, 2048),
+    ]
+};
+/// Times, in milliseconds, for which the device is left idle before each
+/// launch, the host being occupied.
+const IDLE_MILLISECONDS: [u64; 4] = [0, 20, 100, 500];
 
 const QUERY_HEADS: u32 = 32;
 const KV_HEADS: u32 = 8;
@@ -80,99 +100,6 @@ impl XorShift {
         self.0 ^= self.0 << 17;
         ((self.0 >> 40) as f32 / (1_u32 << 23) as f32) - 1.0
     }
-}
-
-/// The largest and the median of one duration over the workers, and the item
-/// `(head, chunk)` of the largest.
-struct Extreme {
-    largest: u64,
-    median: u64,
-    item: (u32, u32),
-}
-
-impl Extreme {
-    /// `values` must not be empty.
-    fn of(values: impl Iterator<Item = (u64, (u32, u32))>) -> Self {
-        let mut sorted: Vec<_> = values.collect();
-        sorted.sort_unstable();
-        let (largest, item) = sorted[sorted.len() - 1];
-        Self {
-            largest,
-            median: sorted[sorted.len() / 2].0,
-            item,
-        }
-    }
-
-    fn print(&self, stage: &str, chunks: u32, n_shires: u32) {
-        let (head, chunk) = self.item;
-        let (shire, minion) =
-            decode_attention_worker(head, chunk, chunks, QUERY_HEADS, KV_HEADS, n_shires);
-        println!(
-            "      {stage:<26} median {:>10}, longest {:>10} (head {head}, chunk {chunk}, \
-             shire {shire}, Minion {minion})",
-            self.median, self.largest
-        );
-    }
-}
-
-/// Prints the stage durations that the launch `epoch` left in the workspace.
-fn print_stages(
-    dev: &Device,
-    workspace: DeviceRegion,
-    chunk_blocks: u32,
-    epoch: u64,
-    n_shires: u32,
-) -> Result<()> {
-    let words = dev.download_slice::<u64>(workspace.addr, (workspace.size / 8) as usize)?;
-    let chunks = decode_attention_chunks(POSITIONS, chunk_blocks);
-    let combining = chunks.min(HEAD_DIM / DECODE_BLOCK);
-    let line = |head: u32, chunk: u32, index: usize| {
-        let scores = decode_attention_scores_offset(head, HEAD_DIM, CONTEXT) as usize / 8;
-        let first = scores + (chunk * chunk_blocks) as usize * LINE_WORDS + index * LINE_WORDS;
-        &words[first..first + LINE_WORDS]
-    };
-    let items = || (0..QUERY_HEADS).flat_map(move |head| (0..chunks).map(move |c| (head, c)));
-    let combinations =
-        || (0..QUERY_HEADS).flat_map(move |head| (0..combining).map(move |c| (head, c)));
-
-    let missing = items().filter(|&(h, c)| line(h, c, 0)[0] != epoch).count()
-        + combinations()
-            .filter(|&(h, c)| line(h, c, 1)[0] != epoch)
-            .count();
-    if missing > 0 {
-        println!("      {missing} timing lines are not of this launch; stages omitted");
-        return Ok(());
-    }
-    for (stage, word) in [
-        ("computation", 1),
-        ("write-back of record", 2),
-        ("write-back of flag", 3),
-    ] {
-        Extreme::of(items().map(|(h, c)| (line(h, c, 0)[word], (h, c))))
-            .print(stage, chunks, n_shires);
-    }
-    for (stage, word) in [
-        ("waits of a combination", 1),
-        ("longest wait for a flag", 2),
-        ("longest single poll", 5),
-        ("polls (count)", 4),
-        ("combination after waits", 6),
-    ] {
-        Extreme::of(combinations().map(|(h, c)| (line(h, c, 1)[word], (h, c))))
-            .print(stage, chunks, n_shires);
-    }
-    // The flag waited for longest, with the stages of the item that raised
-    // it.
-    if let Some((head, chunk)) = combinations().max_by_key(|&(h, c)| line(h, c, 1)[2]) {
-        let awaited = line(head, chunk, 1)[3] as u32;
-        let item = line(head, awaited, 0);
-        println!(
-            "      the longest wait was for chunk {awaited} of head {head}: computation {}, \
-             record {}, flag {}",
-            item[1], item[2], item[3]
-        );
-    }
-    Ok(())
 }
 
 /// Repeats the attention with caches of `format`; returns whether every
@@ -235,71 +162,89 @@ fn repeat_attention(
     };
 
     println!(
-        "{format:?} caches, {launches} launches, {} chunks of {chunk_blocks} blocks",
+        "{format:?} caches, {launches} launches after each idle time, {} chunks of \
+         {chunk_blocks} blocks",
         decode_attention_chunks(POSITIONS, chunk_blocks)
     );
-    const MODES: [&str; 2] = ["continuous polling", "paused polling"];
-    let mut cycles: [Vec<u64>; 2] = Default::default();
-    let mut ordinary_printed = [0; 2];
-    let mut stalls_printed = [0; 2];
     let mut first_output: Option<Vec<u32>> = None;
     let mut wrong_outputs = 0;
-    for launch in 0..launches {
-        dev.write_buffer(&output, &unwritten)?;
-        let result =
-            launcher.attention(&shape, POSITIONS, 1.0 / (HEAD_DIM as f32).sqrt(), &buffers)?;
-        let device = dev.download(&output)?;
-        let bits: Vec<u32> = device.iter().map(|value| value.to_bits()).collect();
-        let complete = device.iter().all(|value| !value.is_nan());
-        if !complete || first_output.as_ref().is_some_and(|first| *first != bits) {
-            wrong_outputs += 1;
-        }
-        first_output.get_or_insert(bits);
+    for idle in IDLE_MILLISECONDS {
+        let mut cycles: [Vec<u64>; 2] = Default::default();
+        let mut stalls = [0; CONFIGURATIONS.len()];
+        let (mut ordinary_printed, mut stalls_printed) = (0, 0);
+        for launch in 0..launches {
+            // Shifted by one in each round, so that every configuration runs
+            // in both polling modes.
+            let index = (launch + launch / CONFIGURATIONS.len()) % CONFIGURATIONS.len();
+            let (scope, value_prefetch, lead) = CONFIGURATIONS[index];
+            launcher.set_attention_prefetch_scope(scope);
+            launcher.set_attention_value_prefetch(value_prefetch);
+            launcher.set_attention_prefetch_lead_bytes(lead);
 
-        // The first timing line of head 0 names the launch.
-        let epoch = dev.download_slice::<u64>(workspace.addr, 1)?[0];
-        if epoch == 0 || epoch > u64::from(u32::MAX) {
-            return Err(Error::Protocol(
-                "attention_timing: no timing lines; build decode-rs with --features \
-                 attention-timing"
-                    .to_owned(),
-            ));
+            // Occupied rather than asleep, as whilst checking an output.
+            let idle_from = Instant::now();
+            while idle_from.elapsed() < Duration::from_millis(idle) {
+                std::hint::spin_loop();
+            }
+            dev.write_buffer(&output, &unwritten)?;
+            let launched = Instant::now();
+            let result =
+                launcher.attention(&shape, POSITIONS, 1.0 / (HEAD_DIM as f32).sqrt(), &buffers)?;
+            let wall = launched.elapsed();
+            let device = dev.download(&output)?;
+            let bits: Vec<u32> = device.iter().map(|value| value.to_bits()).collect();
+            let complete = device.iter().all(|value| !value.is_nan());
+            if !complete || first_output.as_ref().is_some_and(|first| *first != bits) {
+                wrong_outputs += 1;
+            }
+            first_output.get_or_insert(bits);
+
+            let Some(epoch) = recorded_epoch(dev, workspace)? else {
+                return Err(Error::Protocol(
+                    "attention_timing: no timing lines; build decode-rs with --features \
+                     attention-timing"
+                        .to_owned(),
+                ));
+            };
+            let duration = result.timing.execute_dur;
+            cycles[(epoch % 2) as usize].push(duration);
+            let stalled = duration > STALL_CYCLES;
+            let (printed, limit) = if stalled {
+                stalls[index] += 1;
+                (&mut stalls_printed, DETAILED_STALLS)
+            } else {
+                (&mut ordinary_printed, DETAILED_ORDINARY)
+            };
+            if *printed < limit {
+                *printed += 1;
+                println!(
+                    "    idle {idle} ms, launch {launch}, {scope:?} {value_prefetch:?} lead \
+                     {lead}, {}{}: {duration} cycles, {:.3} ms on the host",
+                    polling_mode(epoch),
+                    if stalled { ", STALLED" } else { "" },
+                    wall.as_secs_f64() * 1e3,
+                );
+                print_stages(dev, workspace, &shape, POSITIONS, epoch, n_shires)?;
+            }
         }
-        let mode = (epoch % 2) as usize;
-        let duration = result.timing.execute_dur;
-        cycles[mode].push(duration);
-        let stalled = duration > STALL_CYCLES;
-        let (printed, limit) = if stalled {
-            (&mut stalls_printed[mode], DETAILED_STALLS)
-        } else {
-            (&mut ordinary_printed[mode], DETAILED_ORDINARY)
-        };
-        if *printed < limit {
-            *printed += 1;
+        for (parity, durations) in cycles.iter_mut().enumerate() {
+            if durations.is_empty() {
+                continue;
+            }
+            durations.sort_unstable();
+            let stalled = durations.iter().filter(|&&d| d > STALL_CYCLES).count();
             println!(
-                "    launch {launch}, {}{}: {duration} cycles",
-                MODES[mode],
-                if stalled { ", STALLED" } else { "" }
+                "  idle {idle:>3} ms, {:<18} {stalled} of {} launches stalled; cycles: min {}, \
+                 median {}, 90% {}, max {}",
+                polling_mode(parity as u64),
+                durations.len(),
+                durations[0],
+                durations[durations.len() / 2],
+                durations[durations.len() * 9 / 10],
+                durations[durations.len() - 1],
             );
-            print_stages(dev, workspace, chunk_blocks, epoch, n_shires)?;
         }
-    }
-
-    for (mode, durations) in MODES.iter().zip(&mut cycles) {
-        if durations.is_empty() {
-            continue;
-        }
-        durations.sort_unstable();
-        let stalls = durations.iter().filter(|&&d| d > STALL_CYCLES).count();
-        println!(
-            "  {mode:<20} {stalls} of {} launches stalled; cycles: min {}, median {}, \
-             90% {}, max {}",
-            durations.len(),
-            durations[0],
-            durations[durations.len() / 2],
-            durations[durations.len() * 9 / 10],
-            durations[durations.len() - 1],
-        );
+        println!("  idle {idle:>3} ms, stalls of each prefetch configuration: {stalls:?}");
     }
     println!(
         "  outputs: {}",
@@ -319,7 +264,7 @@ fn main() -> Result<()> {
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
     let launches = arguments
         .next()
-        .map_or(400, |text| text.parse().expect(USAGE));
+        .map_or(48, |text| text.parse().expect(USAGE));
 
     let dev = Device::open(0)?;
     let kernel = dev.load_kernel(&elf)?;

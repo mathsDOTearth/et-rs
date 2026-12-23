@@ -96,9 +96,13 @@ correct results in every launch, but some launches take far longer than the
 cache in one run of the example, and up to 39M with an f32 cache in the next,
 with and without prefetch. No other shape is affected. The cause is not
 known. The `attention_timing` example, with an image built with the feature
-`attention-timing`, repeats this attention, records the durations of the
-computation, publication and waits of every worker, and alternates between
-continuous polling of the flags and polling with a pause.
+`attention-timing`, records the durations of the computation, publication and
+waits of every worker. In 800 consecutive launches under the default prefetch
+no launch stalled, whether the workers polled the flags continuously or with
+a pause, so continuous polling alone does not cause the stalls. The example
+now also varies the prefetch configuration and the idle time before each
+launch, which differ in the `decode` example, and `decode` reports the stages
+of any attention that stalls.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward

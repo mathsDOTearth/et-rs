@@ -149,9 +149,11 @@ EVICT launches:
 cargo run --release -p et-llm-rs --example barrier_probe -- $L/decode-rs [n_shires]
 ```
 
-`examples/attention_timing.rs` repeats an attention over 4000 positions and
-reports, for launches that take far longer than the others, how long each
-stage of the workers took. It needs an image built with the feature
+`examples/attention_timing.rs` repeats an attention over 4000 positions, with
+several prefetch configurations and idle times between launches, and reports,
+for launches that take far longer than the others, how long each stage of the
+workers took. `decode` reports the same of its own attentions when given the
+same image. It needs an image built with the feature
 `attention-timing`, from the root of the repository:
 
 ```bash
