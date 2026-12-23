@@ -40,7 +40,7 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   with an optional addend (bias or residual), split over columns and with
   an optional rolling L2 prefetch of the weights, RMS normalisation
   (cooperative within each shire for a single vector), RoPE fused with the
-  KV cache append, SwiGLU, decode attention over an f32 KV cache (split
+  KV cache append, SwiGLU, decode attention over an f32 or f16 KV cache (split
   over blocks of positions and combined by online softmax, the items of a
   GQA group in one shire, with an optional L2 prefetch of the keys and
   values), cache eviction of uploaded weights, an

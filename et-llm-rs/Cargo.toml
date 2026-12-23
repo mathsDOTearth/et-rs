@@ -1,6 +1,6 @@
 [package]
 name = "et-llm-rs"
-version = "0.8.0"
+version = "0.9.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Transformer (LLM) operators for the Esperanto ET-SoC-1: launch arguments and host launchers"

@@ -12,15 +12,15 @@ run without it.
 
 | Module | Feature | Contents |
 |--------|---------|----------|
-| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants, the f16, Q8_0, Q4_K and Q6_K weight layouts and the KV cache layout. |
+| `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants, the f16, Q8_0, Q4_K and Q6_K weight layouts and the f32 and f16 KV cache layouts. |
 | `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
-| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `RopeStyle`, `rope_table`, `pack_f16_matrix`, `pack_q8_0_matrix`, `pack_q4_k_matrix`, `pack_q6_k_matrix` and f16 conversions; the column split (with overrides per matrix shape), attention split and L2 prefetch policies of the launcher; `DecodeProgram`, which runs many operators in one launch with a device-wide barrier between them; `LaunchProfile`, the launches and cycles of each operator, and the phases and cycles of each within programs; the per-phase cycle record of programs, with the matrix shape of each phase (`MatrixShape`). |
+| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `KvCacheFormat` (f32 or f16 key/value caches), `RopeStyle`, `rope_table`, `pack_f16_matrix`, `pack_q8_0_matrix`, `pack_q4_k_matrix`, `pack_q6_k_matrix` and f16 conversions; the column split (with overrides per matrix shape), attention split and L2 prefetch policies of the launcher; `DecodeProgram`, which runs many operators in one launch with a device-wide barrier between them; `LaunchProfile`, the launches and cycles of each operator, and the phases and cycles of each within programs; the per-phase cycle record of programs, with the matrix shape of each phase (`MatrixShape`). |
 | `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer operator sequence of a Llama-family decoding step over weights placed by the caller, issued as one launch per operator or as one program (`DecodeSchedule`); the cycles of each phase of the program with its operator and matrix shape (`StepPhaseTotal`). |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.8", default-features = false }
+et-llm-rs = { version = "0.9", default-features = false }
 ```
 
 ## Fused attention

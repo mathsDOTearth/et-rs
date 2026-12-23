@@ -8,6 +8,21 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
+Version 0.9.0, requiring the SDK crates at 0.7.0: key/value caches in f16,
+which halve the memory of the caches and the bytes that attention reads,
+and a faster attention over long contexts, by a value loop over four output
+lines per pass, one prefetch per shire of each line, and value rows
+requested with the output rather than with the scores. The caches remain
+f32 unless `HeadShape::cache_format` selects `KvCacheFormat::F16`. Four
+faults are corrected, among them wrong results from a `DecodeProgram` run
+more than once. `DecodeAttentionArgs` grows from 88 to 96 bytes, so
+`decode-rs` and the host crate must be of the same version. Source changes
+are required where a `HeadShape` literal is written, which must give
+`cache_format`, and where a `match` covers one of the format and policy
+enums, which are now `#[non_exhaustive]`.
+
 ### Added
 
 - f16 key/value caches: `KvCacheFormat` (`F32`, the default, or `F16`)
@@ -922,7 +937,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...HEAD
+[0.9.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...et-llm-v0.9.0
 [0.8.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...et-llm-v0.8.0
 [0.7.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...et-llm-v0.7.0
 [0.6.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.5.0...et-llm-v0.6.0
