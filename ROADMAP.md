@@ -86,26 +86,31 @@ llama.cpp through et-llama.
 
 ### 0.10.0: hybrid layers (milestone 5, Qwen3.5)
 
-The items below are written, and pass the host tests and the `decode`
-example on hardware (2026-12-23); they are ticked once et-llama agrees with
-its host reference on Qwen3.5.
+Complete but for publication: the `decode` example passes on hardware, and
+et-llama agrees with its host reference on Qwen3.5 0.8B (2026-12-23), which
+it generates at 59.5 tokens/s.
 
-One observation of that run is open. Attention over 4000 positions of an f16
-cache (32:8, d 128) gave correct results in all 18 launches, but some took up
-to 126M cycles (0.2 s at 600 MHz), against 0.3M to 0.6M earlier the same day
-with the same attention kernel. The cause is not known.
+One observation is open. Attention over 4000 positions (32:8, d 128) gives
+correct results in every launch, but some launches take far longer than the
+0.3M to 1.1M cycles of the others: up to 126M (0.2 s at 600 MHz) with an f16
+cache in one run of the example, and up to 39M with an f32 cache in the next,
+with and without prefetch. No other shape is affected. The cause is not
+known. The `attention_timing` example, with an image built with the feature
+`attention-timing`, repeats this attention, records the durations of the
+computation, publication and waits of every worker, and alternates between
+continuous polling of the flags and polling with a pause.
 
-- [ ] A layer description whose parts differ in kind: the token mixer
+- [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
       network (`FeedForward`, dense at present, routed in 0.11.0). Both enums
       are open to further variants. The residual stream of 0.12.0 belongs to
       the whole model rather than to a layer, and will need a further change
       of `DecoderShape`.
-- [ ] Gated DeltaNet: the causal depthwise convolution with its state, the
+- [x] Gated DeltaNet: the causal depthwise convolution with its state, the
       L2 normalisation of queries and keys, the update and read of a
       128 x 128 f32 state per value head, with one or two value heads per key
       head, and the gated output norm (SiLU or sigmoid).
-- [ ] A sigmoid gate on the output of attention.
+- [x] A sigmoid gate on the output of attention.
 
 ### 0.11.0: mixture of experts (milestone 6, Qwen3.6-35B-A3B)
 

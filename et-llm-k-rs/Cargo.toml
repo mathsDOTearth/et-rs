@@ -13,6 +13,12 @@ rust-version = "1.98"
 # The linker script comes from et-k-rs through `DEP_ET_KERNEL_LINK_LD`.
 build = "build.rs"
 
+[features]
+# Diagnostic: the attention of `decode-rs` leaves the durations of its stages
+# in its workspace, and pauses between polls in launches of odd epoch; for the
+# et-llm-rs `attention_timing` example only.
+attention-timing = []
+
 [dependencies]
 et-abi = { path = "../et-abi", version = "0.7.0" }
 et-k-rs = { path = "../et-k-rs", version = "0.7.0" }

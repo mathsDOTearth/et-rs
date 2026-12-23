@@ -242,6 +242,8 @@ unsafe fn attend_one_chunk<const F16: bool>(
         + first_position * 4;
     let scores_bytes = blocks * LINE;
     let mut line_buffer = LineBuffer::new();
+    #[cfg(feature = "attention-timing")]
+    let started = timestamp();
 
     // SAFETY: the caller guarantees the buffers; the code between the PS
     // instructions uses no floating point.
@@ -412,6 +414,8 @@ unsafe fn attend_one_chunk<const F16: bool>(
             line += tile;
         }
 
+        #[cfg(feature = "attention-timing")]
+        let computed = timestamp();
         cache_writeback(scores, scores_bytes);
         if chunks == 1 {
             cache_writeback(destination, row_bytes);
@@ -419,8 +423,27 @@ unsafe fn attend_one_chunk<const F16: bool>(
             // The statistics and output lines reach L3 before the flag.
             let flag = record + (decode_attention_record_lines(args.head_dim) as usize - 1) * LINE;
             cache_writeback_to(CacheDest::L3, record, flag - record);
+            #[cfg(feature = "attention-timing")]
+            let recorded = timestamp();
             write_volatile(flag as *mut u32, args.epoch);
             cache_writeback_to(CacheDest::L3, flag, LINE);
+            #[cfg(feature = "attention-timing")]
+            {
+                let published = timestamp();
+                timing::store(
+                    scores,
+                    [
+                        u64::from(args.epoch),
+                        computed.saturating_sub(started),
+                        recorded.saturating_sub(computed),
+                        published.saturating_sub(recorded),
+                        started,
+                        published,
+                        0,
+                        0,
+                    ],
+                );
+            }
         }
     }
 }
@@ -449,6 +472,9 @@ unsafe fn combine_output_lines(
     let output = args.output as usize + head as usize * args.head_dim as usize * 4;
     let lines = (first_line as usize..output_lines).step_by(chunks as usize);
 
+    #[cfg(feature = "attention-timing")]
+    let mut waits = timing::Waits::start(args.epoch);
+
     // SAFETY: the caller guarantees the buffers. Each record is written
     // back to L3 before its flag is raised, and is invalidated only after
     // the flag is seen, so invalidation discards no data. The code between
@@ -459,7 +485,10 @@ unsafe fn combine_output_lines(
             let start = timestamp();
             loop {
                 cache_invalidate_to(CacheDest::L3, flag, LINE);
-                if read_volatile(flag as *const u32) == args.epoch {
+                let raised = read_volatile(flag as *const u32) == args.epoch;
+                #[cfg(feature = "attention-timing")]
+                waits.polled(chunk, start, raised);
+                if raised {
                     break;
                 }
                 // timestamp() guards against the late carry of hpmcounter3;
@@ -513,8 +542,134 @@ unsafe fn combine_output_lines(
             store_ps(1, destination + HIGH_HALF);
             cache_writeback(destination, LINE);
         }
+        #[cfg(feature = "attention-timing")]
+        {
+            let first_block = first_line as usize * args.chunk_blocks as usize;
+            // The second score line of the item, if it has one.
+            if args.chunk_blocks >= 2
+                && first_block + 2 <= (args.positions as usize).div_ceil(BLOCK)
+            {
+                let scores = args.workspace as usize
+                    + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
+                    + first_block * LINE;
+                timing::store(scores + LINE, waits.finish());
+            }
+        }
     }
     true
+}
+
+/// Durations of the stages of each item and combination, for the
+/// `attention_timing` example of et-llm-rs; compiled only with the feature
+/// `attention-timing`.
+///
+/// After its item is published, a worker overwrites the first score line of
+/// the item, which no later stage reads, with eight u64: the epoch; the
+/// cycles of the computation, of the write-back of the scores and record,
+/// and of the write-back of the flag; the times of the start and of the
+/// publication; and two zeros. After its combination it overwrites the
+/// second score line, if the item has one, with those of
+/// [`Waits::finish`]. Times are those of the hart's own cycle counter.
+///
+/// In a launch of odd epoch, a combining worker that finds a flag not yet
+/// raised waits for [`POLL_PAUSE_CYCLES`], without accessing memory, before
+/// it polls again; in a launch of even epoch it polls continuously, as
+/// without the feature.
+#[cfg(feature = "attention-timing")]
+mod timing {
+    use core::ptr::write_volatile;
+
+    use et_kernel::cache::cache_writeback;
+    use et_kernel::timestamp;
+
+    use crate::LINE;
+
+    /// Cycles between a failed poll and the next in a launch of odd epoch.
+    const POLL_PAUSE_CYCLES: u64 = 1024;
+
+    /// Writes `words` to the line at `address` and back to memory.
+    ///
+    /// # Safety
+    /// The line must be writable and accessed by no other hart.
+    pub unsafe fn store(address: usize, words: [u64; 8]) {
+        for (index, word) in words.into_iter().enumerate() {
+            // SAFETY: as stated by the caller.
+            unsafe { write_volatile((address + index * 8) as *mut u64, word) };
+        }
+        // SAFETY: as stated by the caller.
+        unsafe { cache_writeback(address, LINE) };
+    }
+
+    /// The waits of one combination for the flags of its records.
+    pub struct Waits {
+        epoch: u32,
+        started: u64,
+        /// End of the previous poll, or of the pause after it.
+        resumed: u64,
+        /// Time at which the last flag was seen.
+        satisfied: u64,
+        polls: u64,
+        longest_poll: u64,
+        longest_wait: u64,
+        longest_wait_chunk: u32,
+    }
+
+    impl Waits {
+        /// The state at the start of a combination of the launch `epoch`.
+        pub fn start(epoch: u32) -> Self {
+            let started = timestamp();
+            Self {
+                epoch,
+                started,
+                resumed: started,
+                satisfied: started,
+                polls: 0,
+                longest_poll: 0,
+                longest_wait: 0,
+                longest_wait_chunk: 0,
+            }
+        }
+
+        /// Records a poll of the flag of `chunk`, polled since `start`, and
+        /// pauses if the flag is not `raised` and the epoch is odd. The
+        /// duration of the first poll of a chunk includes the invalidation
+        /// of the record of the preceding chunk.
+        pub fn polled(&mut self, chunk: u32, start: u64, raised: bool) {
+            let now = timestamp();
+            self.polls += 1;
+            self.longest_poll = self.longest_poll.max(now.saturating_sub(self.resumed));
+            self.resumed = now;
+            if raised {
+                self.satisfied = now;
+                let wait = now.saturating_sub(start);
+                if wait > self.longest_wait {
+                    self.longest_wait = wait;
+                    self.longest_wait_chunk = chunk;
+                }
+            } else if !self.epoch.is_multiple_of(2) {
+                while self.resumed.saturating_sub(now) < POLL_PAUSE_CYCLES {
+                    self.resumed = timestamp();
+                }
+            }
+        }
+
+        /// The epoch; the cycles from the start to the last flag; the
+        /// longest wait for one flag and the chunk of that flag; the number
+        /// of polls and the cycles of the longest; the cycles from the last
+        /// flag to the end; and the time of the start.
+        pub fn finish(&self) -> [u64; 8] {
+            [
+                u64::from(self.epoch),
+                self.satisfied.saturating_sub(self.started),
+                self.longest_wait,
+                u64::from(self.longest_wait_chunk),
+                self.polls,
+                self.longest_poll,
+                timestamp().saturating_sub(self.satisfied),
+                self.started,
+            ]
+        }
+    }
 }
 
 /// Accumulates dimensions `j` and `j + 1` of a key block into the scores:

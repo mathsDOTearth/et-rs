@@ -41,6 +41,10 @@ operators are unchanged. Source changes are required where a `DecoderShape`,
 - The `decode` example checks the three operators, the state after every
   token included, separately and as the phases of one program, and compares
   the prefetch leads of the state.
+- The `attention_timing` example and the `attention-timing` feature of
+  `et-llm-k-rs`: a diagnostic of sporadically slow attentions over a long
+  context. The feature is off by default and leaves the ordinary image
+  unchanged.
 
 ### Changed
 

@@ -53,5 +53,13 @@ name = "stream_probe"
 path = "examples/stream_probe.rs"
 required-features = ["host"]
 
+# Stage durations of repeated attentions over a long context on hardware, to
+# locate sporadic stalls. Run with the `decode-rs` image of et-llm-k-rs built
+# with the feature `attention-timing`.
+[[example]]
+name = "attention_timing"
+path = "examples/attention_timing.rs"
+required-features = ["host"]
+
 [package.metadata.docs.rs]
 all-features = true

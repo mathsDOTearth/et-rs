@@ -149,6 +149,16 @@ EVICT launches:
 cargo run --release -p et-llm-rs --example barrier_probe -- $L/decode-rs [n_shires]
 ```
 
+`examples/attention_timing.rs` repeats an attention over 4000 positions and
+reports, for launches that take far longer than the others, how long each
+stage of the workers took. It needs an image built with the feature
+`attention-timing`, from the root of the repository:
+
+```bash
+(cd et-llm-k-rs && cargo build --release --features attention-timing --target-dir target/attention-timing)
+cargo run --release -p et-llm-rs --example attention_timing -- et-llm-k-rs/target/attention-timing/riscv64imac-unknown-none-elf/release/decode-rs [launches] [n_shires]
+```
+
 The host-only unit tests run with `cargo test -p et-llm-rs`.
 
 ## Licence
