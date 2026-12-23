@@ -8,6 +8,52 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+The operators of the hybrid layers of Qwen3.5, and a `Decoder` whose layers
+each have one of several token mixers. The arguments of the existing
+operators are unchanged. Source changes are required where a `DecoderShape`,
+`DecoderLayer` or `DecoderWeights` is written, and where
+`DecoderActivations::attention` or `qkv_products` is used.
+
+### Added
+
+- `DECODE_OPERATOR_SHORT_CONVOLUTION` (`short_convolution` of
+  `DecodeLauncher` and `DecodeProgram`, `ConvolutionShape`,
+  `pack_convolution_kernel`): the causal depthwise convolution of the
+  projections of the latest tokens, followed by SiLU. The history is a ring
+  of rows, into which the matrix-vector product of a token writes directly,
+  so that it is never copied; a row may be longer than the channels
+  convolved and hold the other projections of the token.
+- `DECODE_OPERATOR_DELTA_RULE` (`delta_rule`, `DeltaRuleShape`,
+  `DeltaRuleBuffers`): one token of the gated delta rule of Gated DeltaNet,
+  with any whole number of value heads for each key head. Retrieval and
+  update take two passes over an f32 state laid out by groups of 16 rows
+  (`abi::delta_rule_state_index`), with a rolling L2 prefetch of the state
+  (`DecodeLauncher::set_delta_rule_prefetch_lead_bytes`, initially 1 KB). At
+  position 0 the state is not read, so that a sequence begins without a
+  reset.
+- `DECODE_OPERATOR_GATE` (`gate`, `GateActivation`, `GateNorm`,
+  `GateBuffers`): the product of a vector and the SiLU or the sigmoid of a
+  gate, the vector optionally RMS-normalised by heads in the same pass.
+- `Decoder` evaluates Gated DeltaNet layers (`TokenMixer::DeltaNet`,
+  `DeltaNetLayer`, `DecoderShape::delta_net`) and attentions with a gated
+  output (`AttentionLayer::output_gate`), mixed in one model. A model with
+  recurrent layers must be given consecutive positions from zero.
+- The `decode` example checks the three operators, the state after every
+  token included, separately and as the phases of one program, and compares
+  the prefetch leads of the state.
+
+### Changed
+
+- `DecoderLayer` holds the token mixer (`TokenMixer`) and the feed-forward
+  network (`FeedForward`) of the layer as enums, both `#[non_exhaustive]`,
+  in place of the fields of the Llama form, which move to `AttentionLayer`
+  and `FeedForward::Dense`; `attention_norm` becomes `mixer_norm`.
+- `DecoderShape` gains `delta_net`, `None` for a model without recurrent
+  layers.
+- `DecoderActivations::attention` becomes `mixed`.
+- `qkv_products` and `QkvProduct` become `adjacent_products` and
+  `RowsProduct`, over any list of matrices of one column count.
+
 ## [0.9.0] - 2026-12-23
 
 Version 0.9.0, requiring the SDK crates at 0.7.0: key/value caches in f16,

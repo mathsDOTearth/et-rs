@@ -159,6 +159,15 @@
 //! [`f16_bits_flushed_from_f32_bits`], so that none is subnormal: the
 //! conversion of the device flushes subnormal inputs to zero.
 //!
+//! # Recurrent state
+//!
+//! A Gated DeltaNet layer keeps two states between tokens: the projections
+//! of the latest tokens, in a ring ([`ShortConvolutionArgs`]), and one
+//! matrix for each value head ([`DeltaRuleArgs`]), whose layout is that of
+//! [`delta_rule_state_index`]. Neither is read at position 0, so that a new
+//! sequence begins without a reset. Unlike a key/value cache, the state of
+//! an earlier position cannot be recovered from that of a later one.
+//!
 //! # Coherence
 //!
 //! The ET-SoC-1 caches are not coherent. Every operator invalidates the
@@ -214,8 +223,22 @@ pub const DECODE_OPERATOR_MATVEC_Q4_K: u32 = 11;
 /// `y = W x (+ a)` with W in the Q6_K layout and f32 accumulation
 /// ([`MatvecArgs`]).
 pub const DECODE_OPERATOR_MATVEC_Q6_K: u32 = 12;
+/// Causal depthwise convolution of the projections of the latest tokens,
+/// followed by SiLU ([`ShortConvolutionArgs`]).
+pub const DECODE_OPERATOR_SHORT_CONVOLUTION: u32 = 13;
+/// One step of the gated delta rule: retrieval from, and update of, the
+/// state matrix of each value head ([`DeltaRuleArgs`]).
+pub const DECODE_OPERATOR_DELTA_RULE: u32 = 14;
+/// Product of a vector, optionally RMS-normalised by heads, and an
+/// activation of a gate ([`GateArgs`]).
+pub const DECODE_OPERATOR_GATE: u32 = 15;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 13;
+pub const DECODE_OPERATORS: u32 = 16;
+
+/// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
+pub const DECODE_GATE_SILU: u32 = 0;
+/// [`GateArgs::activation`]: `sigmoid(x) = 1 / (1 + e^-x)`.
+pub const DECODE_GATE_SIGMOID: u32 = 1;
 
 /// [`RopeAppendArgs::style`]: dimensions `2 i` and `2 i + 1` form pair `i`
 /// (the original Llama arrangement; GGUF `llama` models).
@@ -617,6 +640,189 @@ pub struct SwigluArgs {
 // SAFETY: repr(C), two u32, two u64 and two u32 fields, no padding.
 unsafe impl DeviceArgs for SwigluArgs {}
 const _: () = assert!(core::mem::size_of::<SwigluArgs>() == 32);
+
+/// Arguments of [`DECODE_OPERATOR_SHORT_CONVOLUTION`]: for each channel `c`
+/// and a token at position `t`,
+///
+/// ```text
+/// output[c] = silu(sum_{j < K} weights[j, c] x_{t - K + 1 + j}[c])
+/// ```
+///
+/// with `K = kernel_length` and `x_s[c]` the projection of channel `c` of
+/// the token at position `s`, zero for `s < 0`.
+///
+/// # Ring
+/// The projections of the latest tokens form a ring of `ring_rows` rows of
+/// `stride` f32: that of the token at position `s` is row `s % ring_rows`
+/// ([`convolution_ring_row_offset`]), of which the leading `channels`
+/// elements are convolved. The producer writes the row of the current token
+/// before this operator runs, so that the history is never copied, and the
+/// elements beyond `channels` are free for other projections of the same
+/// product. The operator does not read the rows of positions below zero;
+/// the ring therefore needs no initialisation at the start of a sequence.
+///
+/// # Weights
+/// `kernel_length` rows of `channels` f32, row 0 applying to the oldest
+/// token: the transpose of the GGUF tensor, which holds the `kernel_length`
+/// weights of each channel consecutively.
+///
+/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortConvolutionArgs {
+    /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the ring, `ring_rows stride` f32.
+    pub projections: u64,
+    /// Device address of the weights, `kernel_length channels` f32.
+    pub weights: u64,
+    /// Device address of the output, `channels` f32.
+    pub output: u64,
+    /// Channels; a nonzero multiple of [`DECODE_BLOCK`].
+    pub channels: u32,
+    /// Elements of one row of the ring; a multiple of [`DECODE_BLOCK`] and
+    /// at least `channels`.
+    pub stride: u32,
+    /// Tokens spanned by the kernel; nonzero.
+    pub kernel_length: u32,
+    /// Rows of the ring; at least `kernel_length + tokens - 1`.
+    pub ring_rows: u32,
+    /// Position of the token within its sequence.
+    pub position: u32,
+    /// Tokens evaluated; one is the only value supported.
+    pub tokens: u32,
+}
+
+// SAFETY: repr(C), two u32, three u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for ShortConvolutionArgs {}
+const _: () = assert!(core::mem::size_of::<ShortConvolutionArgs>() == 56);
+
+/// Arguments of [`DECODE_OPERATOR_DELTA_RULE`]: for each value head `v`,
+/// with key head `h = v % key_heads`, `n = head_length` and
+/// `l2(x) = x / sqrt(sum x^2 + epsilon)`,
+///
+/// ```text
+/// q = l2(query_h),   k = l2(key_h)
+/// gamma = exp(decay_rate[v] softplus(alpha[v] + decay_offset[v]))
+/// beta' = sigmoid(beta[v])
+/// S'       = gamma S
+/// d        = beta' (value_v - S' k)
+/// S        = S' + d k^T
+/// output_v = S q / sqrt(n)
+/// ```
+///
+/// where `S` is the `n x n` state matrix of the head, held between tokens
+/// in `state`, and `softplus(x) = ln(1 + e^x)`. At position 0 the state is
+/// taken as zero and is not read, so that it needs no initialisation at the
+/// start of a sequence.
+///
+/// # Evaluation
+/// Since `S q = gamma (S_0 q) + d (k . q)` for the state `S_0` of the
+/// previous token, both products with the state are formed in one pass over
+/// `S_0`, and a second pass writes the updated state. The normalisations
+/// enter as scalar factors, so that `q` and `k` are not copied.
+///
+/// # Work items
+/// The unit of work is 16 consecutive rows of the state of one value head,
+/// which yield one line of the output and occupy `64 n` contiguous bytes of
+/// the state ([`delta_rule_state_index`]). The `value_heads n / 16` units
+/// are dealt to the workers in turn, in the order that visits every shire
+/// before a second Minion of any.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRuleArgs {
+    /// [`DECODE_OPERATOR_DELTA_RULE`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the queries and keys of the key heads, then the
+    /// values of the value heads: `(2 key_heads + value_heads) n` f32.
+    pub qkv: u64,
+    /// Device address of the decay inputs, `value_heads` f32.
+    pub alpha: u64,
+    /// Device address of the update-rate inputs, before the sigmoid,
+    /// `value_heads` f32.
+    pub beta: u64,
+    /// Device address of the decay rates, `value_heads` f32, negative in a
+    /// state that decays.
+    pub decay_rate: u64,
+    /// Device address of the offsets added to `alpha`, `value_heads` f32.
+    pub decay_offset: u64,
+    /// Device address of the state, [`delta_rule_state_bytes`] bytes.
+    pub state: u64,
+    /// Device address of the output, `value_heads n` f32.
+    pub output: u64,
+    /// Elements of each head; a nonzero multiple of [`DECODE_BLOCK`].
+    pub head_length: u32,
+    /// Heads of the queries and keys; nonzero.
+    pub key_heads: u32,
+    /// Heads of the values and states; a nonzero multiple of `key_heads`.
+    pub value_heads: u32,
+    /// Position of the token within its sequence.
+    pub position: u32,
+    /// Bit pattern of the f32 epsilon; positive.
+    pub epsilon_bits: u32,
+    /// Bit pattern of the f32 scale of the output, `1 / sqrt(n)`.
+    pub scale_bits: u32,
+    /// Bytes of the state requested in L2 ahead of the loads of the first
+    /// pass; zero for no prefetch.
+    pub prefetch_lead_bytes: u32,
+    /// Tokens evaluated; one is the only value supported.
+    pub tokens: u32,
+}
+
+// SAFETY: repr(C), two u32, seven u64 and eight u32 fields, no padding.
+unsafe impl DeviceArgs for DeltaRuleArgs {}
+const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 96);
+
+/// Arguments of [`DECODE_OPERATOR_GATE`]: for each of `vectors` vectors `x`
+/// of `value` and `z` of `gate`, consecutive and of `length` elements,
+///
+/// ```text
+/// output = y activation(z)
+/// y = x                                           without a weight
+/// y = weight x / sqrt(sum x^2 / length + epsilon)  with one
+/// ```
+///
+/// Without a weight, line `l` of the output is computed by worker
+/// `l % (32 n_shires)`; with one, vector `i` is computed by worker
+/// `i % (32 n_shires)`. `output` may equal `value` or `gate`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateArgs {
+    /// [`DECODE_OPERATOR_GATE`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the values, `vectors length` f32.
+    pub value: u64,
+    /// Device address of the gates before the activation, `vectors length`
+    /// f32.
+    pub gate: u64,
+    /// Device address of the weight of the RMS normalisation, `length` f32,
+    /// shared by the vectors; zero for no normalisation.
+    pub weight: u64,
+    /// Device address of the output, `vectors length` f32.
+    pub output: u64,
+    /// Elements of each vector; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Vectors; nonzero.
+    pub vectors: u32,
+    /// Bit pattern of the f32 epsilon of the normalisation.
+    pub epsilon_bits: u32,
+    /// Bit pattern of the f32 `1 / length`.
+    pub inverse_length_bits: u32,
+    /// [`DECODE_GATE_SILU`] or [`DECODE_GATE_SIGMOID`].
+    pub activation: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, four u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for GateArgs {}
+const _: () = assert!(core::mem::size_of::<GateArgs>() == 64);
 
 /// Arguments of [`DECODE_OPERATOR_ATTENTION`]: for each query head `h`,
 ///
@@ -1196,6 +1402,9 @@ const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() <= PROGRAM_PHASE_BY
 const _: () = assert!(core::mem::size_of::<SwigluArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<EvictArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<ShortConvolutionArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<GateArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -1220,6 +1429,9 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_SWIGLU
             | DECODE_OPERATOR_ATTENTION
             | DECODE_OPERATOR_EVICT
+            | DECODE_OPERATOR_SHORT_CONVOLUTION
+            | DECODE_OPERATOR_DELTA_RULE
+            | DECODE_OPERATOR_GATE
     )
 }
 
@@ -1238,6 +1450,39 @@ pub const fn program_phase_record_offset(phase: u32) -> u64 {
 // ---------------------------------------------------------------------------
 // Layouts
 // ---------------------------------------------------------------------------
+
+/// Byte offset, within the ring of [`ShortConvolutionArgs`], of the row that
+/// holds the projections of the token at `position`, for `ring_rows` rows of
+/// `stride` f32.
+pub const fn convolution_ring_row_offset(position: u32, ring_rows: u32, stride: u32) -> u64 {
+    (position % ring_rows) as u64 * stride as u64 * 4
+}
+
+/// Index of the f32 that holds element `(row, column)` of the state matrix
+/// of value head `value_head` in the state of [`DeltaRuleArgs`]. The rows
+/// are taken in groups of 16; the 16 elements of one column of a group are
+/// contiguous and form one line, and the columns of a group follow one
+/// another, so that a pass over a group yields one element of 16 rows in the
+/// lanes of two PS registers and needs no reduction across lanes.
+pub const fn delta_rule_state_index(
+    value_head: u32,
+    row: u32,
+    column: u32,
+    head_length: u32,
+) -> u64 {
+    let block = DECODE_BLOCK as u64;
+    let length = head_length as u64;
+    let group = value_head as u64 * (length / block) + row as u64 / block;
+    (group * length + column as u64) * block + row as u64 % block
+}
+
+/// Bytes of the state of [`DeltaRuleArgs`]: `value_heads` matrices of
+/// `head_length x head_length` f32. Saturates at `u64::MAX`.
+pub const fn delta_rule_state_bytes(value_heads: u32, head_length: u32) -> u64 {
+    (head_length as u64 * head_length as u64)
+        .saturating_mul(value_heads as u64)
+        .saturating_mul(4)
+}
 
 /// Index of the 32-bit word, and the half within it (`false` for the low
 /// half), that holds element `(row, column)` of an f16 matrix of `cols`
@@ -1843,7 +2088,7 @@ mod tests {
         let allowed: std::vec::Vec<u32> = (0..DECODE_OPERATORS + 2)
             .filter(|&code| program_phase_allowed(code))
             .collect();
-        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10, 11, 12]);
+        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             program_record_offset(DECODE_OPERATORS - 1) + 16,
             u64::from(DECODE_OPERATORS) * 16
@@ -1851,6 +2096,35 @@ mod tests {
         assert!(u64::from(DECODE_OPERATORS) * 16 <= PROGRAM_RECORD_BYTES);
         assert_eq!(PROGRAM_RECORD_BYTES % 64, 0);
         assert_eq!(program_args_bytes(2), 64 + 256);
+    }
+
+    #[test]
+    fn delta_rule_state_layout_is_a_bijection() {
+        let (value_heads, head_length) = (3_u32, 48_u32);
+        let elements = delta_rule_state_bytes(value_heads, head_length) / 4;
+        assert_eq!(elements, u64::from(value_heads * head_length * head_length));
+        let mut seen = vec![false; elements as usize];
+        for value_head in 0..value_heads {
+            for row in 0..head_length {
+                for column in 0..head_length {
+                    let index = delta_rule_state_index(value_head, row, column, head_length);
+                    let slot = &mut seen[index as usize];
+                    assert!(!*slot, "({value_head}, {row}, {column}) collides");
+                    *slot = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&element| element));
+        // The 16 rows of a group share a line in each column.
+        assert_eq!(delta_rule_state_index(0, 5, 2, head_length), 2 * 16 + 5);
+        assert_eq!(delta_rule_state_bytes(u32::MAX, u32::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn convolution_ring_rows_repeat_with_the_ring() {
+        assert_eq!(convolution_ring_row_offset(0, 4, 32), 0);
+        assert_eq!(convolution_ring_row_offset(3, 4, 32), 3 * 128);
+        assert_eq!(convolution_ring_row_offset(6, 4, 32), 2 * 128);
     }
 
     #[test]

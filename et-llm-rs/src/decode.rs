@@ -90,24 +90,26 @@ use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
     ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
     DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
-    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
-    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, EvictArgs, MATVEC_SLOT_BYTES,
-    MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
-    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs,
-    SwigluArgs, decode_attention_chunks, decode_attention_pairs_per_shire,
-    decode_attention_workspace_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
-    matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
-    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
-    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
-    rms_norm_workspace_bytes,
+    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_GATE_SIGMOID, DECODE_GATE_SILU,
+    DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16,
+    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_PROBE,
+    DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
+    DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
+    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, ShortConvolutionArgs, SwigluArgs,
+    convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
+    decode_attention_workspace_bytes, delta_rule_state_bytes, f16_bits_flushed_from_f32_bits,
+    f16_bits_from_f32_bits, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
+    kv_cache_f16_bytes, matvec_splits, matvec_workspace_bytes, program_args_bytes,
+    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
+    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
+    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
+    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1186,6 +1188,11 @@ pub const MATVEC_SPLIT_ITEMS_PER_WORKER: u32 = 4;
 /// 0.82M cycles.
 pub const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
+/// Initial L2 prefetch lead of the state in the delta rules of a
+/// [`DecodeLauncher`], in bytes (see [`DeltaRuleArgs::prefetch_lead_bytes`]).
+/// The `decode` example compares it with other leads.
+pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 1024;
+
 /// Columns of each split of a `rows x cols` f16 matrix-vector product on
 /// `n_shires` shires, as chosen by [`DecodeLauncher::matvec`]; `cols` for an
 /// unsplit product. [`MatrixFormat::split_columns`] applies the same policy
@@ -1552,6 +1559,343 @@ pub fn swiglu_args(n_shires: u32, gate_up: u64, output: u64, length: u32) -> Res
         gate_up,
         output,
         length,
+        reserved: 0,
+    })
+}
+
+/// Shape of the short convolution of a recurrent layer and of the ring that
+/// holds its history (see [`ShortConvolutionArgs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvolutionShape {
+    /// Channels convolved; a multiple of [`DECODE_BLOCK`].
+    pub channels: u32,
+    /// Elements of one row of the ring, at least `channels`; a multiple of
+    /// [`DECODE_BLOCK`].
+    pub stride: u32,
+    /// Tokens spanned by the kernel.
+    pub kernel_length: u32,
+    /// Rows of the ring; at least `kernel_length`.
+    pub ring_rows: u32,
+}
+
+impl ConvolutionShape {
+    /// Elements of the ring, `ring_rows stride`.
+    pub fn ring_elements(&self) -> u64 {
+        u64::from(self.ring_rows) * u64::from(self.stride)
+    }
+
+    /// Elements of the weights, `kernel_length channels`.
+    pub fn weight_elements(&self) -> u64 {
+        u64::from(self.kernel_length) * u64::from(self.channels)
+    }
+
+    /// Byte offset within the ring of the row of the token at `position`,
+    /// to which its projections are written before the convolution.
+    ///
+    /// # Panics
+    /// If `ring_rows` is zero.
+    pub fn row_offset(&self, position: u32) -> u64 {
+        convolution_ring_row_offset(position, self.ring_rows, self.stride)
+    }
+}
+
+/// Arguments of [`DECODE_OPERATOR_SHORT_CONVOLUTION`] for the token at
+/// `position`, from the ring at `projections` and the weights at `weights`
+/// ([`pack_convolution_kernel`]) to `output`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `channels` or
+/// `stride` is not a nonzero multiple of [`DECODE_BLOCK`], `stride` is less
+/// than `channels`, `kernel_length` is zero, `ring_rows` is less than
+/// `kernel_length`, a buffer is zero, unaligned or overflows, or two buffers
+/// overlap.
+pub fn short_convolution_args(
+    n_shires: u32,
+    shape: &ConvolutionShape,
+    projections: u64,
+    weights: u64,
+    output: u64,
+    position: u32,
+) -> Result<ShortConvolutionArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("channels", shape.channels)?;
+    check_whole_lines("stride", shape.stride)?;
+    if shape.stride < shape.channels {
+        return Err(limit(format!(
+            "stride ({}) must be at least channels ({})",
+            shape.stride, shape.channels
+        )));
+    }
+    if shape.kernel_length == 0 || shape.ring_rows < shape.kernel_length {
+        return Err(limit(format!(
+            "kernel_length ({}) must be nonzero and at most ring_rows ({})",
+            shape.kernel_length, shape.ring_rows
+        )));
+    }
+    let bytes = |elements: u64| elements.saturating_mul(4);
+    let projections_extent =
+        Extent::new("projections", projections, bytes(shape.ring_elements())).check()?;
+    let weights_extent = Extent::new("weights", weights, bytes(shape.weight_elements())).check()?;
+    let output_extent = Extent::new("output", output, bytes(u64::from(shape.channels))).check()?;
+    projections_extent.check_disjoint(weights_extent)?;
+    output_extent.check_disjoint(projections_extent)?;
+    output_extent.check_disjoint(weights_extent)?;
+    Ok(ShortConvolutionArgs {
+        operator: DECODE_OPERATOR_SHORT_CONVOLUTION,
+        n_shires,
+        projections,
+        weights,
+        output,
+        channels: shape.channels,
+        stride: shape.stride,
+        kernel_length: shape.kernel_length,
+        ring_rows: shape.ring_rows,
+        position,
+        tokens: 1,
+    })
+}
+
+/// The weights of a short convolution in the layout of
+/// [`ShortConvolutionArgs`], one row of channels per tap, from the GGUF
+/// layout, in which the `kernel_length` taps of each channel are
+/// consecutive, the oldest token first.
+///
+/// # Errors
+/// [`Error::Limit`] when `kernel_length` is zero or `weights.len()` is not a
+/// multiple of it.
+pub fn pack_convolution_kernel(weights: &[f32], kernel_length: u32) -> Result<Vec<f32>> {
+    let taps = kernel_length as usize;
+    if taps == 0 || !weights.len().is_multiple_of(taps) {
+        return Err(limit(format!(
+            "{} convolution weights are not whole channels of {kernel_length} taps",
+            weights.len()
+        )));
+    }
+    Ok((0..taps)
+        .flat_map(|tap| weights.iter().skip(tap).step_by(taps).copied())
+        .collect())
+}
+
+/// Heads of the gated delta rule (see [`DeltaRuleArgs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRuleShape {
+    /// Heads of the queries and keys.
+    pub key_heads: u32,
+    /// Heads of the values and states; a multiple of `key_heads`.
+    pub value_heads: u32,
+    /// Elements of each head; a multiple of [`DECODE_BLOCK`].
+    pub head_length: u32,
+}
+
+impl DeltaRuleShape {
+    /// Elements of the queries, keys and values,
+    /// `(2 key_heads + value_heads) head_length`.
+    pub fn qkv_elements(&self) -> u64 {
+        (2 * u64::from(self.key_heads) + u64::from(self.value_heads))
+            .saturating_mul(u64::from(self.head_length))
+    }
+
+    /// Elements of the output, `value_heads head_length`.
+    pub fn output_elements(&self) -> u64 {
+        u64::from(self.value_heads) * u64::from(self.head_length)
+    }
+
+    /// Bytes of the state, [`delta_rule_state_bytes`].
+    pub fn state_bytes(&self) -> u64 {
+        delta_rule_state_bytes(self.value_heads, self.head_length)
+    }
+}
+
+/// Device buffers of [`DECODE_OPERATOR_DELTA_RULE`]; see [`DeltaRuleArgs`]
+/// for the extent of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRuleBuffers {
+    /// Queries, keys and values after the short convolution.
+    pub qkv: u64,
+    /// Decay inputs.
+    pub alpha: u64,
+    /// Update-rate inputs, before the sigmoid.
+    pub beta: u64,
+    /// Decay rates, `ssm_a` of a GGUF file.
+    pub decay_rate: u64,
+    /// Offsets of the decay inputs, `ssm_dt.bias` of a GGUF file.
+    pub decay_offset: u64,
+    /// The state, held between tokens. It must be evicted once before its
+    /// first use ([`DecodeLauncher::evict`]), so that no dirty line left at
+    /// its addresses by an earlier process is written back over it.
+    pub state: u64,
+    /// The output.
+    pub output: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_DELTA_RULE`] for the token at `position`,
+/// with `epsilon` under the square roots of the norms, the output scaled by
+/// `1 / sqrt(head_length)` and no prefetch.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `head_length` is
+/// not a nonzero multiple of [`DECODE_BLOCK`], `key_heads` or `value_heads`
+/// is zero, `value_heads` is not a multiple of `key_heads`, `epsilon` is not
+/// a positive normal number, a buffer is zero, unaligned or overflows, or
+/// the state or the output overlaps another buffer.
+pub fn delta_rule_args(
+    n_shires: u32,
+    shape: &DeltaRuleShape,
+    epsilon: f32,
+    buffers: &DeltaRuleBuffers,
+    position: u32,
+) -> Result<DeltaRuleArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("head_length", shape.head_length)?;
+    if shape.key_heads == 0
+        || shape.value_heads == 0
+        || !shape.value_heads.is_multiple_of(shape.key_heads)
+    {
+        return Err(limit(format!(
+            "value_heads ({}) must be a nonzero multiple of key_heads ({})",
+            shape.value_heads, shape.key_heads
+        )));
+    }
+    if !(epsilon.is_normal() && epsilon > 0.0) {
+        return Err(limit(format!(
+            "epsilon ({epsilon}) must be a positive normal number"
+        )));
+    }
+    let head_bytes = u64::from(shape.value_heads) * 4;
+    let inputs = [
+        ("qkv", buffers.qkv, shape.qkv_elements().saturating_mul(4)),
+        ("alpha", buffers.alpha, head_bytes),
+        ("beta", buffers.beta, head_bytes),
+        ("decay_rate", buffers.decay_rate, head_bytes),
+        ("decay_offset", buffers.decay_offset, head_bytes),
+    ];
+    let state = Extent::new("state", buffers.state, shape.state_bytes()).check()?;
+    let output = Extent::new(
+        "output",
+        buffers.output,
+        shape.output_elements().saturating_mul(4),
+    )
+    .check()?;
+    output.check_disjoint(state)?;
+    for (name, address, bytes) in inputs {
+        let input = Extent::new(name, address, bytes).check()?;
+        state.check_disjoint(input)?;
+        output.check_disjoint(input)?;
+    }
+    Ok(DeltaRuleArgs {
+        operator: DECODE_OPERATOR_DELTA_RULE,
+        n_shires,
+        qkv: buffers.qkv,
+        alpha: buffers.alpha,
+        beta: buffers.beta,
+        decay_rate: buffers.decay_rate,
+        decay_offset: buffers.decay_offset,
+        state: buffers.state,
+        output: buffers.output,
+        head_length: shape.head_length,
+        key_heads: shape.key_heads,
+        value_heads: shape.value_heads,
+        position,
+        epsilon_bits: epsilon.to_bits(),
+        scale_bits: (1.0 / (shape.head_length as f32).sqrt()).to_bits(),
+        prefetch_lead_bytes: 0,
+        tokens: 1,
+    })
+}
+
+/// The activation of the gates of [`DECODE_OPERATOR_GATE`]. Further
+/// activations may be added in minor releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GateActivation {
+    /// `x / (1 + e^-x)`.
+    Silu,
+    /// `1 / (1 + e^-x)`.
+    Sigmoid,
+}
+
+impl GateActivation {
+    /// The `DECODE_GATE_*` code of the activation.
+    pub const fn code(self) -> u32 {
+        match self {
+            GateActivation::Silu => DECODE_GATE_SILU,
+            GateActivation::Sigmoid => DECODE_GATE_SIGMOID,
+        }
+    }
+}
+
+/// The RMS normalisation of the values of [`DECODE_OPERATOR_GATE`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateNorm {
+    /// Device address of the weight, one vector of f32.
+    pub weight: u64,
+    /// Added to the mean square.
+    pub epsilon: f32,
+}
+
+/// Device buffers of [`DECODE_OPERATOR_GATE`], each of `vectors` vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateBuffers {
+    /// The values.
+    pub value: u64,
+    /// The gates before the activation.
+    pub gate: u64,
+    /// The output; may equal either input.
+    pub output: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_GATE`] over `vectors` vectors of `length`
+/// elements, the values normalised first when `norm` is given.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `vectors` is zero, the epsilon is
+/// negative or not finite, a buffer is zero, unaligned or overflows, or
+/// `output` overlaps the weight, or an input that it does not equal.
+pub fn gate_args(
+    n_shires: u32,
+    activation: GateActivation,
+    norm: Option<GateNorm>,
+    buffers: &GateBuffers,
+    length: u32,
+    vectors: u32,
+) -> Result<GateArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("length", length)?;
+    if vectors == 0 {
+        return Err(limit("vectors must be nonzero".to_owned()));
+    }
+    let bytes = u64::from(length) * 4;
+    let vectors_bytes = bytes.saturating_mul(u64::from(vectors));
+    let value = Extent::new("value", buffers.value, vectors_bytes).check()?;
+    let gate = Extent::new("gate", buffers.gate, vectors_bytes).check()?;
+    let output = Extent::new("output", buffers.output, vectors_bytes).check()?;
+    output.check_same_or_disjoint(value)?;
+    output.check_same_or_disjoint(gate)?;
+    let (weight, epsilon) = match norm {
+        Some(GateNorm { weight, epsilon }) => {
+            if !(epsilon.is_finite() && epsilon >= 0.0) {
+                return Err(limit(format!(
+                    "epsilon ({epsilon}) must be finite and non-negative"
+                )));
+            }
+            output.check_disjoint(Extent::new("weight", weight, bytes).check()?)?;
+            (weight, epsilon)
+        }
+        None => (0, 0.0),
+    };
+    Ok(GateArgs {
+        operator: DECODE_OPERATOR_GATE,
+        n_shires,
+        value: buffers.value,
+        gate: buffers.gate,
+        weight,
+        output: buffers.output,
+        length,
+        vectors,
+        epsilon_bits: epsilon.to_bits(),
+        inverse_length_bits: (1.0 / length as f32).to_bits(),
+        activation: activation.code(),
         reserved: 0,
     })
 }
@@ -1934,6 +2278,9 @@ pub enum DecodeOperator {
     MatvecQ4_K,
     #[allow(non_camel_case_types)]
     MatvecQ6_K,
+    ShortConvolution,
+    DeltaRule,
+    Gate,
 }
 
 impl DecodeOperator {
@@ -1952,6 +2299,9 @@ impl DecodeOperator {
         DecodeOperator::MatvecQ8_0,
         DecodeOperator::MatvecQ4_K,
         DecodeOperator::MatvecQ6_K,
+        DecodeOperator::ShortConvolution,
+        DecodeOperator::DeltaRule,
+        DecodeOperator::Gate,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -1970,6 +2320,9 @@ impl DecodeOperator {
             DecodeOperator::MatvecQ8_0 => DECODE_OPERATOR_MATVEC_Q8_0,
             DecodeOperator::MatvecQ4_K => DECODE_OPERATOR_MATVEC_Q4_K,
             DecodeOperator::MatvecQ6_K => DECODE_OPERATOR_MATVEC_Q6_K,
+            DecodeOperator::ShortConvolution => DECODE_OPERATOR_SHORT_CONVOLUTION,
+            DecodeOperator::DeltaRule => DECODE_OPERATOR_DELTA_RULE,
+            DecodeOperator::Gate => DECODE_OPERATOR_GATE,
         }
     }
 
@@ -1989,6 +2342,9 @@ impl DecodeOperator {
             DecodeOperator::MatvecQ8_0 => "MATVEC_Q8_0",
             DecodeOperator::MatvecQ4_K => "MATVEC_Q4_K",
             DecodeOperator::MatvecQ6_K => "MATVEC_Q6_K",
+            DecodeOperator::ShortConvolution => "SHORT_CONVOLUTION",
+            DecodeOperator::DeltaRule => "DELTA_RULE",
+            DecodeOperator::Gate => "GATE",
         }
     }
 
@@ -2110,6 +2466,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     attention_prefetch_lead_bytes: Cell<u32>,
     attention_prefetch_scope: Cell<AttentionPrefetchScope>,
     attention_value_prefetch: Cell<AttentionValuePrefetch>,
+    delta_rule_prefetch_lead_bytes: Cell<u32>,
     profile: Cell<LaunchProfile>,
     /// The program record, followed by the phase record.
     program_record: DeviceRegion,
@@ -2169,6 +2526,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             attention_prefetch_lead_bytes: Cell::new(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
             attention_prefetch_scope: Cell::new(AttentionPrefetchScope::default()),
             attention_value_prefetch: Cell::new(AttentionValuePrefetch::default()),
+            delta_rule_prefetch_lead_bytes: Cell::new(DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES),
             profile: Cell::new(LaunchProfile::default()),
             program_record,
             phase_profile: Cell::new(false),
@@ -2616,6 +2974,80 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
+    /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
+    ///
+    /// # Errors
+    /// As [`short_convolution_args`]; launch and transport errors.
+    pub fn short_convolution(
+        &self,
+        shape: &ConvolutionShape,
+        projections: u64,
+        weights: u64,
+        output: u64,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args =
+            short_convolution_args(self.n_shires, shape, projections, weights, output, position)?;
+        self.launch(DecodeOperator::ShortConvolution, &args)
+    }
+
+    /// [`DECODE_OPERATOR_DELTA_RULE`]; see [`delta_rule_args`]. The state is
+    /// prefetched with the launcher's lead
+    /// ([`delta_rule_prefetch_lead_bytes`](Self::delta_rule_prefetch_lead_bytes)).
+    ///
+    /// # Errors
+    /// As [`delta_rule_args`]; launch and transport errors.
+    pub fn delta_rule(
+        &self,
+        shape: &DeltaRuleShape,
+        epsilon: f32,
+        buffers: &DeltaRuleBuffers,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args = delta_rule_args(self.n_shires, shape, epsilon, buffers, position)?;
+        self.launch(
+            DecodeOperator::DeltaRule,
+            &self.delta_rule_launch_args(args),
+        )
+    }
+
+    /// [`DECODE_OPERATOR_GATE`]; see [`gate_args`].
+    ///
+    /// # Errors
+    /// As [`gate_args`]; launch and transport errors.
+    pub fn gate(
+        &self,
+        activation: GateActivation,
+        norm: Option<GateNorm>,
+        buffers: &GateBuffers,
+        length: u32,
+        vectors: u32,
+    ) -> Result<LaunchResult> {
+        let args = gate_args(self.n_shires, activation, norm, buffers, length, vectors)?;
+        self.launch(DecodeOperator::Gate, &args)
+    }
+
+    /// The L2 prefetch lead of the state in subsequent delta rules, by
+    /// [`delta_rule`](Self::delta_rule) or in a program, in bytes; initially
+    /// [`DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES`], zero for none.
+    pub fn delta_rule_prefetch_lead_bytes(&self) -> u32 {
+        self.delta_rule_prefetch_lead_bytes.get()
+    }
+
+    /// Sets the L2 prefetch lead of the state in subsequent delta rules, in
+    /// bytes; zero for none.
+    pub fn set_delta_rule_prefetch_lead_bytes(&self, lead_bytes: u32) {
+        self.delta_rule_prefetch_lead_bytes.set(lead_bytes);
+    }
+
+    /// `args` with the launcher's prefetch lead.
+    fn delta_rule_launch_args(&self, args: DeltaRuleArgs) -> DeltaRuleArgs {
+        DeltaRuleArgs {
+            prefetch_lead_bytes: self.delta_rule_prefetch_lead_bytes.get(),
+            ..args
+        }
+    }
+
     /// [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`]. The
     /// positions are divided as the
     /// [`attention_split_policy`](Self::attention_split_policy) directs.
@@ -2970,6 +3402,72 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::Swiglu, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
+    ///
+    /// # Errors
+    /// As [`short_convolution_args`]; [`Error::Limit`] when the program is full.
+    pub fn short_convolution(
+        &mut self,
+        shape: &ConvolutionShape,
+        projections: u64,
+        weights: u64,
+        output: u64,
+        position: u32,
+    ) -> Result<()> {
+        let args = short_convolution_args(
+            self.launcher.n_shires,
+            shape,
+            projections,
+            weights,
+            output,
+            position,
+        )?;
+        self.push(DecodeOperator::ShortConvolution, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_DELTA_RULE`]; see [`delta_rule_args`]. The state
+    /// is prefetched with the launcher's lead.
+    ///
+    /// # Errors
+    /// As [`delta_rule_args`]; [`Error::Limit`] when the program is full.
+    pub fn delta_rule(
+        &mut self,
+        shape: &DeltaRuleShape,
+        epsilon: f32,
+        buffers: &DeltaRuleBuffers,
+        position: u32,
+    ) -> Result<()> {
+        let args = delta_rule_args(self.launcher.n_shires, shape, epsilon, buffers, position)?;
+        self.push(
+            DecodeOperator::DeltaRule,
+            &self.launcher.delta_rule_launch_args(args),
+            None,
+        )
+    }
+
+    /// Appends [`DECODE_OPERATOR_GATE`]; see [`gate_args`].
+    ///
+    /// # Errors
+    /// As [`gate_args`]; [`Error::Limit`] when the program is full.
+    pub fn gate(
+        &mut self,
+        activation: GateActivation,
+        norm: Option<GateNorm>,
+        buffers: &GateBuffers,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        let args = gate_args(
+            self.launcher.n_shires,
+            activation,
+            norm,
+            buffers,
+            length,
+            vectors,
+        )?;
+        self.push(DecodeOperator::Gate, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_ATTENTION`]; see [`decode_attention_args`].
     /// The positions are divided as the launcher's
     /// [`attention_split_policy`](DecodeLauncher::attention_split_policy)
@@ -3042,6 +3540,32 @@ pub(crate) trait OperatorQueue {
         scale: f32,
         buffers: &DecodeAttentionBuffers,
     ) -> Result<()>;
+
+    fn short_convolution(
+        &mut self,
+        shape: &ConvolutionShape,
+        projections: u64,
+        weights: u64,
+        output: u64,
+        position: u32,
+    ) -> Result<()>;
+
+    fn delta_rule(
+        &mut self,
+        shape: &DeltaRuleShape,
+        epsilon: f32,
+        buffers: &DeltaRuleBuffers,
+        position: u32,
+    ) -> Result<()>;
+
+    fn gate(
+        &mut self,
+        activation: GateActivation,
+        norm: Option<GateNorm>,
+        buffers: &GateBuffers,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()>;
 }
 
 impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
@@ -3095,6 +3619,39 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
     ) -> Result<()> {
         DecodeLauncher::attention(*self, shape, positions, scale, buffers).map(drop)
     }
+
+    fn short_convolution(
+        &mut self,
+        shape: &ConvolutionShape,
+        projections: u64,
+        weights: u64,
+        output: u64,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::short_convolution(*self, shape, projections, weights, output, position)
+            .map(drop)
+    }
+
+    fn delta_rule(
+        &mut self,
+        shape: &DeltaRuleShape,
+        epsilon: f32,
+        buffers: &DeltaRuleBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::delta_rule(*self, shape, epsilon, buffers, position).map(drop)
+    }
+
+    fn gate(
+        &mut self,
+        activation: GateActivation,
+        norm: Option<GateNorm>,
+        buffers: &GateBuffers,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        DecodeLauncher::gate(*self, activation, norm, buffers, length, vectors).map(drop)
+    }
 }
 
 impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
@@ -3145,6 +3702,38 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         buffers: &DecodeAttentionBuffers,
     ) -> Result<()> {
         DecodeProgram::attention(self, shape, positions, scale, buffers)
+    }
+
+    fn short_convolution(
+        &mut self,
+        shape: &ConvolutionShape,
+        projections: u64,
+        weights: u64,
+        output: u64,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::short_convolution(self, shape, projections, weights, output, position)
+    }
+
+    fn delta_rule(
+        &mut self,
+        shape: &DeltaRuleShape,
+        epsilon: f32,
+        buffers: &DeltaRuleBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::delta_rule(self, shape, epsilon, buffers, position)
+    }
+
+    fn gate(
+        &mut self,
+        activation: GateActivation,
+        norm: Option<GateNorm>,
+        buffers: &GateBuffers,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        DecodeProgram::gate(self, activation, norm, buffers, length, vectors)
     }
 }
 
@@ -4605,6 +5194,151 @@ mod tests {
         assert!(swiglu_args(1, BASE, BASE, 64).is_ok());
         assert!(swiglu_args(1, BASE, BASE + 0x1000, 64).is_ok());
         assert!(is_limit(swiglu_args(1, BASE, BASE + 256, 64)));
+    }
+
+    #[test]
+    fn short_convolution_validates_ring_and_buffers() {
+        let shape = ConvolutionShape {
+            channels: 32,
+            stride: 48,
+            kernel_length: 4,
+            ring_rows: 4,
+        };
+        let (ring, weights, output) = (BASE, BASE + 0x1000, BASE + 0x2000);
+        let args = short_convolution_args(2, &shape, ring, weights, output, 9).unwrap();
+        assert_eq!((args.tokens, args.position), (1, 9));
+        assert_eq!(shape.row_offset(9), 48 * 4);
+        for invalid in [
+            ConvolutionShape {
+                channels: 24,
+                ..shape
+            },
+            ConvolutionShape {
+                stride: 16,
+                ..shape
+            },
+            ConvolutionShape {
+                kernel_length: 0,
+                ..shape
+            },
+            ConvolutionShape {
+                ring_rows: 3,
+                ..shape
+            },
+        ] {
+            assert!(is_limit(short_convolution_args(
+                2, &invalid, ring, weights, output, 0
+            )));
+        }
+        // The ring occupies 768 bytes, its last row included.
+        assert!(is_limit(short_convolution_args(
+            2,
+            &shape,
+            ring,
+            weights,
+            ring + 704,
+            0
+        )));
+        assert!(short_convolution_args(2, &shape, ring, weights, ring + 768, 0).is_ok());
+        assert!(is_limit(short_convolution_args(
+            2, &shape, ring, weights, weights, 0
+        )));
+    }
+
+    #[test]
+    fn convolution_kernel_is_transposed_to_taps() {
+        // Channel c, tap j holds 10 c + j.
+        let weights = [0.0, 1.0, 2.0, 10.0, 11.0, 12.0];
+        assert_eq!(
+            pack_convolution_kernel(&weights, 3).unwrap(),
+            [0.0, 10.0, 1.0, 11.0, 2.0, 12.0]
+        );
+        assert!(is_limit(pack_convolution_kernel(&weights, 4)));
+        assert!(is_limit(pack_convolution_kernel(&weights, 0)));
+    }
+
+    #[test]
+    fn delta_rule_validates_heads_epsilon_and_buffers() {
+        let shape = DeltaRuleShape {
+            key_heads: 2,
+            value_heads: 4,
+            head_length: 32,
+        };
+        assert_eq!(shape.qkv_elements(), 8 * 32);
+        assert_eq!(shape.state_bytes(), 4 * 32 * 32 * 4);
+        let buffers = DeltaRuleBuffers {
+            qkv: BASE,
+            alpha: BASE + 0x1000,
+            beta: BASE + 0x2000,
+            decay_rate: BASE + 0x3000,
+            decay_offset: BASE + 0x4000,
+            state: BASE + 0x1_0000,
+            output: BASE + 0x5000,
+        };
+        let args = delta_rule_args(1, &shape, 1e-6, &buffers, 3).unwrap();
+        assert_eq!(args.scale_bits, (1.0 / 32.0_f32.sqrt()).to_bits());
+        for (key_heads, value_heads, head_length) in
+            [(0, 4, 32), (2, 0, 32), (3, 4, 32), (2, 4, 24)]
+        {
+            let invalid = DeltaRuleShape {
+                key_heads,
+                value_heads,
+                head_length,
+            };
+            assert!(is_limit(delta_rule_args(1, &invalid, 1e-6, &buffers, 0)));
+        }
+        for epsilon in [0.0, -1e-6, f32::NAN, f32::INFINITY, 1e-40] {
+            assert!(is_limit(delta_rule_args(1, &shape, epsilon, &buffers, 0)));
+        }
+        // Neither the state nor the output may overlap an input or each
+        // other.
+        for invalid in [
+            DeltaRuleBuffers {
+                output: buffers.qkv,
+                ..buffers
+            },
+            DeltaRuleBuffers {
+                output: buffers.state + shape.state_bytes() - 64,
+                ..buffers
+            },
+            DeltaRuleBuffers {
+                beta: buffers.state,
+                ..buffers
+            },
+            DeltaRuleBuffers {
+                decay_offset: buffers.decay_offset + 4,
+                ..buffers
+            },
+        ] {
+            assert!(is_limit(delta_rule_args(1, &shape, 1e-6, &invalid, 0)));
+        }
+    }
+
+    #[test]
+    fn gate_allows_output_over_either_input() {
+        let buffers = |output| GateBuffers {
+            value: BASE,
+            gate: BASE + 0x1000,
+            output,
+        };
+        let norm = Some(GateNorm {
+            weight: BASE + 0x2000,
+            epsilon: 1e-6,
+        });
+        let build = |norm, output, vectors| {
+            gate_args(1, GateActivation::Silu, norm, &buffers(output), 64, vectors)
+        };
+        assert_eq!(build(None, BASE, 2).unwrap().weight, 0);
+        assert!(build(norm, BASE, 2).is_ok());
+        assert!(build(norm, BASE + 0x1000, 2).is_ok());
+        assert!(is_limit(build(norm, BASE + 0x40, 2)));
+        assert!(is_limit(build(norm, BASE + 0x2000, 2)));
+        assert!(is_limit(build(None, BASE, 0)));
+        let invalid = Some(GateNorm {
+            weight: BASE + 0x2000,
+            epsilon: f32::NAN,
+        });
+        assert!(is_limit(build(invalid, BASE, 1)));
     }
 
     #[test]

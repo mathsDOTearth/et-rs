@@ -1,4 +1,4 @@
-//! RMS normalisation and the SwiGLU gate.
+//! RMS normalisation, the SwiGLU gate and the output gates.
 //!
 //! # Reciprocal square root
 //!
@@ -14,13 +14,18 @@
 //! `silu(g) = g / (1 + e^-g)` is computed as `g FRCP(1 + 2^(-g log2 e))`. For
 //! large negative `g` the power overflows to infinity and the reciprocal to
 //! zero; for large positive `g` it underflows to zero and the result is `g`.
+//! [`sigmoid_line`] forms the reciprocal, the sigmoid, for every operator
+//! that applies either function.
 
 use et_abi::MINIONS_PER_SHIRE;
 use et_kernel::cache::{CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback};
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, flog_ps, fmadd_ps, fmul_ps, frcp_ps, load_ps, store_ps,
 };
-use et_llm::abi::{RmsNormArgs, SwigluArgs, rms_norm_partial_offset};
+use et_llm::abi::{
+    DECODE_GATE_SIGMOID, DECODE_GATE_SILU, GateArgs, RmsNormArgs, SwigluArgs,
+    rms_norm_partial_offset,
+};
 
 use crate::barrier::wait_shire;
 use crate::isa::{LineBuffer, copy_ps, reduce_lanes_ps};
@@ -30,13 +35,13 @@ use crate::{
 };
 
 /// Bit pattern of f32 -0.5.
-const NEGATIVE_HALF_BITS: u32 = 0xBF00_0000;
+pub(crate) const NEGATIVE_HALF_BITS: u32 = 0xBF00_0000;
 /// Bit pattern of f32 1.5.
-const THREE_HALVES_BITS: u32 = 0x3FC0_0000;
+pub(crate) const THREE_HALVES_BITS: u32 = 0x3FC0_0000;
 /// Bit pattern of f32 1.0.
-const ONE_BITS: u32 = 0x3F80_0000;
+pub(crate) const ONE_BITS: u32 = 0x3F80_0000;
 /// Bit pattern of the f32 nearest `-log2(e)`.
-const NEGATIVE_LOG2_E_BITS: u32 = (-core::f32::consts::LOG2_E).to_bits();
+pub(crate) const NEGATIVE_LOG2_E_BITS: u32 = (-core::f32::consts::LOG2_E).to_bits();
 
 /// The output lines that one worker of `DECODE_OPERATOR_RMS_NORM` scales:
 /// `first, first + step, ..` below `lines`.
@@ -275,7 +280,7 @@ unsafe fn rms_norm_cooperative(
             load_ps(2, partials + minion * LINE);
             fadd_ps::<0, 0, 2>();
         }
-        reciprocal_root(args, line_buffer);
+        reciprocal_root(args.epsilon_bits, args.inverse_length_bits, line_buffer);
         share.maintain(weight, cache_invalidate);
         scale(input, weight, output, share);
         share.maintain(output, cache_writeback);
@@ -306,9 +311,28 @@ unsafe fn normalise(
     // SAFETY: per the caller; the code between the PS instructions uses no
     // floating point.
     unsafe {
+        sum_squares(input, share.lines);
+        reciprocal_root(args.epsilon_bits, args.inverse_length_bits, line_buffer);
+        scale(input, weight, output, share);
+    }
+}
+
+/// Sums the squares of the `lines` lines at `input` into the eight lanes of
+/// f0, whose total is the sum.
+///
+/// Registers: f0, f1 sums; f2, f3 input.
+///
+/// # Safety
+/// The lines must be valid and current in this hart's caches; f0..f3 may
+/// hold no live value.
+#[inline(always)]
+unsafe fn sum_squares(input: usize, lines: usize) {
+    // SAFETY: per the caller; the code between the PS instructions uses no
+    // floating point.
+    unsafe {
         broadcast_ps_bits(0, 0);
         broadcast_ps_bits(0, 1);
-        for line in 0..share.lines {
+        for line in 0..lines {
             let address = input + line * LINE;
             load_ps(2, address);
             load_ps(3, address + HIGH_HALF);
@@ -316,14 +340,12 @@ unsafe fn normalise(
             fmadd_ps::<1, 3, 3, 1>();
         }
         fadd_ps::<0, 0, 1>();
-        reciprocal_root(args, line_buffer);
-        scale(input, weight, output, share);
     }
 }
 
 /// Forms in every lane of f5 the reciprocal square root of the mean square
 /// plus epsilon, from the eight lanes of the sum of squares in f0, with the
-/// epsilon and `1 / length` of `args`.
+/// bit patterns of epsilon and of `1 / length`.
 ///
 /// Registers: f0 the sum of squares; f1 temporary; f4 mean square plus
 /// epsilon; f5 the result; f6..f8 constants and temporaries.
@@ -331,15 +353,19 @@ unsafe fn normalise(
 /// # Safety
 /// f1 and f4..f8 may hold no live value.
 #[inline(always)]
-unsafe fn reciprocal_root(args: &RmsNormArgs, line_buffer: &mut LineBuffer) {
+unsafe fn reciprocal_root(
+    epsilon_bits: u32,
+    inverse_length_bits: u32,
+    line_buffer: &mut LineBuffer,
+) {
     // SAFETY: per the caller; the code between the PS instructions uses no
     // floating point.
     unsafe {
         reduce_lanes_ps::<4, 0, 1, true>(line_buffer);
 
         // f4 = sum / length + epsilon.
-        broadcast_ps_bits(args.inverse_length_bits, 6);
-        broadcast_ps_bits(args.epsilon_bits, 7);
+        broadcast_ps_bits(inverse_length_bits, 6);
+        broadcast_ps_bits(epsilon_bits, 7);
         fmadd_ps::<4, 4, 6, 7>();
 
         // f5 = 2^(-log2(f4) / 2).
@@ -388,11 +414,34 @@ unsafe fn scale(input: usize, weight: usize, output: usize, share: LineShare) {
     }
 }
 
+/// `f4, f5 = sigmoid(f0, f1)`: the sigmoid of the 16 elements of one line.
+///
+/// Registers: f8 `-log2 e`; f9 one.
+///
+/// # Safety
+/// f4, f5, f8 and f9 may hold no live value.
+#[inline(always)]
+pub(crate) unsafe fn sigmoid_line() {
+    // SAFETY: per the caller.
+    unsafe {
+        broadcast_ps_bits(NEGATIVE_LOG2_E_BITS, 8);
+        broadcast_ps_bits(ONE_BITS, 9);
+        fmul_ps::<4, 0, 8>();
+        fmul_ps::<5, 1, 8>();
+        fexp_ps(4);
+        fexp_ps(5);
+        fadd_ps::<4, 4, 9>();
+        fadd_ps::<5, 5, 9>();
+        frcp_ps(4);
+        frcp_ps(5);
+    }
+}
+
 /// `DECODE_OPERATOR_SWIGLU`: one output line at a time, dealt to the
 /// workers in turn.
 ///
-/// Registers: f0, f1 gate; f2, f3 up; f4, f5 the result; f8 `-log2 e`;
-/// f9 one.
+/// Registers: f0, f1 gate; f2, f3 up; f4, f5 the result; f8, f9 as
+/// [`sigmoid_line`].
 pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length) && line_aligned(args.gate_up) && line_aligned(args.output);
     if !valid {
@@ -409,20 +458,11 @@ pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
         unsafe {
             cache_invalidate(gate, LINE);
             cache_invalidate(up, LINE);
-            broadcast_ps_bits(NEGATIVE_LOG2_E_BITS, 8);
-            broadcast_ps_bits(ONE_BITS, 9);
             load_ps(0, gate);
             load_ps(1, gate + HIGH_HALF);
             load_ps(2, up);
             load_ps(3, up + HIGH_HALF);
-            fmul_ps::<4, 0, 8>();
-            fmul_ps::<5, 1, 8>();
-            fexp_ps(4);
-            fexp_ps(5);
-            fadd_ps::<4, 4, 9>();
-            fadd_ps::<5, 5, 9>();
-            frcp_ps(4);
-            frcp_ps(5);
+            sigmoid_line();
             fmul_ps::<4, 4, 0>();
             fmul_ps::<5, 5, 1>();
             fmul_ps::<4, 4, 2>();
@@ -433,4 +473,109 @@ pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
         }
     }
     0
+}
+
+/// `DECODE_OPERATOR_GATE`: one output line at a time without a
+/// normalisation, and one vector at a time with one, dealt to the workers in
+/// turn. Each worker reads all that it needs of a line or vector before it
+/// writes any of it, and no other worker reads it, so `output` may equal
+/// `value` or `gate`.
+///
+/// Registers: f0..f8 the factor of the normalisation ([`sum_squares`],
+/// [`reciprocal_root`]), then as [`gate_lines`]; f14 the factor.
+pub fn gate(args: &GateArgs, worker: Worker) -> i64 {
+    let valid = whole_lines(args.length)
+        && args.vectors != 0
+        && matches!(args.activation, DECODE_GATE_SILU | DECODE_GATE_SIGMOID)
+        && line_aligned(args.value)
+        && line_aligned(args.gate)
+        && (args.weight == 0 || line_aligned(args.weight))
+        && line_aligned(args.output);
+    if !valid {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let lines = args.length as usize / 16;
+    if args.weight == 0 {
+        for line in worker.items(args.vectors as usize * lines) {
+            // SAFETY: the launcher validated the buffers for `vectors`
+            // vectors; the output line belongs to this worker alone.
+            unsafe { gate_lines(args, line * LINE, 1) };
+        }
+        return 0;
+    }
+    let bytes = lines * LINE;
+    let mut line_buffer = LineBuffer::new();
+    for vector in worker.items(args.vectors as usize) {
+        let offset = vector * bytes;
+        let value = args.value as usize + offset;
+        // SAFETY: as above, for whole vectors and with the weight valid for
+        // one. The code between the PS instructions uses no floating point.
+        unsafe {
+            cache_invalidate(value, bytes);
+            sum_squares(value, lines);
+            reciprocal_root(
+                args.epsilon_bits,
+                args.inverse_length_bits,
+                &mut line_buffer,
+            );
+            copy_ps::<14, 5>();
+            gate_lines(args, offset, lines);
+        }
+    }
+    0
+}
+
+/// Writes the `lines` output lines from byte `offset` of the vectors of
+/// `args`: the values, multiplied with a normalisation by the factor in f14
+/// and the weight, times the activation of the gates.
+///
+/// Registers: f0, f1 gate; f2, f3 value; f4, f5, f8, f9 as
+/// [`sigmoid_line`]; f6, f7 weight; f14 the factor.
+///
+/// # Safety
+/// The lines must be valid in every buffer of `args`, begin a vector when a
+/// weight is given, and belong in the output to this hart alone; f0..f9 may
+/// hold no live value.
+#[inline(always)]
+unsafe fn gate_lines(args: &GateArgs, offset: usize, lines: usize) {
+    let bytes = lines * LINE;
+    let (value, gate, output) = (
+        args.value as usize + offset,
+        args.gate as usize + offset,
+        args.output as usize + offset,
+    );
+    // SAFETY: per the caller. The code between the PS instructions uses no
+    // floating point.
+    unsafe {
+        cache_invalidate(gate, bytes);
+        if args.weight == 0 {
+            cache_invalidate(value, bytes);
+        }
+        for line in 0..lines {
+            let line_offset = line * LINE;
+            load_ps(0, gate + line_offset);
+            load_ps(1, gate + line_offset + HIGH_HALF);
+            load_ps(2, value + line_offset);
+            load_ps(3, value + line_offset + HIGH_HALF);
+            if args.weight != 0 {
+                let weight = args.weight as usize + line_offset;
+                load_ps(6, weight);
+                load_ps(7, weight + HIGH_HALF);
+                fmul_ps::<2, 2, 14>();
+                fmul_ps::<3, 3, 14>();
+                fmul_ps::<2, 2, 6>();
+                fmul_ps::<3, 3, 7>();
+            }
+            sigmoid_line();
+            if args.activation == DECODE_GATE_SILU {
+                fmul_ps::<4, 4, 0>();
+                fmul_ps::<5, 5, 1>();
+            }
+            fmul_ps::<4, 4, 2>();
+            fmul_ps::<5, 5, 3>();
+            store_ps(4, output + line_offset);
+            store_ps(5, output + line_offset + HIGH_HALF);
+        }
+        cache_writeback(output, bytes);
+    }
 }

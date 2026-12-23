@@ -20,6 +20,9 @@
 //! | `DECODE_OPERATOR_MATVEC_Q8_0` | [`linear`] | as `DECODE_OPERATOR_MATVEC_F16` |
 //! | `DECODE_OPERATOR_MATVEC_Q4_K` | [`linear`], [`kquant`] | as `DECODE_OPERATOR_MATVEC_F16` |
 //! | `DECODE_OPERATOR_MATVEC_Q6_K` | [`linear`], [`kquant`] | as `DECODE_OPERATOR_MATVEC_F16` |
+//! | `DECODE_OPERATOR_SHORT_CONVOLUTION` | [`delta_net`] | all, one output line each in turn |
+//! | `DECODE_OPERATOR_DELTA_RULE` | [`delta_net`] | all, one group of 16 state rows each, the shires in turn |
+//! | `DECODE_OPERATOR_GATE` | [`elementwise`] | all, one output line each in turn, or one vector with a normalisation |
 //!
 //! # Workers
 //!
@@ -49,6 +52,7 @@
 
 mod attention;
 mod barrier;
+mod delta_net;
 mod elementwise;
 mod isa;
 mod kquant;
@@ -63,11 +67,13 @@ use et_kernel::cache::cache_invalidate;
 use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
     BarrierProbeArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
-    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
+    DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM,
+    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SHORT_CONVOLUTION,
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
-    EvictArgs, MatvecArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs, StreamProbeArgs, SwigluArgs,
+    DeltaRuleArgs, EvictArgs, GateArgs, MatvecArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs,
+    ShortConvolutionArgs, StreamProbeArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -218,6 +224,13 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
         DECODE_OPERATOR_ATTENTION => {
             attention::decode_attention(unsafe { DecodeAttentionArgs::from_ptr(pointer) }, worker)
         }
+        DECODE_OPERATOR_SHORT_CONVOLUTION => {
+            delta_net::short_convolution(unsafe { ShortConvolutionArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_DELTA_RULE => {
+            delta_net::delta_rule(unsafe { DeltaRuleArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_GATE => elementwise::gate(unsafe { GateArgs::from_ptr(pointer) }, worker),
         DECODE_OPERATOR_EVICT => evict(unsafe { EvictArgs::from_ptr(pointer) }, worker),
         _ => STATUS_UNKNOWN_OPERATOR,
     }

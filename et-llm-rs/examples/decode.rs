@@ -44,6 +44,18 @@
 //!   shire, in place and over an all-zero input;
 //! - SwiGLU, including gates of magnitude 100, where `2^(-g log2 e)`
 //!   overflows or underflows, and in place over the gate half;
+//! - the short convolution of a Gated DeltaNet layer over a sequence of
+//!   positions, the rows not yet written holding NaN, and over the start of
+//!   a second sequence, which must not read the history of the first;
+//! - the delta rule, over sequences as above with a state that initially
+//!   holds NaN, the output and the state checked after every token, with one
+//!   and two value heads for each key head and with decays and update rates
+//!   of zero and one; then without prefetch of the state and with leads of
+//!   512 bytes, 1 KB and 2 KB, interleaved over three repeats;
+//! - the output gates, SiLU and sigmoid, with and without RMS
+//!   normalisation, and in place over the values and over the gates;
+//! - the three operators as the phases of one program, over sequences as
+//!   above;
 //! - rotary embedding with the key/value cache append, for each pairing
 //!   style and with partial rotation, over a sequence of positions, with
 //!   f32 and f16 caches (in f16 also a head dimension of 80, whose value
@@ -84,19 +96,21 @@ use std::env;
 
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, decode_attention_chunks, f16_matrix_bytes,
-    key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes,
-    value_cache_f16_index, value_cache_index,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, decode_attention_chunks, delta_rule_state_index,
+    f16_matrix_bytes, key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes,
+    q8_0_matrix_bytes, value_cache_f16_index, value_cache_index,
 };
 use et_llm::decode::{
-    AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, DecodeAttentionBuffers,
-    DecodeLauncher, DeviceMatrix, HeadShape, KvCacheFormat, MatrixFormat, MatvecSplitPolicy,
-    RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks, f16_bits_flushed, f16_round,
-    f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity, pack_f16_matrix,
-    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
-    q8_0_block_value, rope_table,
+    AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, ConvolutionShape,
+    DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix,
+    GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixFormat,
+    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks,
+    f16_bits_flushed, f16_round, f32_from_f16_bits, is_f16_subnormal,
+    matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix,
+    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
+    rope_table,
 };
-use et_soc1::{Device, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
 /// Absolute tolerance of each attention output, as in the `attention`
 /// example: every output is a convex combination of values in [-1, 1), and
@@ -262,7 +276,7 @@ impl Bench<'_> {
         }
     }
 
-    fn nan_buffer(&self, elements: usize) -> Result<et_soc1::DeviceBuffer<f32>> {
+    fn nan_buffer(&self, elements: usize) -> Result<DeviceBuffer<f32>> {
         self.dev.upload(&vec![f32::NAN; elements])
     }
 
@@ -645,6 +659,50 @@ fn main() -> Result<()> {
         ("swiglu 16", 16, false),
     ] {
         outcomes.push(swiglu_case(&bench, name, length, in_place)?);
+    }
+
+    // The recurrent layers of a 0.8B-parameter hybrid model (6144 channels
+    // in rows of 8224 projections; 16 heads of 128), and ones with two value
+    // heads for each key head.
+    for (name, channels, stride, ring_rows, tokens) in [
+        ("short convolution 6144 of 8224", 6144, 8224, 4, 7),
+        ("short convolution 32, ring of 6", 32, 32, 6, 9),
+    ] {
+        let shape = ConvolutionShape {
+            channels,
+            stride,
+            kernel_length: 4,
+            ring_rows,
+        };
+        outcomes.push(short_convolution_case(&bench, name, shape, tokens)?);
+    }
+    let delta_rule_shapes =
+        [(16, 16, 128), (16, 32, 128), (2, 4, 32)].map(|(key_heads, value_heads, head_length)| {
+            DeltaRuleShape {
+                key_heads,
+                value_heads,
+                head_length,
+            }
+        });
+    for shape in delta_rule_shapes {
+        outcomes.push(delta_rule_case(&bench, shape, 6)?);
+    }
+    for (activation, normalised, length, vectors, placement) in [
+        (GateActivation::Silu, true, 128, 16, GateOutput::Value),
+        (GateActivation::Sigmoid, true, 128, 32, GateOutput::Separate),
+        (GateActivation::Sigmoid, false, 2048, 1, GateOutput::Value),
+        (GateActivation::Silu, false, 256, 8, GateOutput::Gate),
+        (GateActivation::Silu, true, 128, 16, GateOutput::Gate),
+    ] {
+        outcomes.push(gate_case(
+            &bench, activation, normalised, length, vectors, placement,
+        )?);
+    }
+    for (shape, activation) in [
+        (delta_rule_shapes[0], GateActivation::Silu),
+        (delta_rule_shapes[1], GateActivation::Sigmoid),
+    ] {
+        outcomes.push(delta_net_program_case(&bench, shape, activation, 6)?);
     }
 
     for case in [
@@ -1610,6 +1668,672 @@ fn swiglu_case(bench: &Bench, name: &str, length: u32, in_place: bool) -> Result
         );
     }
     Ok(check.report(&bench.timing(&result, None)))
+}
+
+// ---------------------------------------------------------------------------
+// Gated DeltaNet and the output gates
+// ---------------------------------------------------------------------------
+
+/// Relative tolerance of the short convolution, on the sum of the magnitudes
+/// of its products: at most eight f32 roundings, besides those of SiLU
+/// ([`SWIGLU_RELATIVE_TOLERANCE`]), whose slope is at most 1.1.
+const CONVOLUTION_RELATIVE_TOLERANCE: f64 = 10.0 * F32_UNIT_ROUNDOFF;
+
+/// Tolerance of the delta rule: of the state, relative to its largest
+/// magnitude within the head; of the output, relative to the bound
+/// `max |S_row| / sqrt(n)` that a unit query admits, since the output itself
+/// vanishes where query and key are nearly orthogonal. An f32 emulation of
+/// the kernel, with errors of 1.3 and 2.4 ULP in FEXP.PS and FLOG.PS,
+/// reached a fifth of the tolerance for the state and a fourteenth for the
+/// output.
+const DELTA_RULE_RELATIVE_TOLERANCE: f64 = 5e-6;
+
+/// Factor by which the tolerance of the delta rule is widened for inputs
+/// that carry the error of the short convolution.
+const CONVOLVED_TOLERANCE_FACTOR: f64 = 4.0;
+
+/// Epsilon of the RMS normalisations and of the norms of the delta rule.
+const DELTA_NET_EPSILON: f32 = 1e-6;
+
+/// `1 / (1 + e^-x)`.
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// The largest magnitude in `values`.
+fn largest_magnitude(values: &[f64]) -> f64 {
+    values
+        .iter()
+        .fold(0.0, |largest, value| value.abs().max(largest))
+}
+
+/// The median of `cycles`, which is sorted.
+fn median(cycles: &mut [u64]) -> u64 {
+    cycles.sort_unstable();
+    cycles[cycles.len() / 2]
+}
+
+/// The positions of a sequence of `tokens` tokens followed by the first two
+/// of another, which must not depend on the state left by the former.
+fn restarted_positions(tokens: u32) -> impl Iterator<Item = u32> {
+    (0..tokens).chain(0..2)
+}
+
+/// Host reference of a short convolution, with the projections of the tokens
+/// of the current sequence.
+struct ConvolutionReference {
+    shape: ConvolutionShape,
+    /// The weights by tap, as on the device.
+    weights: Vec<f32>,
+    history: Vec<Vec<f32>>,
+}
+
+impl ConvolutionReference {
+    /// The output for a token of projections `row` at `position`, and for
+    /// each element the sum of the magnitudes of its products.
+    fn step(&mut self, row: &[f32], position: u32) -> Vec<(f64, f64)> {
+        self.history.truncate(position as usize);
+        self.history.push(row.to_vec());
+        let channels = self.shape.channels as usize;
+        let taps = self.weights.chunks_exact(channels).rev();
+        let rows = self.history.iter().rev();
+        let mut sums = vec![(0.0_f64, 0.0_f64); channels];
+        for (weights, projections) in taps.zip(rows) {
+            for ((sum, magnitude), (&weight, &projection)) in
+                sums.iter_mut().zip(weights.iter().zip(projections))
+            {
+                let product = f64::from(weight) * f64::from(projection);
+                *sum += product;
+                *magnitude += product.abs();
+            }
+        }
+        sums.into_iter()
+            .map(|(sum, magnitude)| (sum * sigmoid(sum), magnitude))
+            .collect()
+    }
+}
+
+/// The short convolution over a sequence of positions and the start of a
+/// second one. The ring initially holds NaN, as do the elements of each row
+/// beyond the channels, so that a read of either fails the check.
+fn short_convolution_case(
+    bench: &Bench,
+    name: &str,
+    shape: ConvolutionShape,
+    tokens: u32,
+) -> Result<bool> {
+    let channels = shape.channels as usize;
+    let mut generator = XorShift(0xA076_1D64_78BD_642F ^ u64::from(shape.channels));
+    // The layout of a GGUF file: the taps of each channel consecutive.
+    let file_weights = generator.vector(shape.weight_elements() as usize, 1.0);
+    let packed = pack_convolution_kernel(&file_weights, shape.kernel_length)?;
+    let ring = bench.nan_buffer(shape.ring_elements() as usize)?;
+    let weights = bench.dev.upload(&packed)?;
+    let output = bench.nan_buffer(channels)?;
+    let unwritten = vec![f32::NAN; channels];
+    let mut reference = ConvolutionReference {
+        shape,
+        weights: packed,
+        history: Vec::new(),
+    };
+
+    let mut check = Check::new(name);
+    let mut cycles = Vec::new();
+    for position in restarted_positions(tokens) {
+        let mut row = generator.vector(channels, 2.0);
+        let expected = reference.step(&row, position);
+        row.resize(shape.stride as usize, f32::NAN);
+        bench
+            .dev
+            .upload_slice(&row, ring.addr() + shape.row_offset(position))?;
+        bench.dev.write_buffer(&output, &unwritten)?;
+        let result = bench.launcher.short_convolution(
+            &shape,
+            ring.addr(),
+            weights.addr(),
+            output.addr(),
+            position,
+        )?;
+        cycles.push(result.timing.execute_dur);
+        let device = bench.dev.download(&output)?;
+        for (channel, (&(expected, magnitude), &value)) in expected.iter().zip(&device).enumerate()
+        {
+            let tolerance = CONVOLUTION_RELATIVE_TOLERANCE * magnitude
+                + SWIGLU_RELATIVE_TOLERANCE * expected.abs();
+            check.near(
+                || format!("position {position}, channel {channel}"),
+                expected,
+                value,
+                tolerance,
+            );
+        }
+    }
+    let runs = cycles.len();
+    Ok(check.report(&format!(
+        "{runs} tokens, median {} cycles",
+        median(&mut cycles)
+    )))
+}
+
+/// Host reference of the delta rule, in f64 and by the definition of
+/// `DeltaRuleArgs` rather than by the evaluation order of the kernel.
+struct DeltaRuleReference {
+    shape: DeltaRuleShape,
+    decay_rate: Vec<f32>,
+    decay_offset: Vec<f32>,
+    /// The state by value head, row and column.
+    state: Vec<f64>,
+}
+
+impl DeltaRuleReference {
+    /// A reference with decay rates in [-16, 0) and offsets in [-7, -2),
+    /// the ranges from which the parameters of such layers are initialised.
+    fn new(shape: DeltaRuleShape, generator: &mut XorShift) -> Self {
+        let heads = shape.value_heads as usize;
+        let length = shape.head_length as usize;
+        Self {
+            shape,
+            decay_rate: (0..heads)
+                .map(|_| (generator.uniform() - 1.0) * 8.0)
+                .collect(),
+            decay_offset: (0..heads)
+                .map(|_| generator.uniform() * 2.5 - 4.5)
+                .collect(),
+            state: vec![0.0; heads * length * length],
+        }
+    }
+
+    /// Advances the state by one token and returns the output of each head
+    /// with its tolerance.
+    fn step(
+        &mut self,
+        qkv: &[f64],
+        alpha: &[f32],
+        beta: &[f32],
+        position: u32,
+    ) -> Vec<(Vec<f64>, f64)> {
+        let length = self.shape.head_length as usize;
+        let key_heads = self.shape.key_heads as usize;
+        let heads: Vec<&[f64]> = qkv.chunks_exact(length).collect();
+        let unit = |vector: &[f64]| -> Vec<f64> {
+            let squares: f64 = vector.iter().map(|x| x * x).sum();
+            let norm = (squares + f64::from(DELTA_NET_EPSILON)).sqrt();
+            vector.iter().map(|x| x / norm).collect()
+        };
+        if position == 0 {
+            self.state.fill(0.0);
+        }
+        let scale = 1.0 / (length as f64).sqrt();
+        let mut outputs = Vec::with_capacity(self.shape.value_heads as usize);
+        for (head, state) in self.state.chunks_exact_mut(length * length).enumerate() {
+            let query = unit(heads[head % key_heads]);
+            let key = unit(heads[key_heads + head % key_heads]);
+            let value = heads[2 * key_heads + head];
+            let y = f64::from(alpha[head]) + f64::from(self.decay_offset[head]);
+            let softplus = y.max(0.0) + (-y.abs()).exp().ln_1p();
+            let decay = (f64::from(self.decay_rate[head]) * softplus).exp();
+            let rate = sigmoid(f64::from(beta[head]));
+            let mut output = Vec::with_capacity(length);
+            let mut largest_row_norm = 0.0_f64;
+            for (row, &v) in state.chunks_exact_mut(length).zip(value) {
+                row.iter_mut().for_each(|element| *element *= decay);
+                let retrieved: f64 = row.iter().zip(&key).map(|(s, k)| s * k).sum();
+                let update = rate * (v - retrieved);
+                for (element, k) in row.iter_mut().zip(&key) {
+                    *element += update * k;
+                }
+                let product: f64 = row.iter().zip(&query).map(|(s, q)| s * q).sum();
+                output.push(product * scale);
+                let row_norm = row.iter().map(|s| s * s).sum::<f64>().sqrt();
+                largest_row_norm = largest_row_norm.max(row_norm);
+            }
+            let tolerance = DELTA_RULE_RELATIVE_TOLERANCE * largest_row_norm * scale + 1e-30;
+            outputs.push((output, tolerance));
+        }
+        outputs
+    }
+
+    /// Checks `device`, in the layout of `delta_rule_state_index`, against
+    /// the state.
+    fn check_state(&self, check: &mut Check, device: &[f32], position: u32) {
+        let length = self.shape.head_length as usize;
+        for (head, state) in self.state.chunks_exact(length * length).enumerate() {
+            let tolerance = DELTA_RULE_RELATIVE_TOLERANCE * largest_magnitude(state) + 1e-30;
+            for (index, &expected) in state.iter().enumerate() {
+                let (row, column) = (index / length, index % length);
+                let element = delta_rule_state_index(
+                    head as u32,
+                    row as u32,
+                    column as u32,
+                    self.shape.head_length,
+                );
+                check.near(
+                    || format!("position {position}, state of head {head}, ({row}, {column})"),
+                    expected,
+                    device[element as usize],
+                    tolerance,
+                );
+            }
+        }
+    }
+}
+
+/// Runs of [`delta_rule_case`] with one shape: the device buffers, the
+/// reference and the generator of the inputs.
+struct DeltaRuleRuns {
+    reference: DeltaRuleReference,
+    generator: XorShift,
+    qkv: DeviceBuffer<f32>,
+    alpha: DeviceBuffer<f32>,
+    beta: DeviceBuffer<f32>,
+    decay_rate: DeviceBuffer<f32>,
+    decay_offset: DeviceBuffer<f32>,
+    state: DeviceBuffer<f32>,
+    output: DeviceBuffer<f32>,
+}
+
+impl DeltaRuleRuns {
+    /// Allocates the buffers, the state holding NaN.
+    fn new(bench: &Bench, shape: DeltaRuleShape) -> Result<Self> {
+        let mut generator = XorShift(0xE703_7ED1_A0B4_28DB ^ u64::from(shape.value_heads));
+        let reference = DeltaRuleReference::new(shape, &mut generator);
+        let heads = shape.value_heads as usize;
+        Ok(Self {
+            qkv: bench.nan_buffer(shape.qkv_elements() as usize)?,
+            alpha: bench.nan_buffer(heads)?,
+            beta: bench.nan_buffer(heads)?,
+            decay_rate: bench.dev.upload(&reference.decay_rate)?,
+            decay_offset: bench.dev.upload(&reference.decay_offset)?,
+            state: bench.nan_buffer((shape.state_bytes() / 4) as usize)?,
+            output: bench.nan_buffer(shape.output_elements() as usize)?,
+            reference,
+            generator,
+        })
+    }
+
+    /// Runs and checks the token at `position`, the state evicted first, as
+    /// the other layers of a model would displace it; returns the cycles.
+    /// With `extremes`, one head has a decay of one and an update rate of
+    /// one, and another a decay and an update rate of zero, at which the
+    /// exponentials of the kernel overflow or underflow.
+    fn token(
+        &mut self,
+        bench: &Bench,
+        check: &mut Check,
+        position: u32,
+        extremes: bool,
+    ) -> Result<u64> {
+        let shape = self.reference.shape;
+        let heads = shape.value_heads as usize;
+        let qkv = self.generator.vector(shape.qkv_elements() as usize, 1.0);
+        let mut alpha = self.generator.vector(heads, 4.0);
+        let mut beta = self.generator.vector(heads, 4.0);
+        if extremes {
+            (alpha[0], beta[0]) = (-100.0, 100.0);
+            (alpha[1], beta[1]) = (100.0, -100.0);
+        }
+        let qkv_exact: Vec<f64> = qkv.iter().map(|&x| f64::from(x)).collect();
+        let expected = self.reference.step(&qkv_exact, &alpha, &beta, position);
+
+        bench.dev.write_buffer(&self.qkv, &qkv)?;
+        bench.dev.write_buffer(&self.alpha, &alpha)?;
+        bench.dev.write_buffer(&self.beta, &beta)?;
+        bench
+            .dev
+            .write_buffer(&self.output, &vec![f32::NAN; self.output.len()])?;
+        bench
+            .launcher
+            .evict(self.state.addr(), shape.state_bytes())?;
+        let result = bench.launcher.delta_rule(
+            &shape,
+            DELTA_NET_EPSILON,
+            &DeltaRuleBuffers {
+                qkv: self.qkv.addr(),
+                alpha: self.alpha.addr(),
+                beta: self.beta.addr(),
+                decay_rate: self.decay_rate.addr(),
+                decay_offset: self.decay_offset.addr(),
+                state: self.state.addr(),
+                output: self.output.addr(),
+            },
+            position,
+        )?;
+
+        let output = bench.dev.download(&self.output)?;
+        let length = shape.head_length as usize;
+        for (head, ((expected, tolerance), values)) in
+            expected.iter().zip(output.chunks_exact(length)).enumerate()
+        {
+            for (index, (&expected, &value)) in expected.iter().zip(values).enumerate() {
+                check.near(
+                    || format!("position {position}, head {head}, element {index}"),
+                    expected,
+                    value,
+                    *tolerance,
+                );
+            }
+        }
+        let state = bench.dev.download(&self.state)?;
+        self.reference.check_state(check, &state, position);
+        Ok(result.timing.execute_dur)
+    }
+}
+
+/// The delta rule over a sequence of positions and the start of a second
+/// one, then over further tokens with each of [`PREFETCH_LEADS`],
+/// interleaved over [`PREFETCH_REPEATS`] repeats; the output and the state
+/// are checked after every token.
+fn delta_rule_case(bench: &Bench, shape: DeltaRuleShape, tokens: u32) -> Result<bool> {
+    let mut check = Check::new(format!(
+        "delta rule {}:{} heads of {}",
+        shape.key_heads, shape.value_heads, shape.head_length
+    ));
+    let mut runs = DeltaRuleRuns::new(bench, shape)?;
+    for (index, position) in restarted_positions(tokens).enumerate() {
+        runs.token(bench, &mut check, position, index == 2)?;
+    }
+
+    let default_lead = bench.launcher.delta_rule_prefetch_lead_bytes();
+    let mut cycles = vec![Vec::with_capacity(PREFETCH_REPEATS); PREFETCH_LEADS.len()];
+    let mut position = 2;
+    for _ in 0..PREFETCH_REPEATS {
+        for (lead_cycles, &lead) in cycles.iter_mut().zip(&PREFETCH_LEADS) {
+            bench.launcher.set_delta_rule_prefetch_lead_bytes(lead);
+            let token = runs.token(bench, &mut check, position, false);
+            bench
+                .launcher
+                .set_delta_rule_prefetch_lead_bytes(default_lead);
+            lead_cycles.push(token?);
+            position += 1;
+        }
+    }
+
+    let passed = check.report(&format!(
+        "{} tokens, then {} leads x {PREFETCH_REPEATS} tokens",
+        restarted_positions(tokens).count(),
+        PREFETCH_LEADS.len()
+    ));
+    let medians: Vec<u64> = cycles.iter_mut().map(|runs| median(runs)).collect();
+    for ((runs, &median), &lead) in cycles.iter().zip(&medians).zip(&PREFETCH_LEADS) {
+        // The state is read once and written once.
+        let rate = bench.rates(2 * shape.state_bytes(), median);
+        println!(
+            "    lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
+            median as f64 / medians[0].max(1) as f64,
+            runs[0],
+            runs[runs.len() - 1],
+        );
+    }
+    Ok(passed)
+}
+
+/// The buffer that the output of a gate occupies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateOutput {
+    Separate,
+    Value,
+    Gate,
+}
+
+/// The factor by which RMS normalisation multiplies `values`, before the
+/// weight.
+fn gate_factor(values: &[f64]) -> f64 {
+    let mean_square = values.iter().map(|x| x * x).sum::<f64>() / values.len() as f64;
+    1.0 / (mean_square + f64::from(DELTA_NET_EPSILON)).sqrt()
+}
+
+/// The host reference of `GateArgs` for one vector: for each element the
+/// value, normalised with `weight` if given, and the activation of the gate.
+fn gate_reference(
+    activation: GateActivation,
+    weight: Option<&[f32]>,
+    values: &[f64],
+    gates: &[f32],
+) -> Vec<(f64, f64)> {
+    let factor = gate_factor(values);
+    values
+        .iter()
+        .zip(gates)
+        .enumerate()
+        .map(|(index, (&value, &gate))| {
+            let gate = f64::from(gate);
+            let activated = if activation == GateActivation::Silu {
+                gate * sigmoid(gate)
+            } else {
+                sigmoid(gate)
+            };
+            let normalised = match weight {
+                Some(weight) => value * factor * f64::from(weight[index]),
+                None => value,
+            };
+            (normalised, activated)
+        })
+        .collect()
+}
+
+/// `vectors` vectors of `length` values, those of vector `v` within
+/// `2 (v + 1)`, times an activation of their gates, of which two have
+/// magnitude 100.
+fn gate_case(
+    bench: &Bench,
+    activation: GateActivation,
+    normalised: bool,
+    length: u32,
+    vectors: u32,
+    placement: GateOutput,
+) -> Result<bool> {
+    let elements = length as usize;
+    let mut generator =
+        XorShift(0x8EBC_6AF0_9C88_C6E3 ^ u64::from(length) ^ (u64::from(vectors) << 32));
+    let values: Vec<f32> = (0..vectors)
+        .flat_map(|vector| generator.vector(elements, 2.0 * (vector + 1) as f32))
+        .collect();
+    let mut gates = generator.vector(values.len(), 8.0);
+    (gates[0], gates[1]) = (-100.0, 100.0);
+    let weight_host: Option<Vec<f32>> = normalised.then(|| {
+        let offsets = generator.vector(elements, 0.5);
+        offsets.into_iter().map(|w| w + 1.0).collect()
+    });
+
+    let value = bench.dev.upload(&values)?;
+    let gate = bench.dev.upload(&gates)?;
+    let norm = match &weight_host {
+        Some(weight) => Some(GateNorm {
+            weight: bench.dev.upload(weight)?.addr(),
+            epsilon: DELTA_NET_EPSILON,
+        }),
+        None => None,
+    };
+    let output = match placement {
+        GateOutput::Separate => bench.nan_buffer(values.len())?,
+        GateOutput::Value => value,
+        GateOutput::Gate => gate,
+    };
+    let result = bench.launcher.gate(
+        activation,
+        norm,
+        &GateBuffers {
+            value: value.addr(),
+            gate: gate.addr(),
+            output: output.addr(),
+        },
+        length,
+        vectors,
+    )?;
+    let device = bench.dev.download(&output)?;
+
+    let mut check = Check::new(format!(
+        "gate {activation:?} {vectors} x {length}{}{}",
+        if normalised { ", norm" } else { "" },
+        match placement {
+            GateOutput::Separate => "",
+            GateOutput::Value => ", over value",
+            GateOutput::Gate => ", over gate",
+        }
+    ));
+    let relative = SWIGLU_RELATIVE_TOLERANCE
+        + if normalised {
+            RMS_NORM_RELATIVE_TOLERANCE
+        } else {
+            0.0
+        };
+    for (vector, ((values, gates), outputs)) in values
+        .chunks_exact(elements)
+        .zip(gates.chunks_exact(elements))
+        .zip(device.chunks_exact(elements))
+        .enumerate()
+    {
+        let values: Vec<f64> = values.iter().map(|&x| f64::from(x)).collect();
+        let reference = gate_reference(activation, weight_host.as_deref(), &values, gates);
+        for (index, (&(value, activated), &output)) in reference.iter().zip(outputs).enumerate() {
+            let expected = value * activated;
+            check.near(
+                || format!("vector {vector}, element {index}"),
+                expected,
+                output,
+                relative * expected.abs() + 1e-30,
+            );
+        }
+    }
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// The recurrent mixer after its projections, as `Decoder` issues it: the
+/// short convolution, the delta rule and the normalised output gate as the
+/// phases of one program, over a sequence of positions and the start of a
+/// second one. The gates and the inputs of the decay and of the update rate
+/// follow the queries, keys and values in the ring row of the token, so that
+/// each operator reads lines written by other workers in the preceding
+/// phase.
+fn delta_net_program_case(
+    bench: &Bench,
+    heads: DeltaRuleShape,
+    activation: GateActivation,
+    tokens: u32,
+) -> Result<bool> {
+    let channels = heads.qkv_elements() as usize;
+    let output_elements = heads.output_elements() as usize;
+    let value_heads = heads.value_heads as usize;
+    let head_length = heads.head_length as usize;
+    let shape = ConvolutionShape {
+        channels: channels as u32,
+        stride: (channels + output_elements + 2 * value_heads) as u32,
+        kernel_length: 4,
+        ring_rows: 4,
+    };
+    let mut generator = XorShift(0x5896_5CC7_5374_CC3F ^ u64::from(heads.value_heads));
+    let kernel_weights = pack_convolution_kernel(
+        &generator.vector(shape.weight_elements() as usize, 1.0),
+        shape.kernel_length,
+    )?;
+    let norm_weight: Vec<f32> = generator
+        .vector(head_length, 0.5)
+        .into_iter()
+        .map(|w| w + 1.0)
+        .collect();
+    let mut delta_rule = DeltaRuleReference::new(heads, &mut generator);
+
+    let ring = bench.nan_buffer(shape.ring_elements() as usize)?;
+    let weights = bench.dev.upload(&kernel_weights)?;
+    let qkv = bench.nan_buffer(channels)?;
+    let decay_rate = bench.dev.upload(&delta_rule.decay_rate)?;
+    let decay_offset = bench.dev.upload(&delta_rule.decay_offset)?;
+    let state = bench.nan_buffer((heads.state_bytes() / 4) as usize)?;
+    let norm = bench.dev.upload(&norm_weight)?;
+    let output = bench.nan_buffer(output_elements)?;
+    bench.launcher.evict(state.addr(), heads.state_bytes())?;
+    let mut convolution = ConvolutionReference {
+        shape,
+        weights: kernel_weights,
+        history: Vec::new(),
+    };
+
+    let mut check = Check::new(format!(
+        "recurrent mixer {}:{} heads of {head_length}, {activation:?}",
+        heads.key_heads, heads.value_heads
+    ));
+    let mut cycles = Vec::new();
+    for position in restarted_positions(tokens) {
+        let row = generator.vector(shape.stride as usize, 2.0);
+        let (projections, rest) = row.split_at(channels);
+        let (gates, rest) = rest.split_at(output_elements);
+        let (alpha, beta) = rest.split_at(value_heads);
+        let convolved: Vec<f64> = convolution
+            .step(projections, position)
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect();
+        let retrieved = delta_rule.step(&convolved, alpha, beta, position);
+
+        let row_address = ring.addr() + shape.row_offset(position);
+        bench.dev.upload_slice(&row, row_address)?;
+        let gate_address = row_address + channels as u64 * 4;
+        let alpha_address = gate_address + output_elements as u64 * 4;
+        let mut program = bench.launcher.program();
+        program.short_convolution(&shape, ring.addr(), weights.addr(), qkv.addr(), position)?;
+        program.delta_rule(
+            &heads,
+            DELTA_NET_EPSILON,
+            &DeltaRuleBuffers {
+                qkv: qkv.addr(),
+                alpha: alpha_address,
+                beta: alpha_address + value_heads as u64 * 4,
+                decay_rate: decay_rate.addr(),
+                decay_offset: decay_offset.addr(),
+                state: state.addr(),
+                output: output.addr(),
+            },
+            position,
+        )?;
+        program.gate(
+            activation,
+            Some(GateNorm {
+                weight: norm.addr(),
+                epsilon: DELTA_NET_EPSILON,
+            }),
+            &GateBuffers {
+                value: output.addr(),
+                gate: gate_address,
+                output: output.addr(),
+            },
+            heads.head_length,
+            heads.value_heads,
+        )?;
+        cycles.push(program.run()?.timing.execute_dur);
+
+        let device = bench.dev.download(&output)?;
+        for (head, (((values, tolerance), gates), outputs)) in retrieved
+            .iter()
+            .zip(gates.chunks_exact(head_length))
+            .zip(device.chunks_exact(head_length))
+            .enumerate()
+        {
+            let reference = gate_reference(activation, Some(&norm_weight), values, gates);
+            // The normalisation magnifies the error of its input by the
+            // same factor as the input.
+            let factor = gate_factor(values);
+            for (index, (&(value, activated), &output)) in reference.iter().zip(outputs).enumerate()
+            {
+                let expected = value * activated;
+                let weight = f64::from(norm_weight[index]);
+                let inherited = CONVOLVED_TOLERANCE_FACTOR * tolerance * factor * weight;
+                check.near(
+                    || format!("position {position}, head {head}, element {index}"),
+                    expected,
+                    output,
+                    inherited * activated.abs()
+                        + (RMS_NORM_RELATIVE_TOLERANCE + SWIGLU_RELATIVE_TOLERANCE)
+                            * expected.abs()
+                        + 1e-30,
+                );
+            }
+        }
+    }
+    let runs = cycles.len();
+    Ok(check.report(&format!(
+        "{runs} tokens, median {} cycles",
+        median(&mut cycles)
+    )))
 }
 
 // ---------------------------------------------------------------------------

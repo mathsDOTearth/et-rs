@@ -86,12 +86,16 @@ llama.cpp through et-llama.
 
 ### 0.10.0: hybrid layers (milestone 5, Qwen3.5)
 
+The items below are written and pass the host tests; they are ticked once
+the `decode` example passes on hardware and et-llama agrees with its host
+reference on Qwen3.5.
+
 - [ ] A layer description whose parts differ in kind: the token mixer
-      (attention or Gated DeltaNet) now, the feed-forward network (dense or
-      routed) and the residual stream (plain or hyper-connection) in the
-      releases below. `DecoderLayer` is at present a structure of public
-      fields for the Llama form, so this is an incompatible change, best made
-      once and with all three in view.
+      (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
+      network (`FeedForward`, dense at present, routed in 0.11.0). Both enums
+      are open to further variants. The residual stream of 0.12.0 belongs to
+      the whole model rather than to a layer, and will need a further change
+      of `DecoderShape`.
 - [ ] Gated DeltaNet: the causal depthwise convolution with its state, the
       L2 normalisation of queries and keys, the update and read of a
       128 x 128 f32 state per value head, with one or two value heads per key

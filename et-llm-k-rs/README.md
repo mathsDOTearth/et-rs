@@ -43,7 +43,9 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   KV cache append, SwiGLU, decode attention over an f32 or f16 KV cache (split
   over blocks of positions and combined by online softmax, the items of a
   GQA group in one shire, with an optional L2 prefetch of the keys and
-  values), cache eviction of uploaded weights, an
+  values), the short convolution and the delta rule of Gated DeltaNet layers
+  with their recurrent state, output gates (SiLU or sigmoid, with an optional
+  RMS normalisation by heads), cache eviction of uploaded weights, an
   `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
   rates under several loading schemes. The `PROGRAM` operator runs a table
   of these operators in one launch, separated by a device-wide barrier
