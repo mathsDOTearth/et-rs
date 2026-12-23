@@ -337,6 +337,7 @@ first argument; run one without arguments for its usage line.
 | `channel_bench` | `channel-bench-rs` | Inter-Minion message latency and bandwidth by cache level. |
 | `bench` | `null-rs` | Host-side baselines: launch latency, DMA throughput, staged against pinned buffers. |
 | `reset_test` | `reduce-rs` | `reset_shires` and `reset_device`, each followed by a verified launch. |
+| `reset_device` | none | Full reset of a device whose transfers no longer complete, followed by a verified transfer. |
 | `device_info` | none | Prints every field of `Device::properties()`. |
 
 ## Architecture
