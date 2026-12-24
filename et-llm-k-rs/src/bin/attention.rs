@@ -89,9 +89,11 @@
 //! the combining part contains no masked entry, and the published part
 //! contains the diagonal block, where each query sees at least its own key.
 //! No task waits before publishing, and the schedule gives every task a
-//! Minion of its own, so no wait is circular. A flag not seen within
-//! `COMBINE_TIMEOUT_CYCLES` sets `l` to NaN, so that the output rows of the
-//! query block read as NaN, and the kernel returns `STATUS_COMBINE_TIMEOUT`.
+//! Minion of its own, so no wait is circular. The partner publishes after at
+//! most as many key blocks as the waiting task has visited, so the wait is
+//! ordinarily short. A flag not seen within the timeout of [`polling`] sets
+//! `l` to NaN, so that the output rows of the query block read as NaN, and
+//! the kernel returns `STATUS_COMBINE_TIMEOUT`.
 //!
 //! # Memory and coherence
 //!
@@ -148,6 +150,10 @@ use et_llm::abi::{
     AttentionSchedule, AttentionSegment, AttentionSegmentEnd, attention_workspace_bytes_per_minion,
 };
 
+#[path = "../polling.rs"]
+mod polling;
+use polling::pause_before_next_poll;
+
 kernel_entry!();
 
 /// Rows (and columns) of one tile.
@@ -171,12 +177,6 @@ const FULL_WIDTH_BCOLS: u8 = 3;
 const STATUS_BAD_ARGUMENTS: i64 = -1;
 /// Return code when a published partial result did not arrive in time.
 const STATUS_COMBINE_TIMEOUT: i64 = -2;
-
-/// Cycles for which a task polls the flag of its partner before abandoning
-/// the combination: about 3.6 s at 600 MHz. The partner publishes after at
-/// most as many key blocks as the waiting task has visited, so the wait is
-/// ordinarily short; the bound guards against a Minion that never runs.
-const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 
 /// Addresses of one Minion's workspace regions.
 ///
@@ -513,8 +513,8 @@ unsafe fn publish(workspace: &Workspace, head_dim: usize, epoch: u32) {
 /// Waits for the flag of `published` (another Minion's workspace) to hold
 /// `epoch`, then merges its published partial result into the state of
 /// `workspace` (see the module documentation). Returns `false`, leaving
-/// `workspace` unchanged, if the flag does not arrive within
-/// [`COMBINE_TIMEOUT_CYCLES`].
+/// `workspace` unchanged, if the flag does not arrive within the
+/// timeout of [`polling`].
 ///
 /// Registers: f0/f1 `m`, f2/f3 `m_c`, f4/f5 `m'`, f6/f7 `a`, f8/f9 `b`,
 /// f10..f13 `l` and `l_c`, then `OT` and `OT_c`.
@@ -537,9 +537,7 @@ unsafe fn combine(
             if read_volatile(published.flag as *const u32) == epoch {
                 break;
             }
-            // timestamp() guards against the late carry of hpmcounter3; the
-            // difference saturates regardless.
-            if timestamp().saturating_sub(start) > COMBINE_TIMEOUT_CYCLES {
+            if !pause_before_next_poll(start) {
                 return false;
             }
         }

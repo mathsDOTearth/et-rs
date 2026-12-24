@@ -1,8 +1,9 @@
 //! Stage durations of repeated attentions over a long context.
 //!
 //! Attention over 4000 positions of an 8B-parameter model (32:8 heads of
-//! dimension 128) occasionally takes tens of millions of cycles in place of
-//! less than one million, with correct outputs. This example repeats that
+//! dimension 128) occasionally took tens of millions of cycles in place of
+//! less than one million, with correct outputs, whilst the combining workers
+//! polled the flags of the chunks without a pause. This example repeats that
 //! attention and reports, for the launches that stall, the stage in which
 //! the workers spent the time. It requires the `decode-rs` image of
 //! `et-llm-k-rs` built with the feature `attention-timing`, in which
@@ -11,9 +12,9 @@
 //!   of its record and of the write-back of its flag in the first score line
 //!   of its item, and every combining worker those of its waits in the
 //!   second;
-//! - a combining worker polls a flag continuously in a launch of even epoch,
-//!   as in the ordinary image, and pauses for 1024 cycles between polls in a
-//!   launch of odd epoch.
+//! - a combining worker pauses between polls of a flag in a launch of odd
+//!   epoch, as in the ordinary image, and polls continuously in a launch of
+//!   even epoch, for comparison.
 //!
 //! Consecutive launches have consecutive epochs, so the two modes alternate
 //! under the same conditions. In 800 launches without a pause between them,
@@ -39,7 +40,10 @@
 //! poll the flags of that chunk throughout its computation. The durations of
 //! that chunk are reported for each polling mode, with and without the
 //! delay: if they grow with the delay under continuous polling only, the
-//! polling slows the shire that it waits for.
+//! polling slows the shire that it waits for. On aifoundry3, with f32
+//! caches, 20 of 48 late launches stalled under continuous polling, for 320
+//! to 795 million cycles, and none of 48 with a pause of 1024 cycles; none
+//! stalled with f16 caches or without the delay.
 //!
 //! Every output must be free of NaN, with which it is prefilled, and equal
 //! bit for bit to that of the first launch; the `decode` example compares

@@ -76,7 +76,8 @@
 //! flag of slot `s` in L3, invalidates the slot and adds it, and finally
 //! adds the addend and writes the output line. A worker computes its whole
 //! items and publishes all of its split items before it combines any, so
-//! no wait is circular. A flag not seen within `COMBINE_TIMEOUT_CYCLES`
+//! no wait is circular. Between polls the worker pauses (see
+//! [`polling`](crate::polling)). A flag not seen within the timeout
 //! leaves the output line NaN and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
 //!
@@ -109,6 +110,7 @@ use et_llm::abi::{
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
 use crate::kquant::{q4_k_partial_sums, q6_k_partial_sums};
+use crate::polling::pause_before_next_poll;
 use crate::prefetch::RollingPrefetch;
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
@@ -119,11 +121,6 @@ use crate::{
 pub(crate) const COLUMNS_PER_BLOCK: usize = 4;
 /// Bytes of the weights of one column of a row group.
 pub(crate) const COLUMN_BYTES: usize = 32;
-/// Cycles for which the worker of split 0 polls the flag of a published
-/// partial sum before abandoning the group: about 3.6 s at 600 MHz. Every
-/// publisher reaches its publication without waiting, so the bound is
-/// reached only if a worker does not run.
-const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 /// Bit pattern of an f32 quiet NaN.
 const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
 /// Bit pattern of the f32 `2^-Q8_0_SCALE_EXPONENT_BIAS`, which removes the
@@ -471,8 +468,8 @@ impl Product<'_> {
 
     /// Adds to f0 and f1 the partial sums of splits `1 .. splits` of split
     /// row group `split_group`, in that order, waiting for each flag to hold the
-    /// epoch. Returns `false` if a flag does not arrive within
-    /// [`COMBINE_TIMEOUT_CYCLES`].
+    /// epoch. Returns `false` if a flag does not arrive within the timeout
+    /// of [`polling`](crate::polling).
     ///
     /// # Safety
     /// The slots of the group must lie in the workspace, and are not
@@ -491,9 +488,7 @@ impl Product<'_> {
                     if read_volatile(flag as *const u32) == self.args.epoch {
                         break;
                     }
-                    // timestamp() guards against the late carry of
-                    // hpmcounter3; the difference saturates regardless.
-                    if timestamp().saturating_sub(start) > COMBINE_TIMEOUT_CYCLES {
+                    if !pause_before_next_poll(start) {
                         return false;
                     }
                 }

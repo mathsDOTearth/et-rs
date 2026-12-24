@@ -58,6 +58,15 @@ operators are unchanged. Source changes are required where a `DecoderShape`,
 - `qkv_products` and `QkvProduct` become `adjacent_products` and
   `RowsProduct`, over any list of matrices of one column count.
 
+### Fixed
+
+- Sporadic launches of attention over a long context that took up to hundreds
+  of millions of cycles, with correct results: the workers waiting for a late
+  chunk polled its flags without a pause, which delayed the shire computing
+  that chunk. A worker now pauses between polls for a quarter of the time
+  already waited, up to 1024 cycles, in the decode attention, the split
+  matrix-vector products and the fused attention.
+
 ## [0.9.0] - 2026-12-23
 
 Version 0.9.0, requiring the SDK crates at 0.7.0: key/value caches in f16,

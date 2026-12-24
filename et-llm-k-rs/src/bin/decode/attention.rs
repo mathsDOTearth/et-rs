@@ -51,9 +51,10 @@
 //!
 //! starting from the record of chunk 0, and writes `O FRCP(L)`. No worker
 //! waits before it has published all of its items, so no wait is circular.
-//! A flag not seen within `COMBINE_TIMEOUT_CYCLES` leaves the worker's
-//! remaining output lines unwritten and the launch returns
-//! `STATUS_COMBINE_TIMEOUT`.
+//! Between polls the worker pauses (see [`polling`](crate::polling)), since
+//! continuous polling can stall the shire that computes a late chunk. A
+//! flag not seen within the timeout leaves the worker's remaining output
+//! lines unwritten and the launch returns `STATUS_COMBINE_TIMEOUT`.
 //!
 //! With a nonzero `prefetch_lead_bytes`, each item of the scope
 //! `prefetch_scope` (that of every query head, or with
@@ -101,6 +102,8 @@ use et_llm::abi::{
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
+#[cfg(not(feature = "attention-timing"))]
+use crate::polling::pause_before_next_poll;
 use crate::prefetch::RollingPrefetch;
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
@@ -111,11 +114,6 @@ use crate::{
 const NEGATIVE_INFINITY_BITS: u32 = 0xFF80_0000;
 /// Positions of one block, and lanes of one line.
 const BLOCK: usize = DECODE_BLOCK as usize;
-/// Cycles for which a combining worker polls the flag of a record before
-/// abandoning its output lines: about 3.6 s at 600 MHz. Every item is
-/// published without waiting, so the bound is reached only if a worker does
-/// not run.
-const COMBINE_TIMEOUT_CYCLES: u64 = 1 << 31;
 /// Output lines accumulated together in one pass over the positions of an
 /// item: 64 dimensions, two lines of an f16 value row or four of an f32
 /// row.
@@ -453,7 +451,7 @@ unsafe fn attend_one_chunk<const F16: bool>(
 /// Combines output lines `first_line, first_line + chunks, ..` of query head
 /// `head` from the records of its `chunks` chunks, and writes them to the
 /// output. Returns `false` if a flag does not hold the launch epoch within
-/// [`COMBINE_TIMEOUT_CYCLES`].
+/// the timeout of [`polling`](crate::polling).
 ///
 /// # Safety
 /// The buffers of `args` must be valid for its shape, the output lines must
@@ -493,9 +491,11 @@ unsafe fn combine_output_lines(
                 if raised {
                     break;
                 }
-                // timestamp() guards against the late carry of hpmcounter3;
-                // the difference saturates regardless.
-                if timestamp().saturating_sub(start) > COMBINE_TIMEOUT_CYCLES {
+                #[cfg(feature = "attention-timing")]
+                let again = waits.before_next_poll(start);
+                #[cfg(not(feature = "attention-timing"))]
+                let again = pause_before_next_poll(start);
+                if !again {
                     return false;
                 }
             }
@@ -574,10 +574,9 @@ unsafe fn combine_output_lines(
 /// second score line, if the item has one, with those of
 /// [`Waits::finish`]. Times are those of the hart's own cycle counter.
 ///
-/// In a launch of odd epoch, a combining worker that finds a flag not yet
-/// raised waits for [`POLL_PAUSE_CYCLES`], without accessing memory, before
-/// it polls again; in a launch of even epoch it polls continuously, as
-/// without the feature.
+/// In a launch of odd epoch, a combining worker pauses between polls, as
+/// without the feature; in a launch of even epoch it polls continuously,
+/// for comparison.
 #[cfg(feature = "attention-timing")]
 mod timing {
     use core::ptr::write_volatile;
@@ -586,9 +585,8 @@ mod timing {
     use et_kernel::timestamp;
 
     use crate::LINE;
+    use crate::polling::{pause_before_next_poll, within_timeout};
 
-    /// Cycles between a failed poll and the next in a launch of odd epoch.
-    const POLL_PAUSE_CYCLES: u64 = 1024;
     /// The chunk whose workers start late with `attention-late-chunk`.
     const LATE_CHUNK: u32 = 5;
     /// Cycles by which they start late: longer than an undisturbed launch
@@ -659,8 +657,7 @@ mod timing {
             }
         }
 
-        /// Records a poll of the flag of `chunk`, polled since `start`, and
-        /// pauses if the flag is not `raised` and the epoch is odd. The
+        /// Records a poll of the flag of `chunk`, polled since `start`. The
         /// duration of the first poll of a chunk includes the invalidation
         /// of the record of the preceding chunk.
         pub fn polled(&mut self, chunk: u32, start: u64, raised: bool) {
@@ -675,11 +672,18 @@ mod timing {
                     self.longest_wait = wait;
                     self.longest_wait_chunk = chunk;
                 }
-            } else if !self.epoch.is_multiple_of(2) {
-                while self.resumed.saturating_sub(now) < POLL_PAUSE_CYCLES {
-                    self.resumed = timestamp();
-                }
             }
+        }
+
+        /// As [`pause_before_next_poll`], but without the pause if the epoch
+        /// is even.
+        pub fn before_next_poll(&mut self, start: u64) -> bool {
+            if self.epoch.is_multiple_of(2) {
+                return within_timeout(start);
+            }
+            let again = pause_before_next_poll(start);
+            self.resumed = timestamp();
+            again
         }
 
         /// The epoch; the cycles from the start to the last flag; the

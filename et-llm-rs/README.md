@@ -163,7 +163,9 @@ cargo run --release -p et-llm-rs --example attention_timing -- et-llm-k-rs/targe
 
 With the feature `attention-late-chunk` in place of `attention-timing`, one
 chunk is started late in half of the launches, which shows whether the polling
-of its flags by the other shires slows its computation.
+of its flags by the other shires slows its computation. Launches with paused
+polling, as in the ordinary image, must not stall; those with continuous
+polling, kept for comparison, may.
 
 The host-only unit tests run with `cargo test -p et-llm-rs`.
 

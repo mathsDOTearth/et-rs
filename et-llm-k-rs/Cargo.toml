@@ -15,8 +15,8 @@ build = "build.rs"
 
 [features]
 # Diagnostic: the attention of `decode-rs` leaves the durations of its stages
-# in its workspace, and pauses between polls in launches of odd epoch; for the
-# et-llm-rs `attention_timing` example only.
+# in its workspace, and polls without a pause in launches of even epoch; for
+# the et-llm-rs `attention_timing` example only.
 attention-timing = []
 # As `attention-timing`; in addition, the workers of one chunk start late in
 # two launches of every four, so that the other shires poll the flags of that

@@ -90,24 +90,20 @@ Complete but for publication: the `decode` example passes on hardware, and
 et-llama agrees with its host reference on Qwen3.5 0.8B (2026-12-23), which
 it generates at 59.5 tokens/s.
 
-One observation is open. Attention over 4000 positions (32:8, d 128) gives
-correct results in every launch, but some launches take far longer than the
-0.3M to 1.1M cycles of the others: up to 126M (0.2 s at 600 MHz) with an f16
-cache in one run of the example, and up to 39M with an f32 cache in the next,
-with and without prefetch. No other shape is affected. The cause is not
-known. The `attention_timing` example, with an image built with the feature
-`attention-timing`, records the durations of the computation, publication and
-waits of every worker. In 800 consecutive launches under the default prefetch
-no launch stalled, whether the workers polled the flags continuously or with
-a pause, so continuous polling alone does not cause the stalls. With
-the prefetch configurations of `decode` and idle times of up to 500 ms before
-a launch, one launch in 384 stalled, for 192M cycles (f16, continuous
-polling): the longest computation and the longest write-back were both in
-shire 5, and every combination waited for chunk 5, whilst single polls
-remained short. One explanation, not yet tested, is that the workers waiting
-for a late chunk, all polling lines of equal low address bits, delay the
-memory accesses of the shire that computes it. The feature
-`attention-late-chunk` tests it by starting one chunk late.
+Attention over 4000 positions (32:8, d 128) gave correct results in every
+launch, but some launches took far longer than the 0.3M to 1.1M cycles of the
+others: up to 192M (0.3 s at 600 MHz), with either cache format, with and
+without prefetch. The stages recorded by the `attention_timing` example showed
+one chunk computed late and every combination waiting for it. With one chunk
+started late on purpose (feature `attention-late-chunk`, 2026-12-23), 20 of 48
+launches with f32 caches stalled, for 320M to 795M cycles, when the waiting
+workers polled its flags continuously, and none of 48 when they paused for
+1024 cycles between polls; no launch stalled when the chunk was on time. The
+polling therefore delays the shire that computes the late chunk. The same test
+with f16 caches stalled in neither mode, although f16 launches had stalled
+before, and what first makes a chunk late in an ordinary launch is not known.
+Workers now pause between polls, for a time that grows with the wait up to
+1024 cycles; this form of the pause has still to be run on hardware.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward

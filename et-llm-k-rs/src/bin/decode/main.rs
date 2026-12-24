@@ -57,6 +57,8 @@ mod elementwise;
 mod isa;
 mod kquant;
 mod linear;
+#[path = "../../polling.rs"]
+mod polling;
 mod prefetch;
 mod probe;
 mod program;
