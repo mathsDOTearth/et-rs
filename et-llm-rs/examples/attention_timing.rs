@@ -43,7 +43,9 @@
 //! polling slows the shire that it waits for. On aifoundry3, with f32
 //! caches, 20 of 48 late launches stalled under continuous polling, for 320
 //! to 795 million cycles, and none of 48 with a pause of 1024 cycles; none
-//! stalled with f16 caches or without the delay.
+//! stalled with f16 caches or without the delay. These figures are of the
+//! image of commit 868641e, which stalled again in later runs, also without
+//! the delay; the continuous polling of the present image has not stalled.
 //!
 //! Every output must be free of NaN, with which it is prefilled, and equal
 //! bit for bit to that of the first launch; the `decode` example compares

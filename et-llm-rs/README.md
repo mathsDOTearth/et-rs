@@ -20,7 +20,7 @@ run without it.
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.9", default-features = false }
+et-llm-rs = { version = "0.10", default-features = false }
 ```
 
 ## Fused attention
@@ -165,7 +165,8 @@ With the feature `attention-late-chunk` in place of `attention-timing`, one
 chunk is started late in half of the launches, which shows whether the polling
 of its flags by the other shires slows its computation. Launches with paused
 polling, as in the ordinary image, must not stall; those with continuous
-polling, kept for comparison, may.
+polling, kept for comparison, may: those of the image of commit 868641e do,
+those of the present image have not.
 
 The host-only unit tests run with `cargo test -p et-llm-rs`.
 

@@ -8,11 +8,15 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The operators of the hybrid layers of Qwen3.5, and a `Decoder` whose layers
-each have one of several token mixers. The arguments of the existing
-operators are unchanged. Source changes are required where a `DecoderShape`,
-`DecoderLayer` or `DecoderWeights` is written, and where
-`DecoderActivations::attention` or `qkv_products` is used.
+## [0.10.0] - 2026-12-24
+
+Version 0.10.0, requiring the SDK crates at 0.7.0: the operators of the hybrid
+layers of Qwen3.5 (Gated DeltaNet and attention with a gated output), and a
+`Decoder` whose layers each have one of several token mixers. The arguments of
+the existing operators are unchanged, but the new operators require the
+`decode-rs` of this version. Source changes are required where a
+`DecoderShape`, `DecoderLayer` or `DecoderWeights` is written, and where
+`DecoderActivations::attention`, `qkv_products` or `QkvProduct` is used.
 
 ### Added
 
@@ -60,12 +64,34 @@ operators are unchanged. Source changes are required where a `DecoderShape`,
 
 ### Fixed
 
-- Sporadic launches of attention over a long context that took up to hundreds
-  of millions of cycles, with correct results: the workers waiting for a late
-  chunk polled its flags without a pause, which delayed the shire computing
-  that chunk. A worker now pauses between polls for a quarter of the time
-  already waited, up to 1024 cycles, in the decode attention, the split
-  matrix-vector products and the fused attention.
+- Workers waiting for the flag of a late chunk polled it without a pause,
+  which could delay the shire computing that chunk. Attention over a long
+  context sporadically took up to hundreds of millions of cycles, with correct
+  results. A diagnostic image that starts one chunk late in half of the
+  launches stalled in 62 of 288 launches with f32 caches under continuous
+  polling, and in none of 288 with a pause of 1024 cycles between polls. A
+  worker now pauses between polls for a quarter of the time already waited, up
+  to 1024 cycles, in the decode attention, the split matrix-vector products
+  and the fused attention. The present form gave no stall in 672 late launches
+  and left the cycles of ordinary launches unchanged. Continuous polling in
+  the same image did not stall either, for a reason not established, so the
+  effect of the present form is inferred from the test of the fixed pause.
+
+### Performance
+
+Measured on aifoundry3 with 32 shires, in `et-llama-rs` with f16 key/value
+caches and one program per token. The logits agree with those of the host
+reference within 1.1e-3 (0.8B) and 5.5e-4 (4B).
+
+| Model | Generation | Program phases per token |
+|---|---|---|
+| Qwen3.5 0.8B Q8_0 | 59.5 tokens/s | 254 |
+| Qwen3.5 4B Q8_0 | 13.8 tokens/s | 338 |
+
+The firmware varies the Minion clock with power and temperature: the boot
+frequency is 600 MHz, and three runs on the 4B averaged at least 766 to 791 MHz.
+Cycles and bytes per cycle are therefore comparable only between launches of
+similar clock.
 
 ## [0.9.0] - 2026-12-23
 
@@ -996,7 +1022,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.10.0...HEAD
+[0.10.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...et-llm-v0.10.0
 [0.9.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...et-llm-v0.9.0
 [0.8.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...et-llm-v0.8.0
 [0.7.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.6.0...et-llm-v0.7.0

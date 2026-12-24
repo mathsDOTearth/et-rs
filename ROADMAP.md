@@ -1,9 +1,9 @@
 # Roadmap
 
 This document records the plan for the two groups of crates in this
-repository as of 2026-12-23: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
+repository as of 2026-12-24: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
-0.9.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
+0.10.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
 
 The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1. The models,
@@ -86,7 +86,7 @@ llama.cpp through et-llama.
 
 ### 0.10.0: hybrid layers (milestone 5, Qwen3.5)
 
-Complete but for publication: the `decode` example passes on hardware, and
+Complete: the `decode` example passes on hardware, and
 et-llama agrees with its host reference on Qwen3.5 0.8B (2026-12-23) and 4B
 (2026-12-24), which it generates at 59.5 and 13.8 tokens/s.
 
@@ -104,14 +104,23 @@ with f16 caches stalled in neither mode, although f16 launches had stalled
 before, and what first makes a chunk late in an ordinary launch is not known.
 Workers now pause between polls, for a time that grows with the wait up to
 1024 cycles. On hardware (2026-12-24) this form left the cycles of the split
-matrix-vector products and of attention unchanged, and gave no stall in 480
-late launches over five runs. Continuous polling, the control, did not stall
-in those runs either (240 of its 480 late launches had f32 caches), so they
-do not show that this form prevents the stalls. A stall rate of 20 in 48 does
-not fall to none in 240 by chance: either the state of the card has changed
-since, or the control of the present image no longer reproduces the
-condition. The image of commit 868641e, run again beside the present one,
-distinguishes the two.
+matrix-vector products and of attention unchanged, and gave no stall in 672
+late launches over seven runs. Continuous polling, the control, did not stall
+in those runs either (336 of its 672 late launches had f32 caches).
+
+The image of commit 868641e was therefore run alternately with the present one
+in one session (2026-12-24, two runs of each). With f32 caches it stalled in 42
+of 192 launches under continuous polling, half of which were late, and in none
+of 192 with the pause of 1024 cycles; the present image stalled in neither
+mode. The card still shows the condition, so the difference lies in the image.
+Which difference is not known: the continuous control was rewritten with the
+pause, and the layout of the code changed. The stalls became more frequent with
+the idle time before a launch (1, 1, 6 and 13 of 24 at 0, 20, 100 and 500 ms,
+the same in both runs). At 500 ms they exceed the 12 late launches, so at least
+one launch on time stalled in each run. The fixed pause is thus shown to
+prevent the stalls; for the growing pause that is inferred, since no image that
+stalls has been run with it. The remaining test is the image of 868641e with
+its fixed pause replaced by the growing one.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
