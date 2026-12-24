@@ -87,8 +87,8 @@ llama.cpp through et-llama.
 ### 0.10.0: hybrid layers (milestone 5, Qwen3.5)
 
 Complete but for publication: the `decode` example passes on hardware, and
-et-llama agrees with its host reference on Qwen3.5 0.8B (2026-12-23), which
-it generates at 59.5 tokens/s.
+et-llama agrees with its host reference on Qwen3.5 0.8B (2026-12-23) and 4B
+(2026-12-24), which it generates at 59.5 and 13.8 tokens/s.
 
 Attention over 4000 positions (32:8, d 128) gave correct results in every
 launch, but some launches took far longer than the 0.3M to 1.1M cycles of the
