@@ -103,7 +103,12 @@ polling therefore delays the shire that computes the late chunk. The same test
 with f16 caches stalled in neither mode, although f16 launches had stalled
 before, and what first makes a chunk late in an ordinary launch is not known.
 Workers now pause between polls, for a time that grows with the wait up to
-1024 cycles; this form of the pause has still to be run on hardware.
+1024 cycles. On hardware (2026-12-24) this form gave no stall in 96 late
+launches and left the cycles of the split matrix-vector products and of
+attention unchanged. Continuous polling, the control, did not stall in that
+run either, so the run does not by itself show that this form prevents the
+stalls: that rests on the test of the fixed pause, until a run in which the
+control stalls.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
