@@ -61,7 +61,7 @@
 //! weights f22, f23 and inputs f24..f27; temporaries `f(14 + 2 j)` (low) and
 //! `f(15 + 2 j)` (high); the scale block as loaded, f28; the scales, f30 and
 //! f31.
-
+//!
 //! # Column splits
 //!
 //! When the arguments divide the columns into more than one split (see
@@ -80,6 +80,17 @@
 //! [`polling`](crate::polling)). A flag not seen within the timeout
 //! leaves the output line NaN and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
+//!
+//! # Routed products
+//!
+//! `DECODE_OPERATOR_ROUTED_MATVEC` is a product whose matrix is composed of
+//! matrices of an array, those of the experts that a routing record names,
+//! stacked by rows or side by side by columns (see
+//! `et_llm::abi::RoutedMatvecArgs`). Every item lies within one of them, so
+//! the composition changes only the address at which the weights of an item
+//! begin ([`Weights::Routed`]); the items, the partial sums and their
+//! combination are those of any other product. The routing record is read
+//! once by each worker, before its first item.
 //!
 //! # Prefetch
 //!
@@ -103,9 +114,11 @@ use et_kernel::cache::{
 use et_kernel::simd::{broadcast_ps_bits, fadd_ps, fmul_ps, load_ps, store_ps};
 use et_kernel::timestamp;
 use et_llm::abi::{
-    ConvertF16Args, MatvecArgs, Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
-    Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS,
-    matvec_partial_offset, matvec_splits,
+    ConvertF16Args, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
+    DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, MatvecArgs, Q4_K_BLOCK_COLUMNS,
+    Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_SLOTS, RoutedMatvecArgs,
+    matvec_partial_offset, matvec_splits, routed_matvec_slots,
 };
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
@@ -148,6 +161,18 @@ pub enum WeightFormat {
 }
 
 impl WeightFormat {
+    /// The format of the weights of operator code `operator`, if it is a
+    /// matrix-vector product.
+    fn of_operator(operator: u32) -> Option<Self> {
+        match operator {
+            DECODE_OPERATOR_MATVEC_F16 => Some(WeightFormat::F16),
+            DECODE_OPERATOR_MATVEC_Q8_0 => Some(WeightFormat::Q8_0),
+            DECODE_OPERATOR_MATVEC_Q4_K => Some(WeightFormat::Q4_K),
+            DECODE_OPERATOR_MATVEC_Q6_K => Some(WeightFormat::Q6_K),
+            _ => None,
+        }
+    }
+
     /// Granularity of the columns and of the column splits.
     fn columns_granularity(self) -> u32 {
         match self {
@@ -229,6 +254,67 @@ pub fn convert_f16(args: &ConvertF16Args, worker: Worker) -> i64 {
 /// `output = W input (+ addend)`, one item (a row group of 16 over every
 /// column or over one column split) at a time, with weights in `format`.
 pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
+    let weights = Weights::Matrix {
+        cols: args.cols as usize,
+    };
+    compute(args, format, weights, worker)
+}
+
+/// `DECODE_OPERATOR_ROUTED_MATVEC`: as [`matvec`], for the matrix composed
+/// of those that the routing record selects.
+pub fn routed_matvec(args: &RoutedMatvecArgs, worker: Worker) -> i64 {
+    let product = &args.product;
+    let Some(format) = WeightFormat::of_operator(product.operator) else {
+        return STATUS_BAD_ARGUMENTS;
+    };
+    let slots = routed_matvec_slots(
+        product.rows,
+        product.cols,
+        args.matrix_rows,
+        args.matrix_columns,
+    ) as usize;
+    let summed = product.cols != args.matrix_columns;
+    let valid = slots != 0
+        && whole_lines(args.matrix_rows)
+        && args
+            .matrix_columns
+            .is_multiple_of(format.columns_granularity())
+        && args.matrix_stride.is_multiple_of(LINE as u64)
+        && line_aligned(args.routing)
+        && (!summed
+            || (product.whole_groups == 0
+                && product.split_columns != 0
+                && args.matrix_columns.is_multiple_of(product.split_columns)));
+    if !valid {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let mut experts = [0_u32; ROUTING_SLOTS];
+    // SAFETY: the launcher validated the routing record, whose first line
+    // holds the indices; no worker writes it during this operator.
+    unsafe {
+        cache_invalidate(args.routing as usize, LINE);
+        for (slot, expert) in experts[..slots].iter_mut().enumerate() {
+            *expert = read_volatile((args.routing as usize + 4 * slot) as *const u32);
+        }
+    }
+    if experts[..slots]
+        .iter()
+        .any(|&expert| expert >= args.matrices)
+    {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let weights = Weights::Routed {
+        experts,
+        stride: args.matrix_stride as usize,
+        groups: args.matrix_rows as usize / 16,
+        cols: args.matrix_columns as usize,
+    };
+    compute(product, format, weights, worker)
+}
+
+/// The items of `worker` of the product `args`, whose matrix is `weights` in
+/// `format`.
+fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Worker) -> i64 {
     let granularity = format.columns_granularity();
     let valid = whole_lines(args.rows)
         && args.cols != 0
@@ -250,6 +336,7 @@ pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
     let product = Product {
         args,
         format,
+        weights,
         cols: args.cols as usize,
         split_columns: args.split_columns as usize,
         splits: splits as usize,
@@ -337,10 +424,58 @@ pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
     status
 }
 
+/// Placement of the weights of a product relative to `MatvecArgs::weights`.
+enum Weights {
+    /// One matrix of `cols` columns.
+    Matrix { cols: usize },
+    /// The matrices `experts` of an array of matrices `stride` bytes apart,
+    /// each of `groups` row groups and `cols` columns, stacked by rows or by
+    /// columns.
+    Routed {
+        experts: [u32; ROUTING_SLOTS],
+        stride: usize,
+        groups: usize,
+        cols: usize,
+    },
+}
+
+impl Weights {
+    /// Byte offsets of the start and the end of the weights in `format` of
+    /// row group `group` over the column range `(first, count)`, which lies
+    /// within one matrix.
+    fn range(
+        &self,
+        format: WeightFormat,
+        group: usize,
+        (first, count): (usize, usize),
+    ) -> (usize, usize) {
+        let (base, group, first, cols) = match self {
+            Weights::Matrix { cols } => (0, group, first, *cols),
+            Weights::Routed {
+                experts,
+                stride,
+                groups,
+                cols,
+            } => {
+                // One of the two quotients is zero: the composite repeats
+                // the rows or the columns of its matrices, not both.
+                let slot = group / groups + first / cols;
+                let base = experts[slot % ROUTING_SLOTS] as usize * stride;
+                (base, group % groups, first % cols, *cols)
+            }
+        };
+        (
+            base + format.weights_offset(group, first, cols),
+            base + format.weights_offset(group, first + count, cols),
+        )
+    }
+}
+
 /// The validated shape of one matrix-vector product.
 struct Product<'a> {
     args: &'a MatvecArgs,
     format: WeightFormat,
+    weights: Weights,
     cols: usize,
     split_columns: usize,
     splits: usize,
@@ -377,8 +512,9 @@ impl Product<'_> {
     /// of the range current in this hart's caches.
     unsafe fn partial_sums(&self, group: usize, (first, count): (usize, usize)) {
         let matrix = self.args.weights as usize;
-        let mut weights = matrix + self.format.weights_offset(group, first, self.cols);
-        let weights_end = matrix + self.format.weights_offset(group, first + count, self.cols);
+        let (start, end) = self.weights.range(self.format, group, (first, count));
+        let mut weights = matrix + start;
+        let weights_end = matrix + end;
         let mut input = self.args.input as usize + first * 4;
         // SAFETY: per the caller; the code between the PS instructions uses
         // no floating point, and the prefetches lie within the matrix.

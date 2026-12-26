@@ -40,6 +40,19 @@
 //! MATVEC       a -> x    (+ x)      output projection and residual
 //! ```
 //!
+//! The feed-forward network ([`FeedForward`]) of a layer may instead be a
+//! mixture of experts, of which the router selects a few for each token:
+//!
+//! ```text
+//! MATVEC         h -> logits             router and gate of the shared expert
+//! ROUTE          logits -> routing       experts selected and their weights
+//! ROUTED_MATVEC  h, routing -> gate_up   gate and up rows of each expert
+//! MATVEC         h -> gate_up            those of the shared expert
+//! SCALED_SWIGLU  gate_up, routing -> g   times the weight of the expert
+//! MATVEC         g -> x    (+ x)         down projection of the shared expert
+//! ROUTED_MATVEC  g, routing -> x  (+ x)  sum of the down projections
+//! ```
+//!
 //! The recurrent state of a Gated DeltaNet layer is that of the latest
 //! token evaluated. A model with such layers must therefore be given the
 //! tokens of a sequence at consecutive positions from zero, each once;
@@ -90,10 +103,12 @@
 use et_soc1::transport::Transport;
 use et_soc1::{DeviceBuffer, DeviceRegion, Result};
 
+use crate::abi::{DECODE_BLOCK, ROUTING_BYTES, ROUTING_SCALES_OFFSET};
 use crate::decode::{
     ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram,
     DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers, GateNorm,
-    HeadShape, LaunchProfile, MatrixShape, OperatorQueue, PhaseTotal, RopeAppendBuffers, RopeStyle,
+    HeadShape, LaunchProfile, MatrixArray, MatrixShape, OperatorQueue, PhaseTotal,
+    RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape,
     check_whole_lines, limit,
 };
 
@@ -112,7 +127,7 @@ pub enum DecodeSchedule {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaNetShape {
     /// Head counts and head length. The number of value heads must be a
-    /// multiple of [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK), since the
+    /// multiple of [`DECODE_BLOCK`], since the
     /// inputs of the decay and of the update rate, one per value head, are
     /// rows of a matrix-vector product.
     pub heads: DeltaRuleShape,
@@ -178,19 +193,93 @@ impl DeltaNetShape {
     }
 }
 
+/// Dimensions of the mixtures of experts of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixtureShape {
+    /// Experts of each mixture.
+    pub experts: u32,
+    /// Experts applied to a token, those of largest router logit.
+    pub used: u32,
+    /// Length of the gate, of the up projection and of the SwiGLU output of
+    /// one expert; a nonzero multiple of [`DECODE_BLOCK`].
+    pub expert_length: u32,
+    /// The same length of the shared expert, which is applied to every token
+    /// and scaled by the sigmoid of its own gate; `None` when the mixtures
+    /// have none.
+    pub shared_length: Option<u32>,
+}
+
+impl MixtureShape {
+    /// The selection of the experts.
+    pub fn router(&self) -> RouterShape {
+        RouterShape {
+            experts: self.experts,
+            used: self.used,
+            shared_gate: self.shared_length.is_some(),
+        }
+    }
+
+    /// Rows of the router matrix: one for each expert, then the gate of the
+    /// shared expert if there is one, then rows of zeros up to a multiple of
+    /// [`DECODE_BLOCK`]. `u32::MAX` if the count overflows.
+    pub fn router_rows(&self) -> u32 {
+        self.router()
+            .logits()
+            .checked_next_multiple_of(DECODE_BLOCK)
+            .unwrap_or(u32::MAX)
+    }
+
+    /// f32 elements of the SwiGLU outputs of the experts of one token, the
+    /// shared one last.
+    pub fn gated_length(&self) -> u64 {
+        u64::from(self.used) * u64::from(self.expert_length)
+            + u64::from(self.shared_length.unwrap_or(0))
+    }
+
+    /// The gate and up projections of the experts, packed from `matrix` at
+    /// the stride of [`MatrixArray::new`]: for each, `2 expert_length` rows
+    /// of `embedding_length` columns.
+    pub fn gate_up_array(&self, matrix: DeviceMatrix, embedding_length: u32) -> MatrixArray {
+        let rows = self.expert_length.saturating_mul(2);
+        MatrixArray::new(matrix, rows, embedding_length, self.experts)
+    }
+
+    /// The down projections of the experts, packed likewise: for each,
+    /// `embedding_length` rows of `expert_length` columns.
+    pub fn down_array(&self, matrix: DeviceMatrix, embedding_length: u32) -> MatrixArray {
+        MatrixArray::new(matrix, embedding_length, self.expert_length, self.experts)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.router().validate()?;
+        check_whole_lines("expert_length", self.expert_length)?;
+        if let Some(shared_length) = self.shared_length {
+            check_whole_lines("shared_length", shared_length)?;
+        }
+        if self.router_rows() == u32::MAX || 2 * self.gated_length() > u64::from(u32::MAX) {
+            return Err(limit(
+                "the router or gate/up projections of a mixture exceed u32".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Dimensions and constants of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecoderShape {
     /// Head counts, head dimension and cache capacity of the attentions.
     pub heads: HeadShape,
     /// Length of the residual stream; a nonzero multiple of
-    /// [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    /// [`DECODE_BLOCK`].
     pub embedding_length: u32,
-    /// Length of the gate, of the up projection and of the SwiGLU output; a
-    /// nonzero multiple of [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    /// Length of the gate, of the up projection and of the SwiGLU output of
+    /// a dense feed-forward network; a multiple of
+    /// [`DECODE_BLOCK`], zero only in a model all of
+    /// whose networks are mixtures.
     pub feed_forward_length: u32,
     /// Number of logits; a nonzero multiple of
-    /// [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK).
+    /// [`DECODE_BLOCK`].
     pub vocabulary_size: u32,
     /// Pairing of the rotated dimensions.
     pub rope_style: RopeStyle,
@@ -202,6 +291,8 @@ pub struct DecoderShape {
     pub attention_scale: f32,
     /// The Gated DeltaNet layers; `None` when the model has none.
     pub delta_net: Option<DeltaNetShape>,
+    /// The mixtures of experts; `None` when the model has none.
+    pub mixture: Option<MixtureShape>,
 }
 
 impl DecoderShape {
@@ -221,12 +312,14 @@ impl DecoderShape {
     ///
     /// # Errors
     /// [`et_soc1::Error::Limit`] when `heads` is invalid, a length is not a
-    /// nonzero multiple of [`DECODE_BLOCK`](crate::abi::DECODE_BLOCK), or a
+    /// nonzero multiple of [`DECODE_BLOCK`], or a
     /// projection length exceeds `u32`.
     pub fn validate(&self) -> Result<()> {
         self.heads.validate()?;
         check_whole_lines("embedding_length", self.embedding_length)?;
-        check_whole_lines("feed_forward_length", self.feed_forward_length)?;
+        if self.feed_forward_length != 0 || self.mixture.is_none() {
+            check_whole_lines("feed_forward_length", self.feed_forward_length)?;
+        }
         check_whole_lines("vocabulary_size", self.vocabulary_size)?;
         if self.heads.qkv_elements() > u64::from(u32::MAX)
             || self.feed_forward_length > u32::MAX / 2
@@ -237,6 +330,9 @@ impl DecoderShape {
         }
         if let Some(delta_net) = &self.delta_net {
             delta_net.validate()?;
+        }
+        if let Some(mixture) = &self.mixture {
+            mixture.validate()?;
         }
         Ok(())
     }
@@ -334,6 +430,36 @@ pub enum TokenMixer {
     DeltaNet(DeltaNetLayer),
 }
 
+/// Device addresses of the weights of a mixture of experts. The packed
+/// matrices of the experts form arrays at a constant stride
+/// ([`MatrixArray::packed_stride`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixtureLayer {
+    /// Packed router: [`MixtureShape::router_rows`] rows of
+    /// `embedding_length` columns.
+    pub router: DeviceMatrix,
+    /// First of the packed gate and up projections of the experts
+    /// ([`MixtureShape::gate_up_array`]).
+    pub gate_up: DeviceMatrix,
+    /// First of the packed down projections of the experts
+    /// ([`MixtureShape::down_array`]).
+    pub down: DeviceMatrix,
+    /// The shared expert; present if and only if the shape has a
+    /// [`shared_length`](MixtureShape::shared_length).
+    pub shared: Option<SharedExpert>,
+}
+
+/// Device addresses of the weights of the shared expert of a mixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedExpert {
+    /// Packed rows of the gate and then the up projection: `2 shared_length`
+    /// rows of `embedding_length` columns.
+    pub gate_up: DeviceMatrix,
+    /// Packed down projection: `embedding_length` rows of `shared_length`
+    /// columns.
+    pub down: DeviceMatrix,
+}
+
 /// The feed-forward network of a layer. Further networks may be added in
 /// minor releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +474,9 @@ pub enum FeedForward {
         /// `feed_forward_length` columns.
         down: DeviceMatrix,
     },
+    /// A mixture of SwiGLU networks,
+    /// `sum_s weight_s down_s (silu(gate_s h) * up_s h)`.
+    Mixture(MixtureLayer),
 }
 
 /// Device addresses of the weights and the sequence state of one layer.
@@ -379,6 +508,15 @@ pub struct DecoderWeights {
     pub output: DeviceMatrix,
 }
 
+/// Activation buffers of the mixtures of experts.
+#[derive(Clone, Copy, Debug)]
+pub struct MixtureActivations {
+    /// Router logits, [`MixtureShape::router_rows`] f32.
+    pub logits: DeviceBuffer<f32>,
+    /// Routing record of [`RouteArgs`](crate::abi::RouteArgs), as u32 words.
+    pub routing: DeviceBuffer<u32>,
+}
+
 /// Activation buffers shared by every layer.
 #[derive(Clone, Copy, Debug)]
 pub struct DecoderActivations {
@@ -392,10 +530,14 @@ pub struct DecoderActivations {
     /// Output `a` of the token mixer before its output projection, one row
     /// per query head of an attention or value head of a Gated DeltaNet.
     pub mixed: DeviceBuffer<f32>,
-    /// Gate and up projections.
+    /// Gate and up projections; in a mixture, those of each expert selected
+    /// and then of the shared one.
     pub gate_up: DeviceBuffer<f32>,
-    /// SwiGLU output `g`.
+    /// SwiGLU output `g`; in a mixture, that of each expert in the same
+    /// order.
     pub gated: DeviceBuffer<f32>,
+    /// Buffers of the mixtures; `None` when the model has none.
+    pub mixture: Option<MixtureActivations>,
     /// Logits, written by [`Decoder::logits`].
     pub logits: DeviceBuffer<f32>,
     /// Workspace of the attention operator.
@@ -413,7 +555,15 @@ impl DecoderActivations {
     ) -> Result<Self> {
         let dev = launcher.device();
         let embedding_length = shape.embedding_length as usize;
-        let feed_forward_length = shape.feed_forward_length as usize;
+        let mut gated_length = u64::from(shape.feed_forward_length);
+        let mut mixture_activations = None;
+        if let Some(mixture) = &shape.mixture {
+            gated_length = gated_length.max(mixture.gated_length());
+            mixture_activations = Some(MixtureActivations {
+                logits: dev.alloc_array(mixture.router_rows() as usize)?,
+                routing: dev.alloc_array(ROUTING_BYTES as usize / 4)?,
+            });
+        }
         // As for the workspaces of the launcher, no dirty line left by an
         // earlier process may be written back over the partial results of a
         // split attention.
@@ -431,8 +581,9 @@ impl DecoderActivations {
             normalised: dev.alloc_array(embedding_length)?,
             qkv: dev.alloc_array(qkv_length as usize)?,
             mixed: dev.alloc_array(mixed_length as usize)?,
-            gate_up: dev.alloc_array(2 * feed_forward_length)?,
-            gated: dev.alloc_array(feed_forward_length)?,
+            gate_up: dev.alloc_array(2 * gated_length as usize)?,
+            gated: dev.alloc_array(gated_length as usize)?,
+            mixture: mixture_activations,
             logits: dev.alloc_array(shape.vocabulary_size as usize)?,
             workspace,
         })
@@ -455,6 +606,35 @@ pub struct Decoder<'a, Tr: Transport> {
     schedule: DecodeSchedule,
 }
 
+/// Checks that `shape` has the dimensions of the networks of `layer`, of
+/// index `index`.
+fn check_layer(shape: &DecoderShape, index: usize, layer: &DecoderLayer) -> Result<()> {
+    if matches!(layer.mixer, TokenMixer::DeltaNet(_)) && shape.delta_net.is_none() {
+        return Err(limit(format!(
+            "layer {index} is a Gated DeltaNet, of which the model has no shape"
+        )));
+    }
+    match &layer.feed_forward {
+        FeedForward::Dense { .. } if shape.feed_forward_length == 0 => Err(limit(format!(
+            "layer {index} has a dense feed-forward network, of which the model has no length"
+        ))),
+        FeedForward::Dense { .. } => Ok(()),
+        FeedForward::Mixture(mixture) => {
+            let mixture_shape = shape.mixture.as_ref().ok_or_else(|| {
+                limit(format!(
+                    "layer {index} is a mixture of experts, of which the model has no shape"
+                ))
+            })?;
+            if mixture.shared.is_some() != mixture_shape.shared_length.is_some() {
+                return Err(limit(format!(
+                    "layer {index} and the shape of its mixture differ in having a shared expert"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// A decoder of the model `shape` whose weights are at `weights`, with
     /// activation buffers allocated on the device of `launcher` and the
@@ -462,9 +642,12 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     ///
     /// # Errors
     /// As [`DecoderShape::validate`]; [`et_soc1::Error::Limit`] when
-    /// `weights` has no layers, or a Gated DeltaNet layer for which `shape`
-    /// has no [`delta_net`](DecoderShape::delta_net); allocation errors;
-    /// launch and transport errors evicting the attention workspace.
+    /// `weights` has no layers, a Gated DeltaNet layer for which `shape`
+    /// has no [`delta_net`](DecoderShape::delta_net), a mixture for which it
+    /// has no [`mixture`](DecoderShape::mixture) or which differs from it in
+    /// having a shared expert, or a dense network of zero
+    /// [`feed_forward_length`](DecoderShape::feed_forward_length); allocation
+    /// errors; launch and transport errors evicting the attention workspace.
     pub fn new(
         launcher: DecodeLauncher<'a, Tr>,
         shape: DecoderShape,
@@ -474,15 +657,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         if weights.layers.is_empty() {
             return Err(limit("a model without layers".to_owned()));
         }
-        if shape.delta_net.is_none()
-            && let Some(index) = weights
-                .layers
-                .iter()
-                .position(|layer| matches!(layer.mixer, TokenMixer::DeltaNet(_)))
-        {
-            return Err(limit(format!(
-                "layer {index} is a Gated DeltaNet, of which the model has no shape"
-            )));
+        for (index, layer) in weights.layers.iter().enumerate() {
+            check_layer(&shape, index, layer)?;
         }
         let activations = DecoderActivations::alloc(&launcher, &shape)?;
         Ok(Self {
@@ -728,7 +904,102 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                     shape.feed_forward_length,
                 )
             }
+            FeedForward::Mixture(mixture) => {
+                let (Some(mixture_shape), Some(buffers)) = (&shape.mixture, &activations.mixture)
+                else {
+                    return Err(limit(format!(
+                        "layer {index} is a mixture of experts without a shape"
+                    )));
+                };
+                self.issue_mixture(queue, mixture_shape, &mixture, buffers)
+            }
         }
+    }
+
+    /// Issues the operators of the mixture `layer` to `queue`, from the
+    /// normalised residual to the residual stream.
+    fn issue_mixture<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        shape: &MixtureShape,
+        layer: &MixtureLayer,
+        buffers: &MixtureActivations,
+    ) -> Result<()> {
+        let embedding_length = self.shape.embedding_length;
+        let residual = self.activations.residual.addr();
+        let normalised = self.activations.normalised.addr();
+        let gate_up = self.activations.gate_up.addr();
+        let gated = self.activations.gated.addr();
+        let logits = buffers.logits.addr();
+        let routing = buffers.routing.addr();
+        let scales = routing + ROUTING_SCALES_OFFSET;
+        let expert_length = shape.expert_length;
+        let experts_bytes = u64::from(shape.used) * u64::from(expert_length) * 4;
+        // The shared expert with its length, and the addresses of its
+        // projections and output, which follow those of the experts.
+        let shared = layer.shared.as_ref().zip(shape.shared_length);
+        let shared_gate_up = gate_up + 2 * experts_bytes;
+        let shared_gated = gated + experts_bytes;
+
+        queue.matvec(
+            layer.router,
+            normalised,
+            None,
+            logits,
+            shape.router_rows(),
+            embedding_length,
+        )?;
+        queue.route(&shape.router(), logits, routing)?;
+        queue.routed_matvec(
+            &shape.gate_up_array(layer.gate_up, embedding_length),
+            shape.used,
+            RoutedCombination::Concatenate,
+            &RoutedMatvecBuffers {
+                routing,
+                input: normalised,
+                addend: None,
+                output: gate_up,
+            },
+        )?;
+        if let Some((expert, length)) = shared {
+            queue.matvec(
+                expert.gate_up,
+                normalised,
+                None,
+                shared_gate_up,
+                2 * length,
+                embedding_length,
+            )?;
+        }
+        // Vectors of one length form one operator.
+        let one_length = shape.shared_length == Some(expert_length);
+        let vectors = shape.used + u32::from(one_length);
+        queue.scaled_swiglu(gate_up, gated, scales, expert_length, vectors)?;
+        if let Some((expert, length)) = shared {
+            if !one_length {
+                let shared_scale = scales + u64::from(shape.used) * 4;
+                queue.scaled_swiglu(shared_gate_up, shared_gated, shared_scale, length, 1)?;
+            }
+            queue.matvec(
+                expert.down,
+                shared_gated,
+                Some(residual),
+                residual,
+                embedding_length,
+                length,
+            )?;
+        }
+        queue.routed_matvec(
+            &shape.down_array(layer.down, embedding_length),
+            shape.used,
+            RoutedCombination::Sum,
+            &RoutedMatvecBuffers {
+                routing,
+                input: gated,
+                addend: Some(residual),
+                output: residual,
+            },
+        )
     }
 
     /// Issues the products of `matrices`, given with their rows, and the
@@ -1019,6 +1290,7 @@ mod tests {
             rms_norm_epsilon: 1e-6,
             attention_scale: 0.125,
             delta_net: None,
+            mixture: None,
         }
     }
 
@@ -1117,6 +1389,120 @@ mod tests {
             let mut shape = qwen35_shape();
             change(shape.delta_net.as_mut().unwrap());
             assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+
+    fn qwen36_mixture() -> MixtureShape {
+        MixtureShape {
+            experts: 256,
+            used: 8,
+            expert_length: 512,
+            shared_length: Some(512),
+        }
+    }
+
+    #[test]
+    fn mixture_dimensions() {
+        let mixture = qwen36_mixture();
+        assert_eq!(mixture.router_rows(), 272);
+        assert_eq!(mixture.gated_length(), 9 * 512);
+        let matrix = DeviceMatrix::q4_k(0x1000);
+        let gate_up = mixture.gate_up_array(matrix, 2048);
+        assert_eq!((gate_up.rows, gate_up.columns), (1024, 2048));
+        assert_eq!((gate_up.count, gate_up.stride), (256, 1024 * 2048 / 16 * 9));
+        let down = mixture.down_array(matrix, 2048);
+        assert_eq!((down.rows, down.columns), (2048, 512));
+
+        let unshared = MixtureShape {
+            shared_length: None,
+            ..mixture
+        };
+        assert_eq!(unshared.router_rows(), 256);
+        assert_eq!(unshared.gated_length(), 8 * 512);
+
+        // A model of mixtures alone has no dense length.
+        let shape = DecoderShape {
+            feed_forward_length: 0,
+            mixture: Some(mixture),
+            ..qwen35_shape()
+        };
+        assert!(shape.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_mixture_shapes() {
+        for change in [
+            |shape: &mut MixtureShape| shape.used = 0,
+            |shape: &mut MixtureShape| shape.used = 16,
+            |shape: &mut MixtureShape| shape.experts = 7,
+            |shape: &mut MixtureShape| shape.experts = u32::MAX,
+            |shape: &mut MixtureShape| shape.expert_length = 500,
+            |shape: &mut MixtureShape| shape.expert_length = 0,
+            |shape: &mut MixtureShape| shape.shared_length = Some(0),
+        ] {
+            let mut mixture = qwen36_mixture();
+            change(&mut mixture);
+            let shape = DecoderShape {
+                mixture: Some(mixture),
+                ..qwen2_shape()
+            };
+            assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+
+    #[test]
+    fn layers_require_the_shape_of_their_networks() {
+        let matrix = DeviceMatrix::q4_k(0x1000);
+        let attention = AttentionLayer {
+            query: matrix,
+            key: matrix,
+            value: matrix,
+            output_gate: None,
+            qkv_bias: None,
+            query_norm: None,
+            key_norm: None,
+            output: matrix,
+            key_cache: 0x1000,
+            value_cache: 0x1000,
+        };
+        let layer = |feed_forward| DecoderLayer {
+            mixer_norm: 0x1000,
+            mixer: TokenMixer::Attention(attention),
+            feed_forward_norm: 0x1000,
+            feed_forward,
+        };
+        let mixture = |shared: bool| {
+            layer(FeedForward::Mixture(MixtureLayer {
+                router: matrix,
+                gate_up: matrix,
+                down: matrix,
+                shared: shared.then_some(SharedExpert {
+                    gate_up: matrix,
+                    down: matrix,
+                }),
+            }))
+        };
+        let dense = layer(FeedForward::Dense {
+            gate_up: matrix,
+            down: matrix,
+        });
+        let dense_shape = qwen2_shape();
+        let mixture_shape = DecoderShape {
+            feed_forward_length: 0,
+            mixture: Some(qwen36_mixture()),
+            ..dense_shape
+        };
+        assert!(check_layer(&dense_shape, 0, &dense).is_ok());
+        assert!(check_layer(&mixture_shape, 0, &mixture(true)).is_ok());
+        for (shape, layer) in [
+            (&dense_shape, mixture(true)),
+            (&mixture_shape, mixture(false)),
+            (&mixture_shape, dense),
+        ] {
+            assert!(matches!(
+                check_layer(shape, 0, &layer),
+                Err(Error::Limit(_))
+            ));
         }
     }
 

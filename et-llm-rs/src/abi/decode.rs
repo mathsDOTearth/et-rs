@@ -232,8 +232,17 @@ pub const DECODE_OPERATOR_DELTA_RULE: u32 = 14;
 /// Product of a vector, optionally RMS-normalised by heads, and an
 /// activation of a gate ([`GateArgs`]).
 pub const DECODE_OPERATOR_GATE: u32 = 15;
+/// Selection of the experts of a mixture and of their weights from the
+/// router's logits ([`RouteArgs`]).
+pub const DECODE_OPERATOR_ROUTE: u32 = 16;
+/// `y = W x (+ a)` with `W` composed of the matrices of the selected
+/// experts ([`RoutedMatvecArgs`]).
+pub const DECODE_OPERATOR_ROUTED_MATVEC: u32 = 17;
+/// `h_v = scale_v silu(gate_v) * up_v` for several vectors
+/// ([`ScaledSwigluArgs`]).
+pub const DECODE_OPERATOR_SCALED_SWIGLU: u32 = 18;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 16;
+pub const DECODE_OPERATORS: u32 = 19;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -824,6 +833,223 @@ pub struct GateArgs {
 unsafe impl DeviceArgs for GateArgs {}
 const _: () = assert!(core::mem::size_of::<GateArgs>() == 64);
 
+/// Slots of the routing record of [`RouteArgs`]: the largest number of
+/// experts selected for a token, the shared expert included.
+pub const ROUTING_SLOTS: usize = 16;
+/// Byte offset of the f32 scales within the routing record; the u32 expert
+/// indices precede them.
+pub const ROUTING_SCALES_OFFSET: u64 = 64;
+/// Bytes of the routing record.
+pub const ROUTING_BYTES: u64 = 128;
+const _: () = assert!(ROUTING_SLOTS * 4 == ROUTING_SCALES_OFFSET as usize);
+const _: () = assert!(ROUTING_BYTES == 2 * ROUTING_SCALES_OFFSET);
+
+/// Arguments of [`DECODE_OPERATOR_ROUTE`]: selects the `used` experts of
+/// largest logit and computes their weights
+///
+/// ```text
+/// weight_s = e^logit(expert_s) / sum_{t < used} e^logit(expert_t)
+/// ```
+///
+/// which equal the probabilities of a softmax over all experts divided by
+/// the sum of those selected.
+///
+/// # Routing record
+/// The result is a record of [`ROUTING_BYTES`] bytes. Its first line holds
+/// the indices of the selected experts as u32, in descending order of logit
+/// ([`select_experts`]); the line at [`ROUTING_SCALES_OFFSET`] holds the f32
+/// scale of each slot: the weights in slots `0 .. used` and, with a shared
+/// expert, `sigmoid(logits[experts])` in slot `used`. The remaining elements
+/// of both lines are zero.
+///
+/// Worker 0 alone computes. The logits are the output of a matrix-vector
+/// product whose rows are the experts, followed by the gate of the shared
+/// expert when there is one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteArgs {
+    /// [`DECODE_OPERATOR_ROUTE`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the logits, `experts + shared_gate` f32.
+    pub logits: u64,
+    /// Device address of the routing record, [`ROUTING_BYTES`] bytes.
+    pub routing: u64,
+    /// Experts of the mixture; nonzero.
+    pub experts: u32,
+    /// Experts selected; nonzero, at most `experts`, and with `shared_gate`
+    /// at most [`ROUTING_SLOTS`].
+    pub used: u32,
+    /// One when the logit of a shared expert's gate follows those of the
+    /// experts, otherwise zero.
+    pub shared_gate: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, two u64 and four u32 fields, no padding.
+unsafe impl DeviceArgs for RouteArgs {}
+const _: () = assert!(core::mem::size_of::<RouteArgs>() == 40);
+
+/// Arguments of [`DECODE_OPERATOR_ROUTED_MATVEC`]: the matrix-vector product
+/// `product`, whose matrix is composed of matrices selected by a routing
+/// record from an array of `matrices` matrices of `matrix_rows x
+/// matrix_columns`, matrix `m` beginning `m matrix_stride` bytes from
+/// `product.weights` in the layout of the product's format.
+///
+/// With `W_s` the matrix of the expert in slot `s` of the record, the
+/// composite is one of
+///
+/// - *concatenated*: `product.cols == matrix_columns` and `product.rows ==
+///   S matrix_rows`; rows `s matrix_rows ..` of the output are `W_s input`;
+/// - *summed*: `product.rows == matrix_rows` and `product.cols == S
+///   matrix_columns`; the output is `sum_s W_s input_s`, with `input_s` the
+///   elements of the input from `s matrix_columns`.
+///
+/// The work items are those of [`MatvecArgs`] for the composite. Each reads
+/// the weights of one matrix: in the summed composite `whole_groups` must be
+/// zero and `product.split_columns` a divisor of `matrix_columns`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedMatvecArgs {
+    /// [`DECODE_OPERATOR_ROUTED_MATVEC`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// The composite product; `product.operator` is the code of the
+    /// matrix-vector product of the weight format.
+    pub product: MatvecArgs,
+    /// Device address of the routing record of [`RouteArgs`].
+    pub routing: u64,
+    /// Bytes between consecutive matrices of the array; a multiple of 64.
+    pub matrix_stride: u64,
+    /// Rows of each matrix; a nonzero multiple of [`DECODE_BLOCK`].
+    pub matrix_rows: u32,
+    /// Columns of each matrix; a nonzero multiple of the granularity of the
+    /// format.
+    pub matrix_columns: u32,
+    /// Matrices of the array; an index beyond them fails the launch.
+    pub matrices: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, a 72-byte struct without padding, two u64 and
+// four u32 fields, no padding.
+unsafe impl DeviceArgs for RoutedMatvecArgs {}
+const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() == 112);
+
+/// Matrices `S` composed by [`RoutedMatvecArgs`] from matrices of
+/// `matrix_rows x matrix_columns` into one of `rows x cols`; zero when the
+/// shapes admit neither composite or `S` exceeds [`ROUTING_SLOTS`].
+pub const fn routed_matvec_slots(
+    rows: u32,
+    cols: u32,
+    matrix_rows: u32,
+    matrix_columns: u32,
+) -> u32 {
+    if matrix_rows == 0 || matrix_columns == 0 {
+        return 0;
+    }
+    let slots = if cols == matrix_columns && rows.is_multiple_of(matrix_rows) {
+        rows / matrix_rows
+    } else if rows == matrix_rows && cols.is_multiple_of(matrix_columns) {
+        cols / matrix_columns
+    } else {
+        0
+    };
+    if slots <= ROUTING_SLOTS as u32 {
+        slots
+    } else {
+        0
+    }
+}
+
+/// Arguments of [`DECODE_OPERATOR_SCALED_SWIGLU`]: for each of `vectors`
+/// vectors `v`,
+///
+/// ```text
+/// output_v[i] = scales[v] silu(gate_v[i]) up_v[i]
+/// ```
+///
+/// with `gate_v` and `up_v` the `length` elements of `gate_up` from `2 v
+/// length` and `(2 v + 1) length`, and `output_v` those of the output from
+/// `v length`.
+///
+/// Line `l` of the output is computed by worker `l % (32 n_shires)`. The
+/// output overlaps neither `gate_up` nor the scales.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledSwigluArgs {
+    /// [`DECODE_OPERATOR_SCALED_SWIGLU`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the gate and up projections, `2 vectors length`
+    /// f32.
+    pub gate_up: u64,
+    /// Device address of the output, `vectors length` f32.
+    pub output: u64,
+    /// Device address of the scales, `vectors` f32; 4-byte aligned.
+    pub scales: u64,
+    /// Elements of each output vector; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Vectors; nonzero.
+    pub vectors: u32,
+}
+
+// SAFETY: repr(C), two u32, three u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for ScaledSwigluArgs {}
+const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() == 40);
+
+/// Key of the f32 bit pattern `bits` whose order as a signed integer is that
+/// of the f32 values: the two zeros are equal, and every NaN is above
+/// infinity, so that a NaN logit is selected and its weights expose it.
+const fn logit_order_key(bits: u32) -> i32 {
+    let magnitude = bits & 0x7FFF_FFFF;
+    if magnitude > 0x7F80_0000 {
+        i32::MAX
+    } else if bits == magnitude {
+        magnitude as i32
+    } else {
+        -(magnitude as i32)
+    }
+}
+
+/// Writes to `selected` the indices of its length's number of largest logits
+/// in descending order, equal logits in ascending order of index, given the
+/// f32 bit patterns of the logits. The selection of
+/// [`DECODE_OPERATOR_ROUTE`]; it uses no floating point.
+///
+/// `selected` must be no longer than `logit_bits` and [`ROUTING_SLOTS`];
+/// elements beyond either are left unchanged.
+pub fn select_experts(logit_bits: &[u32], selected: &mut [u32]) {
+    let mut keys = [0_i32; ROUTING_SLOTS];
+    let mut filled = 0;
+    let capacity = selected.len().min(ROUTING_SLOTS);
+    for (expert, &bits) in logit_bits.iter().enumerate() {
+        let key = logit_order_key(bits);
+        // Slot of the expert after every one selected so far whose key is
+        // no smaller.
+        let mut slot = filled;
+        while slot > 0 && keys[slot - 1] < key {
+            slot -= 1;
+        }
+        if slot == capacity {
+            continue;
+        }
+        filled = (filled + 1).min(capacity);
+        for moved in (slot + 1..filled).rev() {
+            keys[moved] = keys[moved - 1];
+            selected[moved] = selected[moved - 1];
+        }
+        keys[slot] = key;
+        selected[slot] = expert as u32;
+    }
+}
+
 /// Arguments of [`DECODE_OPERATOR_ATTENTION`]: for each query head `h`,
 ///
 /// ```text
@@ -1405,6 +1631,9 @@ const _: () = assert!(core::mem::size_of::<EvictArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ShortConvolutionArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<GateArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<RouteArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -1432,6 +1661,9 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_SHORT_CONVOLUTION
             | DECODE_OPERATOR_DELTA_RULE
             | DECODE_OPERATOR_GATE
+            | DECODE_OPERATOR_ROUTE
+            | DECODE_OPERATOR_ROUTED_MATVEC
+            | DECODE_OPERATOR_SCALED_SWIGLU
     )
 }
 
@@ -2084,11 +2316,57 @@ mod tests {
     }
 
     #[test]
+    fn selected_experts_are_the_largest_logits_in_order() {
+        let select = |logits: &[f32], used: usize| {
+            let bits: std::vec::Vec<u32> = logits.iter().map(|x| x.to_bits()).collect();
+            let mut selected = std::vec![u32::MAX; used];
+            select_experts(&bits, &mut selected);
+            selected
+        };
+        assert_eq!(select(&[1.0, -2.0, 3.0, 0.5], 2), [2, 0]);
+        assert_eq!(select(&[-3.0, -1.0, -2.0], 3), [1, 2, 0]);
+        // Equal logits, the two zeros among them, in ascending order.
+        assert_eq!(select(&[0.0, 1.0, -0.0, 1.0, 0.0], 4), [1, 3, 0, 2]);
+        assert_eq!(select(&[-0.0, 0.0], 1), [0]);
+        // A NaN of either sign precedes infinity.
+        assert_eq!(select(&[f32::INFINITY, 1.0, -f32::NAN], 2), [2, 0]);
+        assert_eq!(select(&[f32::NEG_INFINITY; 3], 2), [0, 1]);
+
+        // Against a stable sort, for logits with many ties.
+        let mut state = 0x9E37_79B9_u32;
+        for used in 1..=ROUTING_SLOTS {
+            let logits: std::vec::Vec<f32> = (0..256)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 24) as f32 - 128.0) / 8.0
+                })
+                .collect();
+            let mut order: std::vec::Vec<u32> = (0..256).collect();
+            order.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+            assert_eq!(select(&logits, used), order[..used]);
+        }
+    }
+
+    #[test]
+    fn routed_composites_have_one_dimension_of_the_matrix() {
+        assert_eq!(routed_matvec_slots(8192, 2048, 1024, 2048), 8);
+        assert_eq!(routed_matvec_slots(2048, 4096, 2048, 512), 8);
+        assert_eq!(routed_matvec_slots(1024, 2048, 1024, 2048), 1);
+        assert_eq!(routed_matvec_slots(2048, 4096, 1024, 2048), 0);
+        assert_eq!(routed_matvec_slots(1000, 2048, 1024, 2048), 0);
+        assert_eq!(routed_matvec_slots(17 * 1024, 2048, 1024, 2048), 0);
+        assert_eq!(routed_matvec_slots(1024, 2048, 0, 2048), 0);
+    }
+
+    #[test]
     fn program_phases_exclude_the_coordinating_operators() {
         let allowed: std::vec::Vec<u32> = (0..DECODE_OPERATORS + 2)
             .filter(|&code| program_phase_allowed(code))
             .collect();
-        assert_eq!(allowed, [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(
+            allowed,
+            [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
         assert_eq!(
             program_record_offset(DECODE_OPERATORS - 1) + 16,
             u64::from(DECODE_OPERATORS) * 16

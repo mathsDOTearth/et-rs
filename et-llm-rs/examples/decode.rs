@@ -81,7 +81,20 @@
 //!   of the first head and by that of every query head,
 //!   interleaved over three repeats, each run checked, with the minimum,
 //!   median and maximum cycle counts of each configuration;
-//! - an unknown operator code, which the kernel must reject with a nonzero
+//! - the router of a mixture of experts, whose indices must equal those of
+//!   a stable sort of the logits, among them equal and negative ones;
+//! - routed products of matrices selected from an array in no particular
+//!   order, stacked by rows and summed by columns, in every weight format,
+//!   with an addend, whole row groups and several split widths, among them
+//!   the gate/up and down projections of the eight experts of a token of a
+//!   35B-parameter model (width 2048, experts of 512), beside the products
+//!   by one matrix of the same shape;
+//! - SwiGLU of several vectors, each times a scale;
+//! - the mixture of that model as one program, with experts selected from
+//!   16, over several tokens, every stage checked against the reference from
+//!   the device's input of the stage;
+//! - a routing record that names a matrix beyond the array, and an unknown
+//!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
 //!
 //! Every output buffer is prefilled with NaN, so an unwritten element fails
@@ -97,19 +110,20 @@ use std::time::Instant;
 
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, decode_attention_chunks, delta_rule_state_index,
-    f16_matrix_bytes, key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes,
-    q8_0_matrix_bytes, value_cache_f16_index, value_cache_index,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS,
+    decode_attention_chunks, delta_rule_state_index, f16_matrix_bytes, key_cache_f16_index,
+    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes,
+    value_cache_f16_index, value_cache_index,
 };
 use et_llm::decode::{
     AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, ConvolutionShape,
     DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix,
-    GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixFormat,
-    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, decode_attention_chunk_blocks,
-    f16_bits_flushed, f16_round, f32_from_f16_bits, is_f16_subnormal,
-    matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix,
-    pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant, q8_0_block_value,
-    rope_table,
+    GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixArray, MatrixFormat,
+    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
+    RouterShape, decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix,
+    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
+    q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -948,6 +962,102 @@ fn main() -> Result<()> {
         bench.launcher.set_attention_split_policy(Auto);
     }
 
+    // Selections of the 256 experts of a 35B-parameter model, and of other
+    // counts; logits in steps of a sixteenth hold many equal values.
+    for (name, experts, used, shared_gate, range, step) in [
+        ("route 8 of 256, shared gate", 256, 8, true, 10.0, None),
+        (
+            "route 8 of 256, equal logits",
+            256,
+            8,
+            true,
+            2.0,
+            Some(0.0625),
+        ),
+        ("route 16 of 100", 100, 16, false, 100.0, None),
+        ("route 15 of 15, shared gate", 15, 15, true, 100.0, None),
+        ("route 1 of 1", 1, 1, false, 1.0, None),
+    ] {
+        let shape = RouterShape {
+            experts,
+            used,
+            shared_gate,
+        };
+        outcomes.push(route_case(&bench, name, &shape, range, step)?);
+    }
+
+    // The gate/up (1024 x 2048) and down (2048 x 512) projections of the
+    // experts of that model, then small shapes in every format.
+    {
+        use RoutedCombination::{Concatenate, Sum};
+        for (format, rows, columns, combination, addend, policies) in [
+            (
+                Q4_K,
+                1024,
+                2048,
+                Concatenate,
+                Addend::None,
+                [Auto, Columns(1024), Unsplit].as_slice(),
+            ),
+            (
+                Q4_K,
+                2048,
+                512,
+                Sum,
+                Addend::InPlace,
+                [Auto, Columns(256)].as_slice(),
+            ),
+            (
+                F16,
+                2048,
+                64,
+                Concatenate,
+                Addend::Separate,
+                [Auto, LastRound(32)].as_slice(),
+            ),
+            (F16, 48, 48, Sum, Addend::Separate, [Auto].as_slice()),
+            (Q8_0, 48, 96, Concatenate, Addend::None, &[Columns(64)]),
+            (Q8_0, 48, 96, Sum, Addend::InPlace, &[Columns(32)]),
+            (Q4_K, 48, 768, Sum, Addend::Separate, &[Auto, Columns(512)]),
+            (Q6_K, 48, 768, Concatenate, Addend::None, &[Auto]),
+            (Q6_K, 48, 512, Sum, Addend::None, &[Auto]),
+        ] {
+            let experts = ExpertMatrices::generate(&bench, format, rows, columns, 12)?;
+            for &policy in policies {
+                outcomes.push(routed_matvec_case(
+                    &bench,
+                    &experts,
+                    &[7, 2, 11, 0, 5, 10, 3, 8],
+                    combination,
+                    addend,
+                    policy,
+                )?);
+            }
+        }
+        for (name, rows, cols) in [
+            ("matvec 8192 x 2048, as routed", 8192, 2048),
+            ("matvec 2048 x 4096, as routed", 2048, 4096),
+        ] {
+            outcomes.push(matvec_case(
+                &bench,
+                name,
+                Q4_K,
+                rows,
+                cols,
+                Addend::None,
+                Auto,
+            )?);
+        }
+        bench.launcher.set_matvec_split_policy(Auto);
+    }
+
+    for (length, vectors, first_scale) in [(512, 9, 0), (512, 1, 8), (16, 13, 3)] {
+        outcomes.push(scaled_swiglu_case(&bench, length, vectors, first_scale)?);
+    }
+    outcomes.push(mixture_program_case(&bench, 5)?);
+
+    // Launches that must fail, last.
+    outcomes.push(routed_index_case(&bench)?);
     outcomes.push(unknown_operator_case(&bench, &kernel, n_shires));
 
     let failed = outcomes.iter().filter(|&&passed| !passed).count();
@@ -1242,6 +1352,71 @@ fn k_quant_tensor(
     (tensor, weights, magnitudes)
 }
 
+/// A packed matrix with its exact weights and the magnitudes that bound the
+/// device's rounding of their products.
+struct HostMatrix {
+    packed: Vec<u8>,
+    exact_weights: Vec<f64>,
+    magnitudes: Vec<f64>,
+}
+
+/// Generates a `rows x cols` matrix in `format`: the f16-rounded values, or
+/// the values of the GGUF tensor given by [`q8_0_tensor`] or
+/// [`k_quant_tensor`].
+fn host_matrix(
+    generator: &mut XorShift,
+    format: MatrixFormat,
+    rows: u32,
+    cols: u32,
+) -> Result<HostMatrix> {
+    let widened = |weights: Vec<f32>| -> (Vec<f64>, Vec<f64>) {
+        let exact: Vec<f64> = weights.into_iter().map(f64::from).collect();
+        let magnitudes = exact.iter().map(|w| w.abs()).collect();
+        (exact, magnitudes)
+    };
+    let (packed, (exact_weights, magnitudes)) = match format {
+        MatrixFormat::F16 => {
+            let weights = generator.vector(rows as usize * cols as usize, 0.5);
+            let packed = pack_f16_matrix(rows, cols, &weights)?;
+            let bytes = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let rounded = weights.into_iter().map(f16_round).collect();
+            (bytes, widened(rounded))
+        }
+        MatrixFormat::Q8_0 => {
+            let (tensor, values) = q8_0_tensor(generator, rows, cols);
+            (pack_q8_0_matrix(rows, cols, &tensor)?, widened(values))
+        }
+        MatrixFormat::Q4_K | MatrixFormat::Q6_K => {
+            let (tensor, weights, magnitudes) = k_quant_tensor(generator, format, rows, cols);
+            let packed = if format == MatrixFormat::Q4_K {
+                pack_q4_k_matrix(rows, cols, &tensor)?
+            } else {
+                pack_q6_k_matrix(rows, cols, &tensor)?
+            };
+            (packed, (weights, magnitudes))
+        }
+        other => unreachable!("host_matrix generates no {other:?} weights"),
+    };
+    Ok(HostMatrix {
+        packed,
+        exact_weights,
+        magnitudes,
+    })
+}
+
+/// The relative error bound of a product over `cols` columns in `format`,
+/// from its accumulation chains: for the K-quant formats, those within a
+/// sub-block or scale group, across the groups of a super-block and across
+/// the super-blocks; otherwise [`dense_bound`].
+fn product_bound(format: MatrixFormat, cols: usize) -> f64 {
+    match format {
+        MatrixFormat::Q4_K | MatrixFormat::Q6_K => {
+            (cols / Q4_K_BLOCK_COLUMNS as usize + 64) as f64 * F32_UNIT_ROUNDOFF
+        }
+        _ => dense_bound(cols),
+    }
+}
+
 /// The device weights of a `rows x cols` matrix in `format`, with the
 /// exact weights, their magnitudes, the relative error bound of the
 /// device product, an input and an addend; reproducible for the shape.
@@ -1255,57 +1430,23 @@ struct MatvecOperands {
 }
 
 /// Generates and uploads the [`MatvecOperands`] of a `rows x cols` matrix
-/// in `format`: the f16-rounded values, or the values of the GGUF tensor
-/// given by [`q8_0_tensor`] or [`k_quant_tensor`].
+/// in `format`, as [`host_matrix`] gives it.
 fn matvec_operands(
     bench: &Bench,
     format: MatrixFormat,
     rows: u32,
     cols: u32,
 ) -> Result<MatvecOperands> {
-    let (row_count, col_count) = (rows as usize, cols as usize);
     let mut generator = XorShift(0x9E37_79B9_7F4A_7C15 ^ u64::from(rows * cols));
-    let widened = |weights: Vec<f32>| -> (Vec<f64>, Vec<f64>) {
-        let exact: Vec<f64> = weights.into_iter().map(f64::from).collect();
-        let magnitudes = exact.iter().map(|w| w.abs()).collect();
-        (exact, magnitudes)
-    };
-    // The accumulation chains of the K-quant products: within a sub-block
-    // or scale group, across the groups of a super-block, then across the
-    // super-blocks; those of the f16 and Q8_0 products as for
-    // `matvec_reference`.
-    let (packed, (exact_weights, magnitudes), bound) = match format {
-        MatrixFormat::F16 => {
-            let weights = generator.vector(row_count * col_count, 0.5);
-            let packed = bench.dev.upload(&pack_f16_matrix(rows, cols, &weights)?)?;
-            let rounded: Vec<f32> = weights.iter().map(|&w| f16_round(w)).collect();
-            (packed.addr(), widened(rounded), dense_bound(col_count))
-        }
-        MatrixFormat::Q8_0 => {
-            let (tensor, values) = q8_0_tensor(&mut generator, rows, cols);
-            let packed = bench.dev.upload(&pack_q8_0_matrix(rows, cols, &tensor)?)?;
-            (packed.addr(), widened(values), dense_bound(col_count))
-        }
-        MatrixFormat::Q4_K | MatrixFormat::Q6_K => {
-            let (tensor, weights, magnitudes) = k_quant_tensor(&mut generator, format, rows, cols);
-            let packed = if format == MatrixFormat::Q4_K {
-                pack_q4_k_matrix(rows, cols, &tensor)?
-            } else {
-                pack_q6_k_matrix(rows, cols, &tensor)?
-            };
-            let packed = bench.dev.upload(&packed)?;
-            let bound = (col_count / Q4_K_BLOCK_COLUMNS as usize + 64) as f64 * F32_UNIT_ROUNDOFF;
-            (packed.addr(), (weights, magnitudes), bound)
-        }
-        other => unreachable!("matvec_operands generates no {other:?} weights"),
-    };
-    let input_host = generator.vector(col_count, 1.0);
-    let addend_host = generator.vector(row_count, 1.0);
+    let matrix = host_matrix(&mut generator, format, rows, cols)?;
+    let packed = bench.dev.upload(&matrix.packed)?.addr();
+    let input_host = generator.vector(cols as usize, 1.0);
+    let addend_host = generator.vector(rows as usize, 1.0);
     Ok(MatvecOperands {
         packed,
-        exact_weights,
-        magnitudes,
-        bound,
+        exact_weights: matrix.exact_weights,
+        magnitudes: matrix.magnitudes,
+        bound: product_bound(format, cols as usize),
         input_host,
         addend_host,
     })
@@ -2922,6 +3063,559 @@ fn attention_prefetch_case(
 }
 
 // ---------------------------------------------------------------------------
+// Mixture of experts
+// ---------------------------------------------------------------------------
+
+/// Tolerance of a softmax or sigmoid of `expected` whose exponent has the
+/// magnitude `exponent`: the exponent carries three roundings (the
+/// difference, log2 e and the product) and FEXP.PS, FRCP.PS, the sum of up
+/// to 16 terms and its products the remainder. The absolute part admits the
+/// flushing of subnormals.
+fn exponential_tolerance(exponent: f64, expected: f64) -> f64 {
+    (4.0 * exponent.abs() + 64.0) * F32_UNIT_ROUNDOFF * expected + 1e-37
+}
+
+/// Compares `record`, the words of a routing record, with the selection and
+/// the weights computed from `logits`; returns the indices selected.
+fn check_routing(
+    check: &mut Check,
+    context: &str,
+    shape: &RouterShape,
+    logits: &[f32],
+    record: &[u32],
+) -> Vec<u32> {
+    let (experts, used) = (shape.experts as usize, shape.used as usize);
+    let mut order: Vec<u32> = (0..shape.experts).collect();
+    order.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    order.truncate(used);
+    let largest = f64::from(logits[order[0] as usize]);
+    let differences: Vec<f64> = order
+        .iter()
+        .map(|&expert| f64::from(logits[expert as usize]) - largest)
+        .collect();
+    let sum: f64 = differences.iter().map(|difference| difference.exp()).sum();
+
+    let (indices, scales) = record.split_at(ROUTING_SCALES_OFFSET as usize / 4);
+    for slot in 0..ROUTING_SLOTS {
+        let expected = order.get(slot).copied().unwrap_or(0);
+        check.exact_word(
+            || format!("{context}index of slot {slot}"),
+            expected,
+            indices[slot],
+        );
+        let scale = f32::from_bits(scales[slot]);
+        let what = || format!("{context}scale of slot {slot}");
+        if let Some(&difference) = differences.get(slot) {
+            let expected = difference.exp() / sum;
+            let tolerance = exponential_tolerance(difference, expected);
+            check.near(what, expected, scale, tolerance);
+        } else if slot == used && shape.shared_gate {
+            let gate = f64::from(logits[experts]);
+            let expected = sigmoid(gate);
+            check.near(what, expected, scale, exponential_tolerance(gate, expected));
+        } else {
+            check.exact(what, 0.0, scale);
+        }
+    }
+    order
+}
+
+/// The routing record of random logits in `[-range, range)`, rounded to
+/// multiples of `step` if given.
+fn route_case(
+    bench: &Bench,
+    name: &str,
+    shape: &RouterShape,
+    range: f32,
+    step: Option<f32>,
+) -> Result<bool> {
+    let mut generator = XorShift(0xA076_1D64_78BD_642F ^ u64::from(shape.experts));
+    let mut logits_host = generator.vector(shape.logits() as usize, range);
+    if let Some(step) = step {
+        for logit in &mut logits_host {
+            // The sum with zero makes a negative zero positive, so that the
+            // total order of the reference is the order of the values.
+            *logit = (*logit / step).round() * step + 0.0;
+        }
+    }
+    let logits = bench.dev.upload(&logits_host)?;
+    let routing = bench.nan_buffer(ROUTING_BYTES as usize / 4)?;
+    let result = bench.launcher.route(shape, logits.addr(), routing.addr())?;
+    let record: Vec<u32> = bench
+        .dev
+        .download(&routing)?
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let mut check = Check::new(name);
+    check_routing(&mut check, "", shape, &logits_host, &record);
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// An array of the matrices of several experts on the device, with the exact
+/// weights of each.
+struct ExpertMatrices {
+    array: MatrixArray,
+    hosts: Vec<HostMatrix>,
+}
+
+impl ExpertMatrices {
+    /// Generates and uploads `count` matrices of `rows x columns`, one line
+    /// further apart than their size requires.
+    fn generate(
+        bench: &Bench,
+        format: MatrixFormat,
+        rows: u32,
+        columns: u32,
+        count: u32,
+    ) -> Result<Self> {
+        let mut generator = XorShift(0xE703_7ED1_A0B4_28DB ^ u64::from(rows * columns));
+        let stride = MatrixArray::packed_stride(format, rows, columns) + 64;
+        let region = bench.dev.alloc(stride * u64::from(count))?;
+        let mut hosts = Vec::new();
+        for index in 0..u64::from(count) {
+            let mut host = host_matrix(&mut generator, format, rows, columns)?;
+            let packed = std::mem::take(&mut host.packed);
+            bench
+                .dev
+                .upload_slice(&packed, region.addr + index * stride)?;
+            hosts.push(host);
+        }
+        let matrix = DeviceMatrix {
+            address: region.addr,
+            format,
+        };
+        Ok(Self {
+            array: MatrixArray {
+                stride,
+                ..MatrixArray::new(matrix, rows, columns, count)
+            },
+            hosts,
+        })
+    }
+
+    fn evict(&self, bench: &Bench) -> Result<()> {
+        bench
+            .launcher
+            .evict(self.array.matrix.address, self.array.bytes())
+            .map(drop)
+    }
+
+    /// Bytes of the weights of `matrices` matrices.
+    fn weight_bytes(&self, matrices: usize) -> u64 {
+        let MatrixArray { rows, columns, .. } = self.array;
+        self.array.matrix.format.matrix_bytes(rows, columns) * matrices as u64
+    }
+
+    /// The product of the composite of the matrices `indices` in f64, and
+    /// the tolerance of each row.
+    fn reference(
+        &self,
+        indices: &[u32],
+        combination: RoutedCombination,
+        input: &[f32],
+        addend: Option<&[f32]>,
+    ) -> Vec<(f64, f64)> {
+        let (rows, columns) = (self.array.rows as usize, self.array.columns as usize);
+        let bound = product_bound(self.array.matrix.format, input.len());
+        let product = |index: u32, input: &[f32], addend: Option<&[f32]>| {
+            let HostMatrix {
+                exact_weights,
+                magnitudes,
+                ..
+            } = &self.hosts[index as usize];
+            weighted_reference(exact_weights, magnitudes, input, addend, bound)
+        };
+        match combination {
+            RoutedCombination::Concatenate => indices
+                .iter()
+                .enumerate()
+                .flat_map(|(slot, &index)| {
+                    let addend = addend.map(|addend| &addend[slot * rows..(slot + 1) * rows]);
+                    product(index, input, addend)
+                })
+                .collect(),
+            RoutedCombination::Sum => {
+                let mut total: Vec<(f64, f64)> = (0..rows)
+                    .map(|row| {
+                        let addend = addend.map_or(0.0, |addend| f64::from(addend[row]));
+                        (addend, bound * addend.abs())
+                    })
+                    .collect();
+                for (&index, input) in indices.iter().zip(input.chunks_exact(columns)) {
+                    for (total, part) in total.iter_mut().zip(product(index, input, None)) {
+                        *total = (total.0 + part.0, total.1 + part.1);
+                    }
+                }
+                total
+            }
+        }
+    }
+}
+
+/// A routing record that names `indices`, whose other words are not to be
+/// read: an index beyond every array, and scales of NaN.
+fn upload_routing(bench: &Bench, indices: &[u32]) -> Result<DeviceBuffer<u32>> {
+    let mut record = vec![f32::NAN.to_bits(); ROUTING_BYTES as usize / 4];
+    record[..ROUTING_SLOTS].fill(u32::MAX);
+    record[..indices.len()].copy_from_slice(indices);
+    bench.dev.upload(&record)
+}
+
+/// The product by the composite of the matrices `indices` of `experts`,
+/// against [`ExpertMatrices::reference`].
+fn routed_matvec_case(
+    bench: &Bench,
+    experts: &ExpertMatrices,
+    indices: &[u32],
+    combination: RoutedCombination,
+    addend: Addend,
+    policy: MatvecSplitPolicy,
+) -> Result<bool> {
+    let array = &experts.array;
+    let slots = indices.len() as u32;
+    let composite = combination.composite(array, slots)?;
+    let name = format!(
+        "routed {combination:?} {slots} x {} x {} {:?}",
+        array.rows, array.columns, array.matrix.format
+    );
+    bench.launcher.set_matvec_split_policy(policy);
+    let (whole_groups, split_columns) =
+        bench
+            .launcher
+            .routed_matvec_split(array, slots, combination)?;
+    let splits = matvec_splits(composite.cols, split_columns);
+    let split = format!("{whole_groups} whole groups, {splits} splits of {split_columns}");
+    let capacity = matvec_split_workspace_capacity(bench.launcher.n_shires());
+    if splits > 1 && matvec_workspace_bytes(composite.rows - 16 * whole_groups, splits) > capacity {
+        println!("SKIP {name}: {split} need more than the {capacity}-byte workspace");
+        return Ok(true);
+    }
+
+    let mut generator = XorShift(0x8EBC_6AF0_9C88_C6E3 ^ u64::from(composite.cols));
+    let input_host = generator.vector(composite.cols as usize, 1.0);
+    let addend_host = generator.vector(composite.rows as usize, 1.0);
+    experts.evict(bench)?;
+    let routing = upload_routing(bench, indices)?;
+    let input = bench.dev.upload(&input_host)?;
+    let (output, addend_address) = match addend {
+        Addend::None => (bench.nan_buffer(addend_host.len())?, None),
+        Addend::Separate => (
+            bench.nan_buffer(addend_host.len())?,
+            Some(bench.dev.upload(&addend_host)?.addr()),
+        ),
+        Addend::InPlace => {
+            let output = bench.dev.upload(&addend_host)?;
+            (output, Some(output.addr()))
+        }
+    };
+    let result = bench.launcher.routed_matvec(
+        array,
+        slots,
+        combination,
+        &RoutedMatvecBuffers {
+            routing: routing.addr(),
+            input: input.addr(),
+            addend: addend_address,
+            output: output.addr(),
+        },
+    )?;
+    let device = bench.dev.download(&output)?;
+    let addend_host = addend_address.map(|_| addend_host.as_slice());
+    let reference = experts.reference(indices, combination, &input_host, addend_host);
+    let mut check = Check::new(name);
+    check_rows(&mut check, "", &reference, &device);
+    Ok(check.report(&format!(
+        "{split}, {}",
+        bench.timing(&result, Some(experts.weight_bytes(indices.len())))
+    )))
+}
+
+/// Compares each row of `device` with its expected value and tolerance.
+fn check_rows(check: &mut Check, context: &str, reference: &[(f64, f64)], device: &[f32]) {
+    assert_eq!(reference.len(), device.len(), "{context}rows");
+    for (row, (&(expected, tolerance), &value)) in reference.iter().zip(device).enumerate() {
+        check.near(|| format!("{context}row {row}"), expected, value, tolerance);
+    }
+}
+
+/// `scale_v silu(gate_v) up_v` in f64 of vectors of `length`, and the
+/// tolerance of each element.
+fn scaled_swiglu_reference(gate_up: &[f32], scales: &[f32], length: usize) -> Vec<(f64, f64)> {
+    gate_up
+        .chunks_exact(2 * length)
+        .zip(scales)
+        .flat_map(|(gate_up, &scale)| {
+            let (gates, ups) = gate_up.split_at(length);
+            gates.iter().zip(ups).map(move |(&gate, &up)| {
+                let gate = f64::from(gate);
+                let product = f64::from(up) * f64::from(scale);
+                let tolerance = SWIGLU_RELATIVE_TOLERANCE * (gate * product).abs() + 1e-30;
+                (gate * sigmoid(gate) * product, tolerance)
+            })
+        })
+        .collect()
+}
+
+/// SwiGLU of `vectors` vectors, whose scales begin at element `first_scale`
+/// of a line.
+fn scaled_swiglu_case(
+    bench: &Bench,
+    length: u32,
+    vectors: u32,
+    first_scale: usize,
+) -> Result<bool> {
+    let elements = (length * vectors) as usize;
+    let mut generator = XorShift(0x5899_65CC_7537_4CC3 ^ u64::from(length * vectors));
+    let mut gate_up_host = generator.vector(2 * elements, 8.0);
+    gate_up_host[0] = -100.0;
+    gate_up_host[1] = 100.0;
+    let mut scales_host = vec![f32::NAN; first_scale];
+    scales_host.extend(generator.vector(vectors as usize, 1.0));
+
+    let gate_up = bench.dev.upload(&gate_up_host)?;
+    let scales = bench.dev.upload(&scales_host)?;
+    let output = bench.nan_buffer(elements)?;
+    let result = bench.launcher.scaled_swiglu(
+        gate_up.addr(),
+        output.addr(),
+        scales.addr() + first_scale as u64 * 4,
+        length,
+        vectors,
+    )?;
+    let device = bench.dev.download(&output)?;
+    let reference =
+        scaled_swiglu_reference(&gate_up_host, &scales_host[first_scale..], length as usize);
+    let mut check = Check::new(format!("scaled swiglu {vectors} x {length}"));
+    check_rows(&mut check, "", &reference, &device);
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// The mixture of a 35B-parameter model (width 2048, 8 experts of 512 and a
+/// shared one, in Q4_K and Q8_0) as one program over `tokens` tokens of
+/// random input, its experts selected from 16.
+///
+/// Every stage is compared with the reference computed from the device's
+/// output of the preceding stages, so that no tolerance accumulates.
+fn mixture_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
+    const WIDTH: u32 = 2048;
+    const EXPERT_LENGTH: u32 = 512;
+    use RoutedCombination::{Concatenate, Sum};
+    let shape = RouterShape {
+        experts: 16,
+        used: 8,
+        shared_gate: true,
+    };
+    let router_rows = shape.logits().next_multiple_of(16);
+    let vectors = shape.slots();
+    // The experts and then the shared expert, in the gate/up projections and
+    // in the SwiGLU outputs.
+    let experts_length = (shape.used * EXPERT_LENGTH) as usize;
+    let gated_length = (vectors * EXPERT_LENGTH) as usize;
+
+    let router = ExpertMatrices::generate(bench, MatrixFormat::F16, router_rows, WIDTH, 1)?;
+    let gate_up_matrices = ExpertMatrices::generate(
+        bench,
+        MatrixFormat::Q4_K,
+        2 * EXPERT_LENGTH,
+        WIDTH,
+        shape.experts,
+    )?;
+    let down_matrices = ExpertMatrices::generate(
+        bench,
+        MatrixFormat::Q4_K,
+        WIDTH,
+        EXPERT_LENGTH,
+        shape.experts,
+    )?;
+    let shared_gate_up =
+        ExpertMatrices::generate(bench, MatrixFormat::Q8_0, 2 * EXPERT_LENGTH, WIDTH, 1)?;
+    let shared_down = ExpertMatrices::generate(bench, MatrixFormat::Q8_0, WIDTH, EXPERT_LENGTH, 1)?;
+    let used = shape.used as usize;
+    let weight_bytes = router.weight_bytes(1)
+        + gate_up_matrices.weight_bytes(used)
+        + down_matrices.weight_bytes(used)
+        + shared_gate_up.weight_bytes(1)
+        + shared_down.weight_bytes(1);
+
+    let mut generator = XorShift(0x1D8E_4E27_C47D_124F);
+    let mut check = Check::new(format!(
+        "mixture, {} of {} experts, shared expert",
+        shape.used, shape.experts
+    ));
+    let mut cycles = Vec::new();
+    let mut selections = Vec::new();
+    for token in 0..tokens {
+        for matrices in [
+            &router,
+            &gate_up_matrices,
+            &down_matrices,
+            &shared_gate_up,
+            &shared_down,
+        ] {
+            matrices.evict(bench)?;
+        }
+        let input_host = generator.vector(WIDTH as usize, 1.0);
+        let residual_host = generator.vector(WIDTH as usize, 1.0);
+        let input = bench.dev.upload(&input_host)?;
+        let residual = bench.dev.upload(&residual_host)?;
+        let logits = bench.nan_buffer(router_rows as usize)?;
+        let routing = bench.nan_buffer(ROUTING_BYTES as usize / 4)?;
+        let gate_up = bench.nan_buffer(2 * gated_length)?;
+        let gated = bench.nan_buffer(gated_length)?;
+
+        let mut program = bench.launcher.program();
+        program.matvec(
+            router.array.matrix,
+            input.addr(),
+            None,
+            logits.addr(),
+            router_rows,
+            WIDTH,
+        )?;
+        program.route(&shape, logits.addr(), routing.addr())?;
+        program.routed_matvec(
+            &gate_up_matrices.array,
+            shape.used,
+            Concatenate,
+            &RoutedMatvecBuffers {
+                routing: routing.addr(),
+                input: input.addr(),
+                addend: None,
+                output: gate_up.addr(),
+            },
+        )?;
+        program.matvec(
+            shared_gate_up.array.matrix,
+            input.addr(),
+            None,
+            gate_up.addr() + 2 * experts_length as u64 * 4,
+            2 * EXPERT_LENGTH,
+            WIDTH,
+        )?;
+        program.scaled_swiglu(
+            gate_up.addr(),
+            gated.addr(),
+            routing.addr() + ROUTING_SCALES_OFFSET,
+            EXPERT_LENGTH,
+            vectors,
+        )?;
+        program.matvec(
+            shared_down.array.matrix,
+            gated.addr() + experts_length as u64 * 4,
+            Some(residual.addr()),
+            residual.addr(),
+            WIDTH,
+            EXPERT_LENGTH,
+        )?;
+        program.routed_matvec(
+            &down_matrices.array,
+            shape.used,
+            Sum,
+            &RoutedMatvecBuffers {
+                routing: routing.addr(),
+                input: gated.addr(),
+                addend: Some(residual.addr()),
+                output: residual.addr(),
+            },
+        )?;
+        cycles.push(program.run()?.timing.execute_dur);
+
+        let device_logits = bench.dev.download(&logits)?;
+        let reference = router.reference(&[0], Concatenate, &input_host, None);
+        let context = |stage: &str| format!("token {token}, {stage} ");
+        check_rows(&mut check, &context("router"), &reference, &device_logits);
+        let record: Vec<u32> = bench
+            .dev
+            .download(&routing)?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let selected = check_routing(
+            &mut check,
+            &context("route"),
+            &shape,
+            &device_logits,
+            &record,
+        );
+
+        let device_gate_up = bench.dev.download(&gate_up)?;
+        let mut reference = gate_up_matrices.reference(&selected, Concatenate, &input_host, None);
+        reference.extend(shared_gate_up.reference(&[0], Concatenate, &input_host, None));
+        check_rows(&mut check, &context("gate/up"), &reference, &device_gate_up);
+
+        let device_gated = bench.dev.download(&gated)?;
+        let scales: Vec<f32> = record[ROUTING_SCALES_OFFSET as usize / 4..][..vectors as usize]
+            .iter()
+            .map(|&bits| f32::from_bits(bits))
+            .collect();
+        let reference = scaled_swiglu_reference(&device_gate_up, &scales, EXPERT_LENGTH as usize);
+        check_rows(&mut check, &context("swiglu"), &reference, &device_gated);
+
+        // The rounding of the shared expert's sum enters the second product
+        // as an error of its addend, so the tolerances add.
+        let (experts_gated, shared_gated) = device_gated.split_at(experts_length);
+        let shared = shared_down.reference(&[0], Concatenate, shared_gated, Some(&residual_host));
+        let bound = product_bound(MatrixFormat::Q4_K, experts_length);
+        let reference: Vec<(f64, f64)> = down_matrices
+            .reference(&selected, Sum, experts_gated, None)
+            .into_iter()
+            .zip(shared)
+            .map(|(routed, shared)| {
+                let addend_error = bound * shared.0.abs();
+                (routed.0 + shared.0, routed.1 + shared.1 + addend_error)
+            })
+            .collect();
+        let device = bench.dev.download(&residual)?;
+        check_rows(&mut check, &context("down"), &reference, &device);
+        selections.push(selected);
+    }
+    if tokens > 1 && selections.iter().all(|selected| *selected == selections[0]) {
+        check.fail(|| "every token selected the same experts".to_string());
+    }
+    let median_cycles = median(&mut cycles);
+    Ok(check.report(&format!(
+        "{tokens} tokens, median {median_cycles} cycles{}",
+        bench.rates(weight_bytes, median_cycles)
+    )))
+}
+
+/// A routing record whose last index is the number of matrices of the array:
+/// the launch must fail.
+fn routed_index_case(bench: &Bench) -> Result<bool> {
+    let experts = ExpertMatrices::generate(bench, MatrixFormat::Q8_0, 48, 96, 4)?;
+    let routing = upload_routing(bench, &[3, 4])?;
+    let input = bench.nan_buffer(96)?;
+    let output = bench.nan_buffer(96)?;
+    let outcome = bench.launcher.routed_matvec(
+        &experts.array,
+        2,
+        RoutedCombination::Concatenate,
+        &RoutedMatvecBuffers {
+            routing: routing.addr(),
+            input: input.addr(),
+            addend: None,
+            output: output.addr(),
+        },
+    );
+    Ok(report_rejection("routed index beyond the array", outcome))
+}
+
+/// Prints whether the launch of `outcome` failed, as it must.
+fn report_rejection(name: &str, outcome: Result<LaunchResult>) -> bool {
+    let passed = outcome.is_err();
+    println!(
+        "  {name:<44} {}: {}",
+        if passed { "pass" } else { "FAIL" },
+        match outcome {
+            Err(error) => format!("rejected ({error})"),
+            Ok(_) => "accepted; the firmware did not report the kernel's status".to_string(),
+        }
+    );
+    passed
+}
+
+// ---------------------------------------------------------------------------
 // Unknown operator
 // ---------------------------------------------------------------------------
 
@@ -2935,15 +3629,5 @@ fn unknown_operator_case(bench: &Bench, kernel: &LoadedKernel, n_shires: u32) ->
     let outcome = bench
         .dev
         .launch_spmd(kernel, (1_u64 << n_shires) - 1, &header);
-    let passed = outcome.is_err();
-    println!(
-        "  {:<44} {}: {}",
-        "unknown operator",
-        if passed { "pass" } else { "FAIL" },
-        match outcome {
-            Err(error) => format!("rejected ({error})"),
-            Ok(_) => "accepted; the firmware did not report the kernel's status -2".to_string(),
-        }
-    );
-    passed
+    report_rejection("unknown operator", outcome)
 }

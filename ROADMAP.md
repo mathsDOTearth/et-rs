@@ -137,6 +137,10 @@ its fixed pause replaced by the growing one.
 
 ### 0.11.0: mixture of experts (milestone 6, Qwen3.6-35B-A3B)
 
+The three operators and their use by `Decoder` were written on 2026-12-26 and
+await their first run on hardware, with the `decode` example. They become
+complete when it passes.
+
 - [ ] Router: softmax over the experts, selection of the largest 8 and
       renormalisation, on the device.
 - [ ] Matrix-vector products whose matrices are chosen at run time from a

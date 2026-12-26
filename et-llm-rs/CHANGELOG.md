@@ -8,6 +8,40 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+The operators of mixtures of experts (Qwen3.6-35B-A3B). They require the
+`decode-rs` of this version; the arguments of the existing operators are
+unchanged. Source changes are required where a `DecoderShape` or
+`DecoderActivations` is written.
+
+### Added
+
+- `DECODE_OPERATOR_ROUTE` (`route` of `DecodeLauncher` and `DecodeProgram`,
+  `RouterShape`): selects the experts of largest router logit and computes
+  their weights, the softmax over all experts divided by its sum over those
+  selected, with the sigmoid of the gate of a shared expert if there is one.
+  The result is a routing record of `abi::ROUTING_BYTES` bytes, of at most
+  `abi::ROUTING_SLOTS` experts, the shared one included.
+- `DECODE_OPERATOR_ROUTED_MATVEC` (`routed_matvec`, `MatrixArray`,
+  `RoutedCombination`, `RoutedMatvecBuffers`): a matrix-vector product whose
+  matrix is composed, on the device, of those that a routing record selects
+  from an array of constant stride. The outputs of the matrices are either
+  concatenated (gate and up projections) or summed (down projections, each
+  applied to its own part of the input). The weight formats, the column split
+  and the L2 prefetch are those of the ordinary product.
+- `DECODE_OPERATOR_SCALED_SWIGLU` (`scaled_swiglu`): SwiGLU of several
+  vectors, each multiplied by a scale read from the device.
+- `Decoder` evaluates mixtures of experts (`FeedForward::Mixture`,
+  `MixtureLayer`, `SharedExpert`, `MixtureShape`), in some or all layers of a
+  model.
+- The `decode` example checks the three operators, separately and as the
+  mixture of a 35B-parameter model in one program.
+
+### Changed
+
+- `DecoderShape` gains `mixture`, `None` for a model without mixtures;
+  `feed_forward_length` may be zero if every layer has a mixture.
+- `DecoderActivations` gains `mixture`.
+
 ## [0.10.0] - 2026-12-24
 
 Version 0.10.0, requiring the SDK crates at 0.7.0: the operators of the hybrid

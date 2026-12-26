@@ -1,4 +1,5 @@
-//! RMS normalisation, the SwiGLU gate and the output gates.
+//! RMS normalisation, the SwiGLU gate, alone or scaled for the experts of a
+//! mixture, and the output gates.
 //!
 //! # Reciprocal square root
 //!
@@ -23,12 +24,12 @@ use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, flog_ps, fmadd_ps, fmul_ps, frcp_ps, load_ps, store_ps,
 };
 use et_llm::abi::{
-    DECODE_GATE_SIGMOID, DECODE_GATE_SILU, GateArgs, RmsNormArgs, SwigluArgs,
+    DECODE_GATE_SIGMOID, DECODE_GATE_SILU, GateArgs, RmsNormArgs, ScaledSwigluArgs, SwigluArgs,
     rms_norm_partial_offset,
 };
 
 use crate::barrier::wait_shire;
-use crate::isa::{LineBuffer, copy_ps, reduce_lanes_ps};
+use crate::isa::{LineBuffer, broadcast_load_ps, copy_ps, reduce_lanes_ps};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
     whole_lines,
@@ -440,8 +441,7 @@ pub(crate) unsafe fn sigmoid_line() {
 /// `DECODE_OPERATOR_SWIGLU`: one output line at a time, dealt to the
 /// workers in turn.
 ///
-/// Registers: f0, f1 gate; f2, f3 up; f4, f5 the result; f8, f9 as
-/// [`sigmoid_line`].
+/// Registers: as [`gated_line`].
 pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length) && line_aligned(args.gate_up) && line_aligned(args.output);
     if !valid {
@@ -451,28 +451,84 @@ pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
     for line in worker.items(args.length as usize / 16) {
         let offset = line * LINE;
         let gate = args.gate_up as usize + offset;
-        let up = gate + up_offset;
         let output = args.output as usize + offset;
         // SAFETY: the launcher validated the buffers for `length` elements;
         // the output line belongs to this worker alone.
         unsafe {
-            cache_invalidate(gate, LINE);
-            cache_invalidate(up, LINE);
-            load_ps(0, gate);
-            load_ps(1, gate + HIGH_HALF);
-            load_ps(2, up);
-            load_ps(3, up + HIGH_HALF);
-            sigmoid_line();
-            fmul_ps::<4, 4, 0>();
-            fmul_ps::<5, 5, 1>();
-            fmul_ps::<4, 4, 2>();
-            fmul_ps::<5, 5, 3>();
+            gated_line(gate, gate + up_offset);
             store_ps(4, output);
             store_ps(5, output + HIGH_HALF);
             cache_writeback(output, LINE);
         }
     }
     0
+}
+
+/// `DECODE_OPERATOR_SCALED_SWIGLU`: one output line at a time over all the
+/// vectors, dealt to the workers in turn, each multiplied by the scale of its
+/// vector.
+///
+/// Registers: as [`gated_line`]; f6 the scale.
+pub fn scaled_swiglu(args: &ScaledSwigluArgs, worker: Worker) -> i64 {
+    let valid = whole_lines(args.length)
+        && args.vectors != 0
+        && line_aligned(args.gate_up)
+        && line_aligned(args.output)
+        && args.scales != 0
+        && args.scales.is_multiple_of(4);
+    if !valid {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let vector_bytes = args.length as usize * 4;
+    let lines = args.length as usize / 16;
+    for item in worker.items(args.vectors as usize * lines) {
+        let (vector, line) = (item / lines, item % lines);
+        let gate = args.gate_up as usize + 2 * vector * vector_bytes + line * LINE;
+        let scale = args.scales as usize + 4 * vector;
+        let output = args.output as usize + item * LINE;
+        // SAFETY: the launcher validated the buffers for `vectors` vectors
+        // and scales, the output being disjoint from both; the output line
+        // belongs to this worker alone.
+        unsafe {
+            gated_line(gate, gate + vector_bytes);
+            cache_invalidate(scale & !(LINE - 1), LINE);
+            broadcast_load_ps::<6>(scale);
+            fmul_ps::<4, 4, 6>();
+            fmul_ps::<5, 5, 6>();
+            store_ps(4, output);
+            store_ps(5, output + HIGH_HALF);
+            cache_writeback(output, LINE);
+        }
+    }
+    0
+}
+
+/// Leaves in f4 and f5 `silu(gate) up` for the lines at `gate` and `up`,
+/// read from memory.
+///
+/// Registers: f0, f1 gate; f2, f3 up; f4, f5 the result; f8, f9 as
+/// [`sigmoid_line`].
+///
+/// # Safety
+/// Both lines must be valid, 64-byte aligned and hold no data written by
+/// this hart and not yet written back; f0..f5, f8 and f9 may hold no live
+/// value.
+#[inline(always)]
+unsafe fn gated_line(gate: usize, up: usize) {
+    // SAFETY: per the caller.
+    unsafe {
+        cache_invalidate(gate, LINE);
+        cache_invalidate(up, LINE);
+        load_ps(0, gate);
+        load_ps(1, gate + HIGH_HALF);
+        load_ps(2, up);
+        load_ps(3, up + HIGH_HALF);
+        sigmoid_line();
+        fmul_ps::<4, 4, 0>();
+        fmul_ps::<5, 5, 1>();
+        fmul_ps::<4, 4, 2>();
+        fmul_ps::<5, 5, 3>();
+    }
 }
 
 /// `DECODE_OPERATOR_GATE`: one output line at a time without a

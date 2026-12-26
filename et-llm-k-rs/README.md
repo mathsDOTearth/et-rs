@@ -45,7 +45,9 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   GQA group in one shire, with an optional L2 prefetch of the keys and
   values), the short convolution and the delta rule of Gated DeltaNet layers
   with their recurrent state, output gates (SiLU or sigmoid, with an optional
-  RMS normalisation by heads), cache eviction of uploaded weights, an
+  RMS normalisation by heads), the router of a mixture of experts, products by
+  matrices that the router selects from an array, and SwiGLU of several
+  vectors with a scale for each, cache eviction of uploaded weights, an
   `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
   rates under several loading schemes. The `PROGRAM` operator runs a table
   of these operators in one launch, separated by a device-wide barrier

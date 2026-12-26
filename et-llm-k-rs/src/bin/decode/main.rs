@@ -23,6 +23,9 @@
 //! | `DECODE_OPERATOR_SHORT_CONVOLUTION` | [`delta_net`] | all, one output line each in turn |
 //! | `DECODE_OPERATOR_DELTA_RULE` | [`delta_net`] | all, one group of 16 state rows each, the shires in turn |
 //! | `DECODE_OPERATOR_GATE` | [`elementwise`] | all, one output line each in turn, or one vector with a normalisation |
+//! | `DECODE_OPERATOR_ROUTE` | [`route`] | worker 0 |
+//! | `DECODE_OPERATOR_ROUTED_MATVEC` | [`linear`] | as `DECODE_OPERATOR_MATVEC_F16` |
+//! | `DECODE_OPERATOR_SCALED_SWIGLU` | [`elementwise`] | all, one output line each in turn |
 //!
 //! # Workers
 //!
@@ -63,6 +66,7 @@ mod prefetch;
 mod probe;
 mod program;
 mod rope;
+mod route;
 
 use et_abi::{CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE};
 use et_kernel::cache::cache_invalidate;
@@ -72,9 +76,11 @@ use et_llm::abi::{
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
     DECODE_OPERATOR_GATE, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
     DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM,
-    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SHORT_CONVOLUTION,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
-    DeltaRuleArgs, EvictArgs, GateArgs, MatvecArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs,
+    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
+    DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SWIGLU,
+    DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_SWIGLU,
+    DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, MatvecArgs, ProgramArgs,
+    RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatvecArgs, ScaledSwigluArgs,
     ShortConvolutionArgs, StreamProbeArgs, SwigluArgs,
 };
 
@@ -233,6 +239,13 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
             delta_net::delta_rule(unsafe { DeltaRuleArgs::from_ptr(pointer) }, worker)
         }
         DECODE_OPERATOR_GATE => elementwise::gate(unsafe { GateArgs::from_ptr(pointer) }, worker),
+        DECODE_OPERATOR_ROUTE => route::route(unsafe { RouteArgs::from_ptr(pointer) }, worker),
+        DECODE_OPERATOR_ROUTED_MATVEC => {
+            linear::routed_matvec(unsafe { RoutedMatvecArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_SCALED_SWIGLU => {
+            elementwise::scaled_swiglu(unsafe { ScaledSwigluArgs::from_ptr(pointer) }, worker)
+        }
         DECODE_OPERATOR_EVICT => evict(unsafe { EvictArgs::from_ptr(pointer) }, worker),
         _ => STATUS_UNKNOWN_OPERATOR,
     }

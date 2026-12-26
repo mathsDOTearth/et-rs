@@ -43,6 +43,15 @@
 //! whole and splits those of the last, partial round
 //! ([`matvec_whole_groups`]).
 //!
+//! # Mixtures of experts
+//!
+//! The experts that a token uses are known only on the device. ROUTE selects
+//! them from the logits of the router and writes their indices and weights
+//! to a routing record; ROUTED_MATVEC multiplies by a matrix composed of
+//! those that the record names in a [`MatrixArray`]; and SCALED_SWIGLU
+//! applies the weights ([`DecodeLauncher::route`],
+//! [`DecodeLauncher::routed_matvec`], [`DecodeLauncher::scaled_swiglu`]).
+//!
 //! # Weight formats
 //!
 //! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
@@ -95,13 +104,15 @@ use crate::abi::{
     DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
     DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_PROBE,
+    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC,
+    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_PROBE,
     DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
     DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs,
     PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
     ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_SCALE_EXPONENT_BIAS, RmsNormArgs, RopeAppendArgs, ShortConvolutionArgs, SwigluArgs,
+    Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs,
+    RoutedMatvecArgs, ScaledSwigluArgs, ShortConvolutionArgs, SwigluArgs,
     convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
     decode_attention_workspace_bytes, delta_rule_state_bytes, f16_bits_flushed_from_f32_bits,
     f16_bits_from_f32_bits, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
@@ -675,6 +686,54 @@ impl MatrixShape {
     /// Bytes of the packed weights ([`MatrixFormat::matrix_bytes`]).
     pub const fn bytes(self) -> u64 {
         self.format.matrix_bytes(self.rows, self.cols)
+    }
+}
+
+/// An array of packed matrices of one shape and format at a constant stride:
+/// one matrix of each expert of a mixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatrixArray {
+    /// The first matrix.
+    pub matrix: DeviceMatrix,
+    /// Rows of each matrix.
+    pub rows: u32,
+    /// Columns of each matrix.
+    pub columns: u32,
+    /// Bytes from one matrix to the next; a multiple of 64.
+    pub stride: u64,
+    /// Number of matrices.
+    pub count: u32,
+}
+
+impl MatrixArray {
+    /// `count` matrices of `rows x columns` from `matrix`, each beginning at
+    /// the first 64-byte boundary after its predecessor.
+    pub const fn new(matrix: DeviceMatrix, rows: u32, columns: u32, count: u32) -> Self {
+        Self {
+            matrix,
+            rows,
+            columns,
+            stride: Self::packed_stride(matrix.format, rows, columns),
+            count,
+        }
+    }
+
+    /// The stride of [`new`](Self::new): the bytes of one packed matrix
+    /// rounded up to a multiple of 64, or the largest such multiple if the
+    /// size overflows, which no operator accepts.
+    pub const fn packed_stride(format: MatrixFormat, rows: u32, columns: u32) -> u64 {
+        match format
+            .matrix_bytes(rows, columns)
+            .checked_next_multiple_of(CACHE_LINE as u64)
+        {
+            Some(stride) => stride,
+            None => u64::MAX - (CACHE_LINE as u64 - 1),
+        }
+    }
+
+    /// Bytes of the array; `u64::MAX` if the count overflows.
+    pub const fn bytes(&self) -> u64 {
+        self.stride.saturating_mul(self.count as u64)
     }
 }
 
@@ -1337,6 +1396,233 @@ impl MatvecSplitPolicy {
     }
 }
 
+/// How [`DECODE_OPERATOR_ROUTED_MATVEC`] composes the matrices that a routing
+/// record selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutedCombination {
+    /// Stacked by rows: every matrix is applied to the one input, and the
+    /// outputs are concatenated in the order of the record.
+    Concatenate,
+    /// Side by side: the matrix of slot `s` is applied to the `s`-th part of
+    /// the input, and the outputs are summed.
+    Sum,
+}
+
+impl RoutedCombination {
+    /// The shape of the composite of `slots` matrices of `weights`.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when `slots` is zero, exceeds [`ROUTING_SLOTS`] or
+    /// the matrices of the array, or a dimension overflows.
+    pub fn composite(self, weights: &MatrixArray, slots: u32) -> Result<MatrixShape> {
+        if slots == 0 || slots > (ROUTING_SLOTS as u32).min(weights.count) {
+            return Err(limit(format!(
+                "{slots} routed matrices of {}; at least one and at most {ROUTING_SLOTS} are \
+                 admitted",
+                weights.count
+            )));
+        }
+        let (row_slots, column_slots) = match self {
+            RoutedCombination::Concatenate => (slots, 1),
+            RoutedCombination::Sum => (1, slots),
+        };
+        let extent = |matrix: u32, slots: u32| {
+            matrix
+                .checked_mul(slots)
+                .ok_or_else(|| limit(format!("{slots} matrices of {matrix} overflow u32")))
+        };
+        Ok(MatrixShape {
+            format: weights.matrix.format,
+            rows: extent(weights.rows, row_slots)?,
+            cols: extent(weights.columns, column_slots)?,
+        })
+    }
+}
+
+/// The whole row groups and split columns nearest to `split`, those of a
+/// policy for the composite, that a routed product admits: in the sum of
+/// several matrices no row group is whole, and the splits are the widest, no
+/// wider than those of `split`, that divide the columns of one matrix.
+fn routed_split(
+    weights: &MatrixArray,
+    slots: u32,
+    combination: RoutedCombination,
+    split: (u32, u32),
+) -> (u32, u32) {
+    if combination == RoutedCombination::Concatenate || slots == 1 {
+        return split;
+    }
+    let granularity = weights.matrix.format.columns_granularity();
+    let blocks = split.1.min(weights.columns) / granularity;
+    let columns = (1..=blocks)
+        .rev()
+        .map(|blocks| blocks * granularity)
+        .find(|&columns| weights.columns.is_multiple_of(columns))
+        .unwrap_or(granularity);
+    (0, columns)
+}
+
+/// Device addresses of the buffers of a routed product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedMatvecBuffers {
+    /// Routing record written by [`DECODE_OPERATOR_ROUTE`],
+    /// [`ROUTING_BYTES`] bytes.
+    pub routing: u64,
+    /// Input, one f32 for each column of the composite.
+    pub input: u64,
+    /// Addend, one f32 for each row of the composite; `None` for zero.
+    pub addend: Option<u64>,
+    /// Output, one f32 for each row of the composite.
+    pub output: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_ROUTED_MATVEC`]: the product by the
+/// composite of the matrices of `weights` named by the first `slots` indices
+/// of the routing record, divided as `split` describes.
+///
+/// # Errors
+/// As [`RoutedCombination::composite`], and as [`matvec_args`] and
+/// [`split_matvec_args`] for the composite; [`Error::Limit`] when the stride
+/// of `weights` is not a multiple of 64 or is less than the bytes of a
+/// matrix, when the array or the routing record is zero, unaligned,
+/// overflows or overlaps the output or the workspace, or when the sum of
+/// several matrices has whole row groups or splits whose columns do not
+/// divide those of a matrix.
+pub fn routed_matvec_args(
+    n_shires: u32,
+    weights: &MatrixArray,
+    slots: u32,
+    combination: RoutedCombination,
+    buffers: &RoutedMatvecBuffers,
+    split: MatvecSplit,
+) -> Result<RoutedMatvecArgs> {
+    let format = weights.matrix.format;
+    let composite = combination.composite(weights, slots)?;
+    check_whole_lines("matrix rows", weights.rows)?;
+    format.check_columns("matrix columns", weights.columns)?;
+    let matrix_bytes = format.matrix_bytes(weights.rows, weights.columns);
+    if !weights.stride.is_multiple_of(CACHE_LINE as u64) || weights.stride < matrix_bytes {
+        return Err(limit(format!(
+            "stride of {} bytes must be a multiple of {CACHE_LINE} and at least the \
+             {matrix_bytes} bytes of a matrix",
+            weights.stride
+        )));
+    }
+    if combination == RoutedCombination::Sum
+        && slots > 1
+        && (split.whole_groups != 0
+            || split.columns == 0
+            || !weights.columns.is_multiple_of(split.columns))
+    {
+        return Err(limit(format!(
+            "{} whole row groups and splits of {} columns in a sum of matrices of {} columns",
+            split.whole_groups, split.columns, weights.columns
+        )));
+    }
+    let product = split_matvec_args(
+        matvec_args(
+            n_shires,
+            weights.matrix,
+            buffers.input,
+            buffers.addend,
+            buffers.output,
+            composite.rows,
+            composite.cols,
+        )?,
+        split,
+    )?;
+    let output = Extent::new("output", buffers.output, u64::from(composite.rows) * 4);
+    let read_only = [
+        Extent::new("weights", weights.matrix.address, weights.bytes()).check()?,
+        Extent::new("routing", buffers.routing, ROUTING_BYTES).check()?,
+    ];
+    for extent in read_only {
+        output.check_disjoint(extent)?;
+        if product.workspace != 0 {
+            let split_rows = product.rows - product.whole_groups * DECODE_BLOCK;
+            let splits = matvec_splits(product.cols, product.split_columns);
+            let bytes = matvec_workspace_bytes(split_rows, splits);
+            Extent::new("workspace", product.workspace, bytes).check_disjoint(extent)?;
+        }
+    }
+    Ok(RoutedMatvecArgs {
+        operator: DECODE_OPERATOR_ROUTED_MATVEC,
+        n_shires,
+        product,
+        routing: buffers.routing,
+        matrix_stride: weights.stride,
+        matrix_rows: weights.rows,
+        matrix_columns: weights.columns,
+        matrices: weights.count,
+        reserved: 0,
+    })
+}
+
+/// The selection that [`DECODE_OPERATOR_ROUTE`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterShape {
+    /// Experts of the mixture.
+    pub experts: u32,
+    /// Experts selected for a token.
+    pub used: u32,
+    /// Whether the logit of the gate of a shared expert follows those of the
+    /// experts; its sigmoid is the scale of slot `used` of the record.
+    pub shared_gate: bool,
+}
+
+impl RouterShape {
+    /// Logits read, one for each expert and one for the shared gate.
+    pub const fn logits(&self) -> u32 {
+        self.experts.saturating_add(self.shared_gate as u32)
+    }
+
+    /// Scales written: the experts selected and the shared expert.
+    pub const fn slots(&self) -> u32 {
+        self.used.saturating_add(self.shared_gate as u32)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.used == 0 || self.used > self.experts || self.slots() > ROUTING_SLOTS as u32 {
+            return Err(limit(format!(
+                "{} experts used of {}; at least one and, with a shared expert, at most \
+                 {ROUTING_SLOTS} are admitted",
+                self.used, self.experts
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Arguments of [`DECODE_OPERATOR_ROUTE`]: the routing record of the logits.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` selects no
+/// expert, more than it has or more than [`ROUTING_SLOTS`] with the shared
+/// one, a buffer is zero, unaligned or overflows, or the two overlap.
+pub fn route_args(
+    n_shires: u32,
+    shape: &RouterShape,
+    logits: u64,
+    routing: u64,
+) -> Result<RouteArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    let logits_extent = Extent::new("logits", logits, u64::from(shape.logits()) * 4).check()?;
+    Extent::new("routing", routing, ROUTING_BYTES)
+        .check()?
+        .check_disjoint(logits_extent)?;
+    Ok(RouteArgs {
+        operator: DECODE_OPERATOR_ROUTE,
+        n_shires,
+        logits,
+        routing,
+        experts: shape.experts,
+        used: shape.used,
+        shared_gate: u32::from(shape.shared_gate),
+        reserved: 0,
+    })
+}
+
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`] for one vector of `length`
 /// elements: [`rms_norm_vectors_args`] with `vectors = 1`.
 ///
@@ -1562,6 +1848,54 @@ pub fn swiglu_args(n_shires: u32, gate_up: u64, output: u64, length: u32) -> Res
         output,
         length,
         reserved: 0,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_SCALED_SWIGLU`] over `vectors` vectors of
+/// `length` outputs, the scale of each an f32 at `scales`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `vectors` is zero, the elements
+/// exceed `u32`, a buffer is zero, unaligned (`scales` to 4 bytes, the others
+/// to 64) or overflows, or `output` overlaps `gate_up` or a cache line of the
+/// scales.
+pub fn scaled_swiglu_args(
+    n_shires: u32,
+    gate_up: u64,
+    output: u64,
+    scales: u64,
+    length: u32,
+    vectors: u32,
+) -> Result<ScaledSwigluArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("length", length)?;
+    if vectors == 0 || length.checked_mul(vectors).is_none() {
+        return Err(limit(format!(
+            "{vectors} vectors of {length} elements must be nonzero and within u32"
+        )));
+    }
+    if !scales.is_multiple_of(4) {
+        return Err(limit(format!(
+            "scales at {scales:#x} must be 4-byte aligned"
+        )));
+    }
+    let output_bytes = u64::from(length) * u64::from(vectors) * 4;
+    let gate_up_extent = Extent::new("gate_up", gate_up, 2 * output_bytes).check()?;
+    let output_extent = Extent::new("output", output, output_bytes).check()?;
+    let line_offset = scales % CACHE_LINE as u64;
+    let scales_bytes = (line_offset + u64::from(vectors) * 4).next_multiple_of(CACHE_LINE as u64);
+    let scales_extent = Extent::new("scales", scales - line_offset, scales_bytes).check()?;
+    output_extent.check_disjoint(gate_up_extent)?;
+    output_extent.check_disjoint(scales_extent)?;
+    Ok(ScaledSwigluArgs {
+        operator: DECODE_OPERATOR_SCALED_SWIGLU,
+        n_shires,
+        gate_up,
+        output,
+        scales,
+        length,
+        vectors,
     })
 }
 
@@ -2221,6 +2555,9 @@ const fn phase_epoch_offset(operator: u32) -> Option<usize> {
         | DECODE_OPERATOR_MATVEC_Q8_0
         | DECODE_OPERATOR_MATVEC_Q4_K
         | DECODE_OPERATOR_MATVEC_Q6_K => Some(offset_of!(MatvecArgs, epoch)),
+        DECODE_OPERATOR_ROUTED_MATVEC => {
+            Some(offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch))
+        }
         DECODE_OPERATOR_ATTENTION => Some(offset_of!(DecodeAttentionArgs, epoch)),
         _ => None,
     }
@@ -2283,6 +2620,9 @@ pub enum DecodeOperator {
     ShortConvolution,
     DeltaRule,
     Gate,
+    Route,
+    RoutedMatvec,
+    ScaledSwiglu,
 }
 
 impl DecodeOperator {
@@ -2304,6 +2644,9 @@ impl DecodeOperator {
         DecodeOperator::ShortConvolution,
         DecodeOperator::DeltaRule,
         DecodeOperator::Gate,
+        DecodeOperator::Route,
+        DecodeOperator::RoutedMatvec,
+        DecodeOperator::ScaledSwiglu,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -2325,6 +2668,9 @@ impl DecodeOperator {
             DecodeOperator::ShortConvolution => DECODE_OPERATOR_SHORT_CONVOLUTION,
             DecodeOperator::DeltaRule => DECODE_OPERATOR_DELTA_RULE,
             DecodeOperator::Gate => DECODE_OPERATOR_GATE,
+            DecodeOperator::Route => DECODE_OPERATOR_ROUTE,
+            DecodeOperator::RoutedMatvec => DECODE_OPERATOR_ROUTED_MATVEC,
+            DecodeOperator::ScaledSwiglu => DECODE_OPERATOR_SCALED_SWIGLU,
         }
     }
 
@@ -2347,6 +2693,9 @@ impl DecodeOperator {
             DecodeOperator::ShortConvolution => "SHORT_CONVOLUTION",
             DecodeOperator::DeltaRule => "DELTA_RULE",
             DecodeOperator::Gate => "GATE",
+            DecodeOperator::Route => "ROUTE",
+            DecodeOperator::RoutedMatvec => "ROUTED_MATVEC",
+            DecodeOperator::ScaledSwiglu => "SCALED_SWIGLU",
         }
     }
 
@@ -2749,6 +3098,52 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         split_matvec_args(args, split)
     }
 
+    /// The whole row groups and the columns of each split of the product by
+    /// the composite of `slots` matrices of `weights`: those of the policy of
+    /// a product of the composite's shape
+    /// ([`matvec_split_policy_of`](Self::matvec_split_policy_of)), except
+    /// that a sum of several matrices leaves no row group whole and has the
+    /// widest splits, no wider than the policy's, that divide the columns of
+    /// one matrix.
+    ///
+    /// # Errors
+    /// As [`RoutedCombination::composite`].
+    pub fn routed_matvec_split(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+    ) -> Result<(u32, u32)> {
+        let MatrixShape { format, rows, cols } = combination.composite(weights, slots)?;
+        let split =
+            self.matvec_split_policy_of(rows, cols)
+                .split(format, rows, cols, self.n_shires);
+        Ok(routed_split(weights, slots, combination, split))
+    }
+
+    /// The arguments of a routed product, split as
+    /// [`routed_matvec_split`](Self::routed_matvec_split) gives, with a fresh
+    /// epoch and the launcher's prefetch lead.
+    fn routed_product_args(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<RoutedMatvecArgs> {
+        let (whole_groups, columns) = self.routed_matvec_split(weights, slots, combination)?;
+        let split = MatvecSplit {
+            whole_groups,
+            columns,
+            epoch: next_launch_epoch(),
+            workspace: self.matvec_workspace,
+        };
+        let mut args =
+            routed_matvec_args(self.n_shires, weights, slots, combination, buffers, split)?;
+        args.product.prefetch_lead_bytes = self.matvec_prefetch_lead_bytes.get();
+        Ok(args)
+    }
+
     /// An empty program of operators on the launcher's shires.
     pub fn program(&self) -> DecodeProgram<'_, 'a, Tr> {
         DecodeProgram {
@@ -2974,6 +3369,52 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             DecodeOperator::Swiglu,
             &swiglu_args(self.n_shires, gate_up, output, length)?,
         )
+    }
+
+    /// [`DECODE_OPERATOR_ROUTE`]; see [`route_args`].
+    ///
+    /// # Errors
+    /// As [`route_args`]; launch and transport errors.
+    pub fn route(&self, shape: &RouterShape, logits: u64, routing: u64) -> Result<LaunchResult> {
+        self.launch(
+            DecodeOperator::Route,
+            &route_args(self.n_shires, shape, logits, routing)?,
+        )
+    }
+
+    /// [`DECODE_OPERATOR_ROUTED_MATVEC`], split as
+    /// [`routed_matvec_split`](Self::routed_matvec_split) gives; see
+    /// [`routed_matvec_args`].
+    ///
+    /// # Errors
+    /// As [`routed_matvec_args`]; launch and transport errors, including the
+    /// failure of an index beyond the array and a kernel timeout waiting for
+    /// a partial sum.
+    pub fn routed_matvec(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<LaunchResult> {
+        let args = self.routed_product_args(weights, slots, combination, buffers)?;
+        self.launch(DecodeOperator::RoutedMatvec, &args)
+    }
+
+    /// [`DECODE_OPERATOR_SCALED_SWIGLU`]; see [`scaled_swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`scaled_swiglu_args`]; launch and transport errors.
+    pub fn scaled_swiglu(
+        &self,
+        gate_up: u64,
+        output: u64,
+        scales: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<LaunchResult> {
+        let args = scaled_swiglu_args(self.n_shires, gate_up, output, scales, length, vectors)?;
+        self.launch(DecodeOperator::ScaledSwiglu, &args)
     }
 
     /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
@@ -3404,6 +3845,52 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::Swiglu, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_ROUTE`]; see [`route_args`].
+    ///
+    /// # Errors
+    /// As [`route_args`]; [`Error::Limit`] when the program is full.
+    pub fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
+        let args = route_args(self.launcher.n_shires, shape, logits, routing)?;
+        self.push(DecodeOperator::Route, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_ROUTED_MATVEC`]; see
+    /// [`DecodeLauncher::routed_matvec`]. The phase's entry in
+    /// [`matrices`](Self::matrices) is the composite.
+    ///
+    /// # Errors
+    /// As [`routed_matvec_args`]; [`Error::Limit`] when the program is full.
+    pub fn routed_matvec(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<()> {
+        let args = self
+            .launcher
+            .routed_product_args(weights, slots, combination, buffers)?;
+        let composite = combination.composite(weights, slots)?;
+        self.push(DecodeOperator::RoutedMatvec, &args, Some(composite))
+    }
+
+    /// Appends [`DECODE_OPERATOR_SCALED_SWIGLU`]; see [`scaled_swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`scaled_swiglu_args`]; [`Error::Limit`] when the program is full.
+    pub fn scaled_swiglu(
+        &mut self,
+        gate_up: u64,
+        output: u64,
+        scales: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        let n_shires = self.launcher.n_shires;
+        let args = scaled_swiglu_args(n_shires, gate_up, output, scales, length, vectors)?;
+        self.push(DecodeOperator::ScaledSwiglu, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -3535,6 +4022,25 @@ pub(crate) trait OperatorQueue {
 
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()>;
 
+    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()>;
+
+    fn routed_matvec(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<()>;
+
+    fn scaled_swiglu(
+        &mut self,
+        gate_up: u64,
+        output: u64,
+        scales: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()>;
+
     fn attention(
         &mut self,
         shape: &HeadShape,
@@ -3610,6 +4116,31 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
 
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
         DecodeLauncher::swiglu(*self, gate_up, output, length).map(drop)
+    }
+
+    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
+        DecodeLauncher::route(*self, shape, logits, routing).map(drop)
+    }
+
+    fn routed_matvec(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<()> {
+        DecodeLauncher::routed_matvec(*self, weights, slots, combination, buffers).map(drop)
+    }
+
+    fn scaled_swiglu(
+        &mut self,
+        gate_up: u64,
+        output: u64,
+        scales: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        DecodeLauncher::scaled_swiglu(*self, gate_up, output, scales, length, vectors).map(drop)
     }
 
     fn attention(
@@ -3694,6 +4225,31 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
 
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
         DecodeProgram::swiglu(self, gate_up, output, length)
+    }
+
+    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
+        DecodeProgram::route(self, shape, logits, routing)
+    }
+
+    fn routed_matvec(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatvecBuffers,
+    ) -> Result<()> {
+        DecodeProgram::routed_matvec(self, weights, slots, combination, buffers)
+    }
+
+    fn scaled_swiglu(
+        &mut self,
+        gate_up: u64,
+        output: u64,
+        scales: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        DecodeProgram::scaled_swiglu(self, gate_up, output, scales, length, vectors)
     }
 
     fn attention(
@@ -3825,6 +4381,17 @@ mod tests {
             phases.push(slot(&MatvecArgs { operator, ..matvec }));
         }
         phases.push(slot(&swiglu_args(1, BASE, BASE, 64).unwrap()));
+        phases.push(slot(&RoutedMatvecArgs {
+            operator: DECODE_OPERATOR_ROUTED_MATVEC,
+            n_shires: 1,
+            product: matvec,
+            routing: BASE,
+            matrix_stride: 64,
+            matrix_rows: 16,
+            matrix_columns: 256,
+            matrices: 2,
+            reserved: 0,
+        }));
         let header = ProgramArgs {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 1,
@@ -3842,10 +4409,10 @@ mod tests {
                 let mut sent = bytes[start..start + PROGRAM_PHASE_BYTES].to_vec();
                 // The unsplit attention (1) and the SwiGLU (6) are unchanged.
                 if index != 1 && index != 6 {
-                    let offset = if index == 0 {
-                        offset_of!(DecodeAttentionArgs, epoch)
-                    } else {
-                        offset_of!(MatvecArgs, epoch)
+                    let offset = match index {
+                        0 => offset_of!(DecodeAttentionArgs, epoch),
+                        7 => offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch),
+                        _ => offset_of!(MatvecArgs, epoch),
                     };
                     let epoch = u32::from_ne_bytes(sent[offset..offset + 4].try_into().unwrap());
                     assert_ne!(epoch, 0);
@@ -3856,7 +4423,165 @@ mod tests {
                 assert_eq!(sent, phase, "phase {index}");
             }
         }
-        assert_eq!(epochs.len(), 1 + 2 * 5);
+        assert_eq!(epochs.len(), 1 + 2 * 6);
+    }
+
+    /// The down projections of the experts of Qwen3.6 and a split of their
+    /// sum in a workspace after them.
+    fn expert_down() -> (MatrixArray, RoutedMatvecBuffers, MatvecSplit) {
+        let weights = MatrixArray::new(DeviceMatrix::q4_k(BASE), 2048, 512, 256);
+        let buffers = RoutedMatvecBuffers {
+            routing: BASE + weights.bytes(),
+            input: BASE + weights.bytes() + 0x1000,
+            addend: None,
+            output: BASE + weights.bytes() + 0x1_0000,
+        };
+        let split = MatvecSplit {
+            whole_groups: 0,
+            columns: 512,
+            epoch: 1,
+            workspace: DeviceRegion {
+                addr: BASE + weights.bytes() + 0x10_0000,
+                size: matvec_split_workspace_capacity(32),
+            },
+        };
+        (weights, buffers, split)
+    }
+
+    #[test]
+    fn routed_products_compose_matrices_of_an_array() {
+        let (down, buffers, split) = expert_down();
+        assert_eq!(down.stride, 2048 * 512 / 16 * 9);
+        let sum = RoutedCombination::Sum;
+        let args = routed_matvec_args(32, &down, 8, sum, &buffers, split).unwrap();
+        assert_eq!((args.product.rows, args.product.cols), (2048, 4096));
+        assert_eq!((args.product.split_columns, args.matrices), (512, 256));
+        assert_eq!(args.product.operator, DECODE_OPERATOR_MATVEC_Q4_K);
+
+        let mut gate_up = MatrixArray::new(DeviceMatrix::q4_k(BASE), 1024, 2048, 256);
+        gate_up.matrix.address -= gate_up.bytes();
+        let unsplit = MatvecSplit {
+            columns: 2048,
+            ..split
+        };
+        let concatenate = RoutedCombination::Concatenate;
+        let args = routed_matvec_args(32, &gate_up, 8, concatenate, &buffers, unsplit).unwrap();
+        assert_eq!((args.product.rows, args.product.cols), (8192, 2048));
+        assert_eq!((args.product.epoch, args.product.workspace), (0, 0));
+
+        // The last matrix of the array may be selected: neither the output,
+        // the record nor the workspace may overlap it.
+        let last = BASE + down.bytes() - 64;
+        let overlapping = RoutedMatvecBuffers {
+            output: last & !0x3FFF,
+            ..buffers
+        };
+        assert!(is_limit(routed_matvec_args(
+            32,
+            &down,
+            8,
+            sum,
+            &overlapping,
+            split
+        )));
+        let record_in_output = RoutedMatvecBuffers {
+            routing: buffers.output + 64,
+            ..buffers
+        };
+        assert!(is_limit(routed_matvec_args(
+            32,
+            &down,
+            8,
+            sum,
+            &record_in_output,
+            split
+        )));
+        let mut workspace_in_array = split;
+        workspace_in_array.workspace.addr = last;
+        assert!(is_limit(routed_matvec_args(
+            32,
+            &down,
+            8,
+            sum,
+            &buffers,
+            workspace_in_array
+        )));
+        for slots in [0, 17, 257] {
+            assert!(is_limit(routed_matvec_args(
+                32, &down, slots, sum, &buffers, split
+            )));
+        }
+        for stride in [down.stride - 64, down.stride + 32] {
+            let weights = MatrixArray { stride, ..down };
+            assert!(is_limit(routed_matvec_args(
+                32, &weights, 8, sum, &buffers, split
+            )));
+        }
+        // A split that would span two matrices, and whole row groups.
+        for (whole_groups, columns) in [(0, 1024), (0, 4096), (1, 512)] {
+            let split = MatvecSplit {
+                whole_groups,
+                columns,
+                ..split
+            };
+            assert!(is_limit(routed_matvec_args(
+                32, &down, 8, sum, &buffers, split
+            )));
+        }
+    }
+
+    #[test]
+    fn routed_sums_split_within_a_matrix() {
+        let (down, ..) = expert_down();
+        let sum = RoutedCombination::Sum;
+        assert_eq!(routed_split(&down, 8, sum, (3, 4096)), (0, 512));
+        assert_eq!(routed_split(&down, 8, sum, (0, 256)), (0, 256));
+        assert_eq!(routed_split(&down, 1, sum, (3, 512)), (3, 512));
+        let concatenate = RoutedCombination::Concatenate;
+        assert_eq!(routed_split(&down, 8, concatenate, (3, 512)), (3, 512));
+        // 1536 columns admit splits of 768, not of 1024.
+        let wide = MatrixArray::new(DeviceMatrix::q4_k(BASE), 2048, 1536, 256);
+        assert_eq!(routed_split(&wide, 8, sum, (0, 1024)), (0, 768));
+        // The policy for the composite of Qwen3.6: one split per expert.
+        let split = MatvecSplitPolicy::Auto.split(MatrixFormat::Q4_K, 2048, 4096, 32);
+        assert_eq!(routed_split(&down, 8, sum, split), (0, 512));
+    }
+
+    #[test]
+    fn route_selects_within_the_record() {
+        let shape = RouterShape {
+            experts: 256,
+            used: 8,
+            shared_gate: true,
+        };
+        let args = route_args(32, &shape, BASE, BASE + 0x1000).unwrap();
+        assert_eq!((args.experts, args.used, args.shared_gate), (256, 8, 1));
+        // The shared gate is element 256, in the seventeenth line.
+        assert!(is_limit(route_args(32, &shape, BASE, BASE + 1024)));
+        assert!(route_args(32, &shape, BASE, BASE + 1088).is_ok());
+        for (experts, used) in [(256, 0), (4, 5), (256, 16)] {
+            let shape = RouterShape {
+                experts,
+                used,
+                ..shape
+            };
+            assert!(is_limit(route_args(32, &shape, BASE, BASE + 0x1000)));
+        }
+    }
+
+    #[test]
+    fn scaled_swiglu_output_is_disjoint_from_the_lines_of_its_scales() {
+        let (output, scales) = (BASE + 0x1_0000, BASE + 0x2_0040);
+        let build = |output, scales| scaled_swiglu_args(32, BASE, output, scales, 512, 9);
+        assert!(build(output, scales).is_ok());
+        assert!(build(output, scales + 32).is_ok());
+        assert!(is_limit(build(output, scales + 2)));
+        assert!(is_limit(build(BASE, scales)));
+        assert!(is_limit(build(output, output + 9 * 512 * 4 - 4)));
+        assert!(is_limit(build(scales - 4 + 64, scales + 32)));
+        assert!(is_limit(scaled_swiglu_args(
+            32, BASE, output, scales, 512, 0
+        )));
     }
 
     #[test]
