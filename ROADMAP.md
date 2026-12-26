@@ -144,8 +144,9 @@ The three operators passed the `decode` example on aifoundry3 on 2026-12-26
 mixture on hardware; et-llama will be its first use. The run showed that the
 split policy left the gate and up product of the experts, of exactly 512 row
 groups, unsplit (177 k to 183 k cycles, against 141 k in two splits). The
-policy now splits it, which awaits a run. Selection among 256 experts, by one
-worker, costs about 28 k cycles more than among 15.
+policy now splits it (ce5c558, run the same day): 141 k to 151 k cycles
+against 175 k unsplit, and 342 k for the mixture. Selection among 256 experts,
+by one worker, costs about 27 k cycles more than among 15.
 
 - [x] Router: softmax over the experts, selection of the largest 8 and
       renormalisation, on the device.
