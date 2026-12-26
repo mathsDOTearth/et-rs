@@ -138,8 +138,8 @@ its fixed pause replaced by the growing one.
 
 ### 0.11.0: mixture of experts (milestone 6, Qwen3.6-35B-A3B)
 
-Complete but for publication: the `decode` example passes on hardware, and
-et-llama agrees with its host reference on Qwen3.6-35B-A3B Q4_K_M
+Published 2026-12-26 (tag et-llm-v0.11.0). The `decode` example passes on
+hardware, and et-llama agrees with its host reference on Qwen3.6-35B-A3B Q4_K_M
 (2026-12-26), with logits within 2.4e-5 over 45 positions, and generates 17.4
 tokens/s.
 
