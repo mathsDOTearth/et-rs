@@ -8,10 +8,17 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The operators of mixtures of experts (Qwen3.6-35B-A3B). They require the
-`decode-rs` of this version; the arguments of the existing operators are
-unchanged. Source changes are required where a `DecoderShape` or
-`DecoderActivations` is written.
+## [0.11.0] - 2026-12-26
+
+Version 0.11.0, requiring the SDK crates at 0.7.0: the operators of mixtures
+of experts (Qwen3.6-35B-A3B). They require the `decode-rs` of this version; the
+arguments of the existing operators are unchanged. Source changes are required
+where a `DecoderShape` or `DecoderActivations` is written.
+
+On aifoundry3 (32 shires) the `decode` example passes, and et-llama evaluates
+Qwen3.6-35B-A3B Q4_K_M in agreement with its host reference: the logits differ
+by at most 2.4e-5 over 45 positions with an f32 key/value cache. It generates
+17.4 tokens/s with an f16 cache.
 
 ### Added
 
@@ -1062,7 +1069,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.10.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.11.0...HEAD
+[0.11.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.10.0...et-llm-v0.11.0
 [0.10.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...et-llm-v0.10.0
 [0.9.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...et-llm-v0.9.0
 [0.8.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.7.0...et-llm-v0.8.0

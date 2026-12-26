@@ -1,17 +1,18 @@
 # Roadmap
 
 This document records the plan for the two groups of crates in this
-repository as of 2026-12-24: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
+repository as of 2026-12-26: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
-0.10.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
+0.11.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
 
 The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1. The models,
 their file formats and the order of work are in the
 [roadmap of et-llama-rs](https://github.com/mathsDOTearth/et-llama-rs/blob/main/ROADMAP.md);
 its milestones are cited below. Most of the kernel work falls to the et-llm
-crates. The SDK needs no new feature for it, but the corrections of 0.7.1
-should precede the uploads of about 20 GB that milestone 6 requires.
+crates. The SDK needs no new feature for it: the uploads of 20.2 GB that
+milestone 6 requires complete with 0.7.0. The corrections of 0.7.1 remain
+desirable.
 
 ## Dependencies between the crates
 
@@ -125,7 +126,7 @@ its fixed pause replaced by the growing one.
 
 - [x] A layer description whose parts differ in kind: the token mixer
       (attention or Gated DeltaNet, `TokenMixer`) now, and the feed-forward
-      network (`FeedForward`, dense at present, routed in 0.11.0). Both enums
+      network (`FeedForward`, dense in this release, routed in 0.11.0). Both enums
       are open to further variants. The residual stream of 0.12.0 belongs to
       the whole model rather than to a layer, and will need a further change
       of `DecoderShape`.
@@ -137,16 +138,24 @@ its fixed pause replaced by the growing one.
 
 ### 0.11.0: mixture of experts (milestone 6, Qwen3.6-35B-A3B)
 
+Complete but for publication: the `decode` example passes on hardware, and
+et-llama agrees with its host reference on Qwen3.6-35B-A3B Q4_K_M
+(2026-12-26), with logits within 2.4e-5 over 45 positions, and generates 17.4
+tokens/s.
+
 The three operators passed the `decode` example on aifoundry3 on 2026-12-26
 (9f87a2f), separately and as one program with the dimensions of Qwen3.6 (8 of
 16 experts and the shared one): 371 k cycles for one mixture, of which about
-40 k are the launch. `Decoder` issues the same operators but has not yet run a
-mixture on hardware; et-llama will be its first use. The run showed that the
-split policy left the gate and up product of the experts, of exactly 512 row
+40 k are the launch. The run showed that the split policy left the gate and up product of the experts, of exactly 512 row
 groups, unsplit (177 k to 183 k cycles, against 141 k in two splits). The
 policy now splits it (ce5c558, run the same day): 141 k to 151 k cycles
 against 175 k unsplit, and 342 k for the mixture. Selection among 256 experts,
 by one worker, costs about 27 k cycles more than among 15.
+
+In Qwen3.6 the routed products take 23% of the phase cycles, at 51 to 65 bytes
+per cycle, and the router, selection and combination a further 8%. The largest
+item is the input projection of the Gated DeltaNet layers (24%, 80 bytes per
+cycle).
 
 - [x] Router: softmax over the experts, selection of the largest 8 and
       renormalisation, on the device.
