@@ -166,7 +166,9 @@
 //! matrix for each value head ([`DeltaRuleArgs`]), whose layout is that of
 //! [`delta_rule_state_index`]. Neither is read at position 0, so that a new
 //! sequence begins without a reset. Unlike a key/value cache, the state of
-//! an earlier position cannot be recovered from that of a later one.
+//! an earlier position cannot be recovered from that of a later one. The
+//! injection of an n-gram embedding keeps a ring of the same kind
+//! ([`NgramInjectArgs`]).
 //!
 //! # Coherence
 //!
@@ -250,8 +252,15 @@ pub const DECODE_OPERATOR_SCALED_SILU: u32 = 20;
 /// Sum of the streams of a residual, each element weighted by the sigmoid
 /// of its gate ([`StreamSumArgs`]).
 pub const DECODE_OPERATOR_STREAM_SUM: u32 = 21;
+/// Gate of an n-gram embedding for each stream of a residual, and the
+/// normalised gated value that the convolution of its injection reads
+/// ([`NgramGateArgs`]).
+pub const DECODE_OPERATOR_NGRAM_GATE: u32 = 22;
+/// Addition of a gated n-gram embedding, and of its dilated causal
+/// convolution, to every stream of a residual ([`NgramInjectArgs`]).
+pub const DECODE_OPERATOR_NGRAM_INJECT: u32 = 23;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 22;
+pub const DECODE_OPERATORS: u32 = 24;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -539,8 +548,9 @@ unsafe impl DeviceArgs for RmsNormArgs {}
 const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
 
 /// FLB counter of each shire at which the Minions of a cooperative
-/// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]) or of a
-/// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]) meet. The last to arrive
+/// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]), of a
+/// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]) or of a
+/// [`DECODE_OPERATOR_NGRAM_GATE`] ([`NgramGateArgs`]) meet. The last to arrive
 /// sends one credit to FCC [`BARRIER_FCC_RELEASE`] of every Minion of its
 /// shire, and each waits for that credit. The credit cannot be confused
 /// with a release of the device-wide barrier: that release follows the
@@ -553,15 +563,15 @@ const _: () = assert!(
         && RMS_NORM_FLB_SHIRE != BARRIER_FLB_COLLECTORS
 );
 
-/// Bytes of the workspace of a cooperative [`DECODE_OPERATOR_RMS_NORM`], or
-/// of a [`DECODE_OPERATOR_STREAM_NORM`], on `n_shires` shires: one line per Minion.
+/// Bytes of the workspace of a cooperative [`DECODE_OPERATOR_RMS_NORM`], of a
+/// [`DECODE_OPERATOR_STREAM_NORM`] or of a [`DECODE_OPERATOR_NGRAM_GATE`], on
+/// `n_shires` shires: one line per Minion.
 pub const fn rms_norm_workspace_bytes(n_shires: u32) -> u64 {
     n_shires as u64 * MINIONS_PER_SHIRE as u64 * 64
 }
 
-/// Byte offset, within the workspace of a cooperative
-/// [`DECODE_OPERATOR_RMS_NORM`] or of a [`DECODE_OPERATOR_STREAM_NORM`], of the line of partial sums of Minion
-/// `minion` of shire `shire`.
+/// Byte offset, within the workspace of [`rms_norm_workspace_bytes`], of the
+/// line of partial sums of Minion `minion` of shire `shire`.
 pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
     (shire as u64 * MINIONS_PER_SHIRE as u64 + minion as u64) * 64
 }
@@ -1136,6 +1146,141 @@ pub struct StreamSumArgs {
 // SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.
 unsafe impl DeviceArgs for StreamSumArgs {}
 const _: () = assert!(core::mem::size_of::<StreamSumArgs>() == 48);
+
+/// Arguments of [`DECODE_OPERATOR_NGRAM_GATE`]: for each stream `s` of a
+/// residual, with `K_s` and `v` the projections of an n-gram embedding to
+/// the key of the stream and to the value common to all streams, and `q_s`
+/// the stream normalised with the weights of the queries,
+///
+/// ```text
+/// k_s      = key_norm_s K_s / sqrt(sum K_s^2 / length + epsilon)
+/// score_s  = score_scale (k_s . q_s)
+/// g_s      = sigmoid(sign(score_s) sqrt(max(|score_s|, 1e-6)))
+/// output_s = convolution_norm_s (g_s v) / sqrt(sum (g_s v)^2 / length + epsilon)
+/// ```
+///
+/// and `g_s` one half when the score is zero. `score_scale` is conventionally
+/// `1 / sqrt(length)`.
+///
+/// The gate `g_s` is stored in each of the first eight elements of line `s`
+/// of `gates`, and the output is the row of the current token in the ring of
+/// [`NgramInjectArgs`].
+///
+/// Stream `s` is evaluated by the 32 Minions of shire `s % n_shires`, which
+/// divide its lines as in [`StreamNormArgs`]. Minion `m` sums `K_s^2`,
+/// `(key_norm_s K_s) q_s` and `v^2` over its lines, and stores the three sums
+/// as the first three f32 of its line of the workspace, whose other elements
+/// are zero.
+/// After the shire-local barrier of [`RMS_NORM_FLB_SHIRE`] every Minion forms
+/// the gate and writes the same lines of the output; Minion 0 writes the gate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramGateArgs {
+    /// [`DECODE_OPERATOR_NGRAM_GATE`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the projections: the keys, `n_streams length` f32,
+    /// followed by the value, `length` f32.
+    pub projections: u64,
+    /// Device address of the normalised streams `q`, `n_streams length` f32.
+    pub queries: u64,
+    /// Device address of the weights of the normalisation of the keys,
+    /// `n_streams length` f32.
+    pub key_norm: u64,
+    /// Device address of the weights of the normalisation of the gated
+    /// value, `n_streams length` f32.
+    pub convolution_norm: u64,
+    /// Device address of the gates, `16 n_streams` f32.
+    pub gates: u64,
+    /// Device address of the output, `n_streams length` f32.
+    pub output: u64,
+    /// Device address of the workspace, at least
+    /// [`rms_norm_workspace_bytes`]`(n_shires)` bytes, line-aligned.
+    pub workspace: u64,
+    /// Elements of each stream; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Streams; nonzero.
+    pub n_streams: u32,
+    /// Bit pattern of the f32 `epsilon`.
+    pub epsilon_bits: u32,
+    /// Bit pattern of the f32 `1 / length`.
+    pub inverse_length_bits: u32,
+    /// Bit pattern of the f32 `score_scale`.
+    pub score_scale_bits: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, seven u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for NgramGateArgs {}
+const _: () = assert!(core::mem::size_of::<NgramGateArgs>() == 88);
+
+/// Byte offset, within [`NgramGateArgs::gates`], of the line that holds the
+/// gate of stream `stream`.
+pub const fn ngram_gate_offset(stream: u32) -> u64 {
+    stream as u64 * 64
+}
+
+/// Arguments of [`DECODE_OPERATOR_NGRAM_INJECT`]: for each element `c` of the
+/// `n_streams length` elements of a residual `x`, of stream `s` and of
+/// element `i` within it, and a token at position `t`,
+///
+/// ```text
+/// x[c] = x[c] + g_s v[i] + silu(sum_{j < K} weights[j, c] r_{t - (K - 1 - j) dilation}[c])
+/// ```
+///
+/// with `K = kernel_length`, `g_s` the gate of the stream ([`NgramGateArgs`]),
+/// `v` the value projection of the n-gram embedding, and `r_p` the output of
+/// [`DECODE_OPERATOR_NGRAM_GATE`] for the token at position `p`, zero for
+/// `p < 0`.
+///
+/// The outputs of the latest tokens form a ring of `ring_rows` rows of
+/// `n_streams length` f32, that of position `p` being row `p % ring_rows`
+/// ([`convolution_ring_row_offset`]). The rows of positions below zero are
+/// not read, so that the ring needs no initialisation at the start of a
+/// sequence.
+///
+/// The weights are `kernel_length` rows of `n_streams length` f32, row 0
+/// applying to the oldest token, as in [`ShortConvolutionArgs`].
+///
+/// Line `l` of the residual is updated by worker `l % (32 n_shires)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramInjectArgs {
+    /// [`DECODE_OPERATOR_NGRAM_INJECT`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the streams, `n_streams length` f32; updated in
+    /// place, and disjoint from every other buffer.
+    pub residual: u64,
+    /// Device address of the value `v`, `length` f32.
+    pub value: u64,
+    /// Device address of the gates, `16 n_streams` f32.
+    pub gates: u64,
+    /// Device address of the ring, `ring_rows n_streams length` f32.
+    pub ring: u64,
+    /// Device address of the weights, `kernel_length n_streams length` f32.
+    pub weights: u64,
+    /// Elements of each stream; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Streams; nonzero.
+    pub n_streams: u32,
+    /// Weights of each channel; nonzero.
+    pub kernel_length: u32,
+    /// Tokens between the positions to which consecutive weights apply;
+    /// nonzero.
+    pub dilation: u32,
+    /// Rows of the ring; at least `(kernel_length - 1) dilation + 1`.
+    pub ring_rows: u32,
+    /// Position of the token within its sequence.
+    pub position: u32,
+}
+
+// SAFETY: repr(C), two u32, five u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for NgramInjectArgs {}
+const _: () = assert!(core::mem::size_of::<NgramInjectArgs>() == 72);
 
 /// Key of the f32 bit pattern `bits` whose order as a signed integer is that
 /// of the f32 values: the two zeros are equal, and every NaN is above
@@ -1770,6 +1915,8 @@ const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() <= PROGRAM_PHASE_
 const _: () = assert!(core::mem::size_of::<StreamNormArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<StreamSumArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<NgramGateArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<NgramInjectArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -1803,6 +1950,8 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_STREAM_NORM
             | DECODE_OPERATOR_SCALED_SILU
             | DECODE_OPERATOR_STREAM_SUM
+            | DECODE_OPERATOR_NGRAM_GATE
+            | DECODE_OPERATOR_NGRAM_INJECT
     )
 }
 
@@ -1822,9 +1971,9 @@ pub const fn program_phase_record_offset(phase: u32) -> u64 {
 // Layouts
 // ---------------------------------------------------------------------------
 
-/// Byte offset, within the ring of [`ShortConvolutionArgs`], of the row that
-/// holds the projections of the token at `position`, for `ring_rows` rows of
-/// `stride` f32.
+/// Byte offset, within the ring of [`ShortConvolutionArgs`] or of
+/// [`NgramInjectArgs`], of the row that holds the elements of the token at
+/// `position`, for `ring_rows` rows of `stride` f32.
 pub const fn convolution_ring_row_offset(position: u32, ring_rows: u32, stride: u32) -> u64 {
     (position % ring_rows) as u64 * stride as u64 * 4
 }
@@ -2505,7 +2654,7 @@ mod tests {
         assert_eq!(
             allowed,
             [
-                0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
             ]
         );
         assert_eq!(

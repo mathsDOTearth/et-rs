@@ -8,8 +8,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The residual of several streams (hyper-connections) of Qwen 4. The operators
-require the `decode-rs` of this version; the arguments of the existing
+The residual of several streams (hyper-connections) and the injection of the
+n-gram embedding of Qwen 4. The operators require the `decode-rs` of this version; the arguments of the existing
 operators, and the programs of models with one residual stream, are
 unchanged.
 
@@ -26,13 +26,26 @@ unchanged.
 - `DecoderShape::streams` (`StreamShape`), `StreamMixer`, `ResidualInput` and
   `DecoderActivations::streams` (`StreamActivations`): decoders whose residual
   has several streams.
-- `decode` example: the three operators, matrix-vector products with the
-  shapes of the stream mixers of Qwen 4, and two of its mixers as one program.
+- `DECODE_OPERATOR_NGRAM_GATE` (`ngram_gate`): the gate of an n-gram embedding
+  for each stream, the sigmoid of the signed square root of the scaled product
+  of its normalised key and query, and the normalised gated value, which is
+  written to a ring of the latest tokens.
+- `DECODE_OPERATOR_NGRAM_INJECT` (`ngram_inject`): the addition of the gated
+  value, and of the SiLU of a dilated causal convolution over the ring, to the
+  streams. `NgramConvolution` gives the kernel, the dilation and the ring.
+- `DecoderShape::ngram` (`NgramShape`), `DecoderLayer::injection`
+  (`NgramInjection`) and `DecoderActivations::ngram` (`NgramActivations`):
+  layers that begin with the injection of an embedding, which the caller
+  writes to `NgramActivations::embedding` before each step.
+- `decode` example: the operators above, matrix-vector products with the
+  shapes of the stream mixers of Qwen 4, and two of its mixers and the
+  injection of its n-gram embedding as one program each.
 
 ### Changed
 
-- `DecoderShape` and `DecoderActivations` have the additional field
-  `streams`, `None` for a single stream.
+- `DecoderShape` and `DecoderActivations` have the additional fields
+  `streams`, `None` for a single stream, and `ngram`, and `DecoderLayer` the
+  additional field `injection`, both `None` without an n-gram embedding.
 - `DecoderLayer::mixer_norm` and `feed_forward_norm`, and
   `DecoderWeights::output_norm`, are replaced by `mixer_input`,
   `feed_forward_input` and `output_input` of type `ResidualInput`. For a

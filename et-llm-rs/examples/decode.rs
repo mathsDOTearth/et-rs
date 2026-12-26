@@ -102,6 +102,16 @@
 //!   35B-parameter model (4 streams of 2048, rank 256), and two of those
 //!   mixers as one program over several tokens, every stage checked as for
 //!   the mixture;
+//! - the gate of an n-gram embedding and the normalised gated value, with
+//!   scores of zero, whose gate must be exactly one half, and scores at which
+//!   the gate saturates at either end, for one stream on a shire and for
+//!   several;
+//! - the addition of the gated value and of its dilated convolution to the
+//!   streams, over sequences as for the short convolution, for several
+//!   kernels and dilations;
+//! - the injection of the n-gram embedding of that model as one program (the
+//!   normalisation of the streams with the addition of an output, a 10240 x
+//!   2048 Q8_0 product, the gate and the addition) over sequences as above;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -121,18 +131,19 @@ use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS,
     decode_attention_chunks, delta_rule_state_index, f16_matrix_bytes, key_cache_f16_index,
-    key_cache_index, matvec_splits, matvec_workspace_bytes, q8_0_matrix_bytes,
+    key_cache_index, matvec_splits, matvec_workspace_bytes, ngram_gate_offset, q8_0_matrix_bytes,
     value_cache_f16_index, value_cache_index,
 };
 use et_llm::decode::{
     AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, ConvolutionShape,
     DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix,
     GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixArray, MatrixFormat,
-    MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
-    RouterShape, StreamAddend, StreamNormBuffers, decode_attention_chunk_blocks, f16_bits_flushed,
-    f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
-    pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix,
-    q4_k_scale_min, q6_k_block_quant, q8_0_block_value, rope_table,
+    MatvecSplitPolicy, NgramConvolution, NgramGateBuffers, NgramInjectBuffers, RopeAppendBuffers,
+    RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape, StreamAddend,
+    StreamNormBuffers, decode_attention_chunk_blocks, f16_bits_flushed, f16_round,
+    f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel,
+    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min,
+    q6_k_block_quant, q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -1107,6 +1118,33 @@ fn main() -> Result<()> {
         }
     }
     outcomes.push(stream_program_case(&bench, 5)?);
+
+    for (length, streams) in [
+        (2048, 4),
+        (48, 4),
+        (2048, 2 * n_shires + 1),
+        (16, 3 * n_shires + 1),
+    ] {
+        outcomes.push(ngram_gate_case(&bench, length, streams)?);
+    }
+    // The kernel of the model; one on fewer lines than workers; another
+    // dilation; and a kernel of one weight, which reads no history.
+    for (length, streams, kernel_length, dilation, tokens) in [
+        (2048, 4, 4, 3, 23),
+        (16, 5, 4, 3, 23),
+        (48, 3, 3, 2, 12),
+        (48, 3, 1, 1, 3),
+    ] {
+        let convolution = NgramConvolution::new(kernel_length, dilation);
+        outcomes.push(ngram_inject_case(
+            &bench,
+            length,
+            streams,
+            convolution,
+            tokens,
+        )?);
+    }
+    outcomes.push(ngram_program_case(&bench, 12)?);
 
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);
@@ -3985,6 +4023,438 @@ fn stream_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
     Ok(check.report(&format!(
         "{tokens} tokens, median {median_cycles} cycles{}",
         bench.rates(weight_bytes, median_cycles)
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Injection of an n-gram embedding
+// ---------------------------------------------------------------------------
+
+/// The least magnitude of a score of which the gate takes the root.
+const SMALLEST_SCORE: f64 = 1e-6;
+
+/// Bound, in units of the roundoff, of the error of a score relative to the
+/// sum of the magnitudes of its products: at most `length / 512 + 1`
+/// roundings in each lane of a Minion on streams of 2048, those of the
+/// reductions over 16 lanes and 32 Minions, and those of the factors.
+const SCORE_ROUNDINGS: f64 = 64.0;
+
+/// The gate of an n-gram embedding for one stream, and its tolerance: the
+/// greatest change of the gate over the error of the score, and the error of
+/// the sigmoid. The gate of a score that is the sum of zeros is one half,
+/// without tolerance.
+fn ngram_gate_reference(key: &[f32], query: &[f32], key_norm: &[f32]) -> (f64, f64) {
+    let length = key.len() as f64;
+    let squares: f64 = key.iter().map(|&k| f64::from(k).powi(2)).sum();
+    let factor = 1.0 / (length * (squares / length + f64::from(STREAM_NORM_EPSILON))).sqrt();
+    let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+    for ((&key, &query), &weight) in key.iter().zip(query).zip(key_norm) {
+        let product = f64::from(key) * f64::from(weight) * f64::from(query);
+        sum += product;
+        magnitude += product.abs();
+    }
+    if magnitude == 0.0 {
+        return (0.5, 0.0);
+    }
+    let gate = |score: f64| sigmoid(score.abs().max(SMALLEST_SCORE).sqrt().copysign(score));
+    let score = sum * factor;
+    let score_error = RMS_NORM_RELATIVE_TOLERANCE * score.abs()
+        + SCORE_ROUNDINGS * F32_UNIT_ROUNDOFF * magnitude * factor;
+    let expected = gate(score);
+    let change = [score - score_error, score + score_error]
+        .map(|score| (gate(score) - expected).abs())
+        .into_iter()
+        .fold(0.0, f64::max);
+    (expected, change + SWIGLU_RELATIVE_TOLERANCE * expected)
+}
+
+/// Compares the gates, of which each fills the first eight elements of its
+/// line, and the normalised gated values with their references; the latter
+/// from the device's gates. `projections` holds the keys and then the value.
+fn check_ngram_gate(
+    check: &mut Check,
+    context: &str,
+    projections: &[f32],
+    queries: &[f32],
+    [key_norm, convolution_norm]: [&[f32]; 2],
+    gates: &[f32],
+    output: &[f32],
+) {
+    let (keys, value) = projections.split_at(queries.len());
+    let length = value.len();
+    let squares: f64 = value.iter().map(|&v| f64::from(v).powi(2)).sum();
+    let mean_square = squares / length as f64;
+    for (stream, key) in keys.chunks_exact(length).enumerate() {
+        let elements = stream * length..(stream + 1) * length;
+        let (expected, tolerance) =
+            ngram_gate_reference(key, &queries[elements.clone()], &key_norm[elements.clone()]);
+        let line = &gates[ngram_gate_offset(stream as u32) as usize / 4..][..8];
+        for (lane, &gate) in line.iter().enumerate() {
+            let what = || format!("{context}gate of stream {stream}, lane {lane}");
+            check.near(what, expected, gate, tolerance);
+        }
+        let gate = f64::from(line[0]);
+        let factor = gate / (gate * gate * mean_square + f64::from(STREAM_NORM_EPSILON)).sqrt();
+        let reference: Vec<(f64, f64)> = value
+            .iter()
+            .zip(&convolution_norm[elements.clone()])
+            .map(|(&value, &weight)| {
+                let expected = f64::from(value) * factor * f64::from(weight);
+                let tolerance = RMS_NORM_RELATIVE_TOLERANCE * expected.abs() + 1e-30;
+                (expected, tolerance)
+            })
+            .collect();
+        let context = format!("{context}gated value of stream {stream}, ");
+        check_rows(check, &context, &reference, &output[elements]);
+    }
+}
+
+/// The gate of an n-gram embedding for `n_streams` streams of `length`. The
+/// queries of stream 0 are zero; those of streams 1 and 2 are proportional to
+/// the weighted keys, with either sign, so that their gates saturate.
+fn ngram_gate_case(bench: &Bench, length: u32, n_streams: u32) -> Result<bool> {
+    let stream_length = length as usize;
+    let elements = stream_length * n_streams as usize;
+    let mut generator =
+        XorShift(0x5899_65CC_7537_4CC3 ^ u64::from(length) ^ (u64::from(n_streams) << 32));
+    let mut projections_host = random_streams(&mut generator, length, n_streams);
+    projections_host.extend(generator.vector(stream_length, 2.0));
+    let key_norm_host = generator.vector(elements, 1.5);
+    let convolution_norm_host = generator.vector(elements, 1.5);
+    let mut queries_host = generator.vector(elements, 1.5);
+    queries_host[..stream_length].fill(0.0);
+    let saturating = 2000.0 / (length as f32).sqrt();
+    for (stream, scale) in [(1, saturating), (2, -saturating)] {
+        for index in stream * stream_length..(stream + 1) * stream_length {
+            queries_host[index] = scale * projections_host[index] * key_norm_host[index];
+        }
+    }
+
+    let projections = bench.dev.upload(&projections_host)?;
+    let queries = bench.dev.upload(&queries_host)?;
+    let key_norm = bench.dev.upload(&key_norm_host)?;
+    let convolution_norm = bench.dev.upload(&convolution_norm_host)?;
+    let gates = bench.nan_buffer(ngram_gate_offset(n_streams) as usize / 4)?;
+    let output = bench.nan_buffer(elements)?;
+    let result = bench.launcher.ngram_gate(
+        &NgramGateBuffers {
+            projections: projections.addr(),
+            queries: queries.addr(),
+            key_norm: key_norm.addr(),
+            convolution_norm: convolution_norm.addr(),
+            gates: gates.addr(),
+            output: output.addr(),
+        },
+        length,
+        n_streams,
+        STREAM_NORM_EPSILON,
+    )?;
+    let mut check = Check::new(format!("ngram gate {n_streams} x {length}"));
+    check_ngram_gate(
+        &mut check,
+        "",
+        &projections_host,
+        &queries_host,
+        [&key_norm_host, &convolution_norm_host],
+        &bench.dev.download(&gates)?,
+        &bench.dev.download(&output)?,
+    );
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// Host reference of the dilated convolution of an injection, with the rows
+/// of the tokens of the current sequence.
+struct DilatedConvolutionReference {
+    convolution: NgramConvolution,
+    /// The weights by tap, as on the device.
+    weights: Vec<f32>,
+    history: Vec<Vec<f32>>,
+}
+
+impl DilatedConvolutionReference {
+    /// Appends `row` as that of the token at `position`, and returns `x_s +
+    /// (g_s v + silu(convolution))` for the streams `x_s`, given with their
+    /// tolerances, with the tolerance of each element.
+    fn step(
+        &mut self,
+        position: u32,
+        row: &[f32],
+        residual: &[(f64, f64)],
+        value: &[f32],
+        gates: &[f32],
+    ) -> Vec<(f64, f64)> {
+        /// Bound of the derivative of SiLU.
+        const SILU_SLOPE: f64 = 1.1;
+        self.history.truncate(position as usize);
+        self.history.push(row.to_vec());
+        let mut sums = vec![(0.0_f64, 0.0_f64); row.len()];
+        let taps = self.weights.chunks_exact(row.len()).rev();
+        let rows = self.history.iter().rev();
+        for (weights, row) in taps.zip(rows.step_by(self.convolution.dilation as usize)) {
+            for ((sum, magnitude), (&weight, &element)) in
+                sums.iter_mut().zip(weights.iter().zip(row))
+            {
+                let product = f64::from(weight) * f64::from(element);
+                *sum += product;
+                *magnitude += product.abs();
+            }
+        }
+        residual
+            .iter()
+            .zip(sums)
+            .enumerate()
+            .map(
+                |(index, (&(residual, residual_tolerance), (sum, magnitude)))| {
+                    let stream = (index / value.len()) as u32;
+                    let gate = gates[ngram_gate_offset(stream) as usize / 4];
+                    let gated = f64::from(gate) * f64::from(value[index % value.len()]);
+                    let activated = sum * sigmoid(sum);
+                    let terms = residual.abs() + gated.abs() + activated.abs();
+                    let tolerance = residual_tolerance
+                        + SILU_SLOPE * CONVOLUTION_RELATIVE_TOLERANCE * magnitude
+                        + SWIGLU_RELATIVE_TOLERANCE * activated.abs()
+                        + 4.0 * F32_UNIT_ROUNDOFF * terms;
+                    (residual + gated + activated, tolerance)
+                },
+            )
+            .collect()
+    }
+}
+
+/// The addition of a gated value and of its convolution to `n_streams`
+/// streams of `length`, over a sequence of `tokens` positions and the start
+/// of a second one. The ring initially holds NaN, so that a read of a row not
+/// yet written fails the check.
+fn ngram_inject_case(
+    bench: &Bench,
+    length: u32,
+    n_streams: u32,
+    convolution: NgramConvolution,
+    tokens: u32,
+) -> Result<bool> {
+    let NgramConvolution {
+        kernel_length,
+        dilation,
+        ring_rows,
+    } = convolution;
+    let channels = length * n_streams;
+    let elements = channels as usize;
+    let mut generator =
+        XorShift(0xE703_7ED1_A0B4_28DB ^ u64::from(channels) ^ (u64::from(kernel_length) << 32));
+    let file_weights = generator.vector(elements * kernel_length as usize, 1.0);
+    let packed = pack_convolution_kernel(&file_weights, kernel_length)?;
+    let ring = bench.nan_buffer(elements * ring_rows as usize)?;
+    let weights = bench.dev.upload(&packed)?;
+    let mut reference = DilatedConvolutionReference {
+        convolution,
+        weights: packed,
+        history: Vec::new(),
+    };
+
+    let mut check = Check::new(format!(
+        "ngram inject {n_streams} x {length}, kernel {kernel_length}, dilation {dilation}"
+    ));
+    let mut cycles = Vec::new();
+    for position in restarted_positions(tokens) {
+        let row = generator.vector(elements, 2.0);
+        bench.dev.upload_slice(
+            &row,
+            ring.addr() + convolution.row_offset(position, channels),
+        )?;
+        let residual_host = random_streams(&mut generator, length, n_streams);
+        let value_host = generator.vector(length as usize, 2.0);
+        // One gate in the eight elements of a vector register; the kernel
+        // reads no others.
+        let gates_host: Vec<f32> = (0..n_streams)
+            .flat_map(|_| {
+                let mut line = [f32::NAN; 16];
+                line[..8].fill(generator.uniform().abs());
+                line
+            })
+            .collect();
+        let residual = bench.dev.upload(&residual_host)?;
+        let value = bench.dev.upload(&value_host)?;
+        let gates = bench.dev.upload(&gates_host)?;
+        let result = bench.launcher.ngram_inject(
+            &NgramInjectBuffers {
+                residual: residual.addr(),
+                value: value.addr(),
+                gates: gates.addr(),
+                ring: ring.addr(),
+                weights: weights.addr(),
+            },
+            length,
+            n_streams,
+            &convolution,
+            position,
+        )?;
+        cycles.push(result.timing.execute_dur);
+        let exact: Vec<(f64, f64)> = residual_host.iter().map(|&x| (f64::from(x), 0.0)).collect();
+        let expected = reference.step(position, &row, &exact, &value_host, &gates_host);
+        let device = bench.dev.download(&residual)?;
+        let context = format!("position {position}, ");
+        check_rows(&mut check, &context, &expected, &device);
+    }
+    let runs = cycles.len();
+    Ok(check.report(&format!(
+        "{runs} tokens, median {} cycles",
+        median(&mut cycles)
+    )))
+}
+
+/// The injection of the n-gram embedding of a 35B-parameter model (2048
+/// elements into 4 streams of 2048, a convolution of 4 weights at dilation 3)
+/// as one program, over a sequence of `tokens` tokens of random input and the
+/// start of a second one.
+///
+/// Every stage is compared with the reference computed from the device's
+/// output of the preceding stages, except for the streams, which two stages
+/// update in place. The synthetic weights reach 8e3, so that the error is to
+/// be judged by its fraction of the tolerance.
+fn ngram_program_case(bench: &Bench, tokens: u32) -> Result<bool> {
+    const WIDTH: u32 = 2048;
+    const STREAMS: u32 = 4;
+    const INPUT_LENGTH: u32 = 2048;
+    const SCALE: f32 = 1.0 / STREAMS as f32;
+    const LOGITS: [f32; STREAMS as usize] = [-3.0, 0.5, 2.0, 9.0];
+    let channels = WIDTH * STREAMS;
+    let elements = channels as usize;
+    let convolution = NgramConvolution::new(4, 3);
+    let projection =
+        ExpertMatrices::generate(bench, MatrixFormat::Q8_0, channels + WIDTH, INPUT_LENGTH, 1)?;
+    projection.evict(bench)?;
+
+    let mut generator = XorShift(0x1D8E_4E27_C47D_124F);
+    let query_norm_host = generator.vector(elements, 1.5);
+    let key_norm_host = generator.vector(elements, 1.5);
+    let convolution_norm_host = generator.vector(elements, 1.5);
+    let file_weights = generator.vector(elements * convolution.kernel_length as usize, 1.0);
+    let packed = pack_convolution_kernel(&file_weights, convolution.kernel_length)?;
+    let query_norm = bench.dev.upload(&query_norm_host)?;
+    let key_norm = bench.dev.upload(&key_norm_host)?;
+    let convolution_norm = bench.dev.upload(&convolution_norm_host)?;
+    let weights = bench.dev.upload(&packed)?;
+    let logits = bench.dev.upload(&LOGITS)?;
+    let ring = bench.nan_buffer(elements * convolution.ring_rows as usize)?;
+    bench.launcher.evict(
+        ring.addr(),
+        u64::from(convolution.ring_rows) * u64::from(channels) * 4,
+    )?;
+    let mut reference = DilatedConvolutionReference {
+        convolution,
+        weights: packed,
+        history: Vec::new(),
+    };
+
+    let mut check = Check::new(format!("ngram injection, {STREAMS} x {WIDTH}"));
+    let mut cycles = Vec::new();
+    for position in restarted_positions(tokens) {
+        let residual_host = random_streams(&mut generator, WIDTH, STREAMS);
+        let part_host = generator.vector(WIDTH as usize, 2.0);
+        let embedding_host = generator.vector(INPUT_LENGTH as usize, 1.0);
+        let residual = bench.dev.upload(&residual_host)?;
+        let part_output = bench.dev.upload(&part_host)?;
+        let embedding = bench.dev.upload(&embedding_host)?;
+        let queries = bench.nan_buffer(elements)?;
+        let projections = bench.nan_buffer(elements + WIDTH as usize)?;
+        let gates = bench.nan_buffer(ngram_gate_offset(STREAMS) as usize / 4)?;
+        let row_offset = convolution.row_offset(position, channels);
+
+        let mut program = bench.launcher.program();
+        program.stream_norm(
+            &StreamNormBuffers {
+                residual: residual.addr(),
+                weight: query_norm.addr(),
+                output: queries.addr(),
+                addend: Some(StreamAddend {
+                    vector: part_output.addr(),
+                    logits: logits.addr(),
+                    scale: SCALE,
+                }),
+            },
+            WIDTH,
+            STREAMS,
+            STREAM_NORM_EPSILON,
+        )?;
+        program.matvec(
+            projection.array.matrix,
+            embedding.addr(),
+            None,
+            projections.addr(),
+            channels + WIDTH,
+            INPUT_LENGTH,
+        )?;
+        program.ngram_gate(
+            &NgramGateBuffers {
+                projections: projections.addr(),
+                queries: queries.addr(),
+                key_norm: key_norm.addr(),
+                convolution_norm: convolution_norm.addr(),
+                gates: gates.addr(),
+                output: ring.addr() + row_offset,
+            },
+            WIDTH,
+            STREAMS,
+            STREAM_NORM_EPSILON,
+        )?;
+        program.ngram_inject(
+            &NgramInjectBuffers {
+                residual: residual.addr(),
+                value: projections.addr() + u64::from(channels) * 4,
+                gates: gates.addr(),
+                ring: ring.addr(),
+                weights: weights.addr(),
+            },
+            WIDTH,
+            STREAMS,
+            &convolution,
+            position,
+        )?;
+        cycles.push(program.run()?.timing.execute_dur);
+
+        let context = |stage: &str| format!("position {position}, {stage} ");
+        // The streams after the first stage, which the last overwrites.
+        let updated = stream_update_reference(&residual_host, &part_host, &LOGITS, SCALE);
+        let rounded: Vec<f32> = updated.iter().map(|&(x, _)| x as f32).collect();
+        let mut expected = stream_norm_reference(&rounded, &query_norm_host, WIDTH as usize);
+        for ((value, tolerance), &(x, x_tolerance)) in expected.iter_mut().zip(&updated) {
+            // Besides the error of the element, that of the root mean square
+            // of the stream: at most the root mean square of the tolerances
+            // relative to it, here 5e-5.
+            let factor = if x == 0.0 { 0.0 } else { (*value / x).abs() };
+            *tolerance += factor * x_tolerance + RMS_NORM_RELATIVE_TOLERANCE * 4.0 * value.abs();
+        }
+        let queries = bench.dev.download(&queries)?;
+        check_rows(&mut check, &context("queries"), &expected, &queries);
+
+        let projections = bench.dev.download(&projections)?;
+        let expected =
+            projection.reference(&[0], RoutedCombination::Concatenate, &embedding_host, None);
+        check_rows(&mut check, &context("projections"), &expected, &projections);
+
+        let gates = bench.dev.download(&gates)?;
+        let ring = bench.dev.download(&ring)?;
+        let row = &ring[row_offset as usize / 4..][..elements];
+        check_ngram_gate(
+            &mut check,
+            &context("gate:"),
+            &projections,
+            &queries,
+            [&key_norm_host, &convolution_norm_host],
+            &gates,
+            row,
+        );
+
+        let value = &projections[elements..];
+        let expected = reference.step(position, row, &updated, value, &gates);
+        let device = bench.dev.download(&residual)?;
+        check_rows(&mut check, &context("streams"), &expected, &device);
+    }
+    let runs = cycles.len();
+    let median_cycles = median(&mut cycles);
+    Ok(check.report(&format!(
+        "{runs} tokens, median {median_cycles} cycles{}",
+        bench.rates(projection.weight_bytes(1), median_cycles)
     )))
 }
 

@@ -368,7 +368,21 @@ pub(crate) unsafe fn reciprocal_root(
         broadcast_ps_bits(inverse_length_bits, 6);
         broadcast_ps_bits(epsilon_bits, 7);
         fmadd_ps::<4, 4, 6, 7>();
+        inverse_square_root();
+    }
+}
 
+/// `f5 = f4^(-1/2)` in each lane, for positive normal values.
+///
+/// Registers: f4 the operand, preserved; f5 the result; f6..f8 constants and
+/// temporaries.
+///
+/// # Safety
+/// f5..f8 may hold no live value.
+#[inline(always)]
+pub(crate) unsafe fn inverse_square_root() {
+    // SAFETY: per the caller.
+    unsafe {
         // f5 = 2^(-log2(f4) / 2).
         copy_ps::<5, 4>();
         flog_ps(5);

@@ -62,6 +62,15 @@
 //! STREAM_SUM forms the gated mean ([`DecodeLauncher::stream_norm`],
 //! [`DecodeLauncher::scaled_silu`], [`DecodeLauncher::stream_sum`]).
 //!
+//! # Injection of an n-gram embedding
+//!
+//! An embedding of the latest tokens, which the host looks up, may be added
+//! to such a residual. From its key and value projections NGRAM_GATE forms a
+//! gate for each stream and writes the normalised gated value to a ring over
+//! the latest tokens; NGRAM_INJECT adds the gated value and the activation of
+//! a dilated causal convolution over the ring to the streams
+//! ([`DecodeLauncher::ngram_gate`], [`DecodeLauncher::ngram_inject`]).
+//!
 //! # Weight formats
 //!
 //! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
@@ -113,12 +122,13 @@ use crate::abi::{
     DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16,
     DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC,
-    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
-    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
-    DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
-    DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
+    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
+    EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs, NgramGateArgs, NgramInjectArgs,
     PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
     ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
@@ -128,11 +138,11 @@ use crate::abi::{
     decode_attention_pairs_per_shire, decode_attention_workspace_bytes, delta_rule_state_bytes,
     f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
     f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
-    matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
-    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
-    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
-    rms_norm_workspace_bytes,
+    matvec_workspace_bytes, ngram_gate_offset, program_args_bytes, program_phase_allowed,
+    program_phase_record_bytes, program_phase_record_offset, program_record_offset,
+    q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset, q6_k_factor_byte_offset,
+    q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset, q8_0_matrix_bytes,
+    q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1960,6 +1970,33 @@ fn check_streams(length: u32, n_streams: u32) -> Result<u64> {
     }
 }
 
+/// The part of `workspace` that holds the partial sums of `n_shires` shires,
+/// [`rms_norm_workspace_bytes`] bytes.
+///
+/// # Errors
+/// [`Error::Limit`] when `workspace` is smaller, zero, unaligned or overflows.
+fn check_sum_workspace(n_shires: u32, workspace: DeviceRegion) -> Result<Extent> {
+    let bytes = rms_norm_workspace_bytes(n_shires);
+    if workspace.size < bytes {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {bytes} bytes of {n_shires} shires",
+            workspace.size
+        )));
+    }
+    Extent::new("workspace", workspace.addr, bytes).check()
+}
+
+/// Checks that each buffer of `written` is disjoint from the others and from
+/// those of `read`, which may overlap one another.
+fn check_written_disjoint(written: &[Extent], read: &[Extent]) -> Result<()> {
+    for (index, buffer) in written.iter().enumerate() {
+        for &other in written[index + 1..].iter().chain(read) {
+            buffer.check_disjoint(other)?;
+        }
+    }
+    Ok(())
+}
+
 /// Checks that the factor `name` is finite.
 fn check_scale(name: &str, scale: f32) -> Result<()> {
     if scale.is_finite() {
@@ -1996,17 +2033,10 @@ pub fn stream_norm_args(
             "epsilon ({epsilon}) must be finite and non-negative"
         )));
     }
-    let workspace_bytes = rms_norm_workspace_bytes(n_shires);
-    if workspace.size < workspace_bytes {
-        return Err(limit(format!(
-            "workspace of {} bytes is smaller than the {workspace_bytes} bytes of {n_shires} shires",
-            workspace.size
-        )));
-    }
     let written = [
         Extent::new("residual", buffers.residual, bytes).check()?,
         Extent::new("output", buffers.output, bytes).check()?,
-        Extent::new("workspace", workspace.addr, workspace_bytes).check()?,
+        check_sum_workspace(n_shires, workspace)?,
     ];
     let mut read = vec![Extent::new("weight", buffers.weight, bytes).check()?];
     if let Some(addend) = &buffers.addend {
@@ -2014,11 +2044,7 @@ pub fn stream_norm_args(
         read.push(Extent::new("addend", addend.vector, u64::from(length) * 4).check()?);
         read.push(Extent::lines_of("addend logits", addend.logits, n_streams)?);
     }
-    for (index, buffer) in written.iter().enumerate() {
-        for &other in written[index + 1..].iter().chain(&read) {
-            buffer.check_disjoint(other)?;
-        }
-    }
+    check_written_disjoint(&written, &read)?;
     let addend = buffers.addend.unwrap_or(StreamAddend {
         vector: 0,
         logits: 0,
@@ -2225,6 +2251,206 @@ pub fn pack_convolution_kernel(weights: &[f32], kernel_length: u32) -> Result<Ve
     Ok((0..taps)
         .flat_map(|tap| weights.iter().skip(tap).step_by(taps).copied())
         .collect())
+}
+
+/// Device buffers of [`DECODE_OPERATOR_NGRAM_GATE`], in f32; see
+/// [`NgramGateArgs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramGateBuffers {
+    /// The key projection of each stream, one after another, and then the
+    /// value projection: `n_streams + 1` vectors.
+    pub projections: u64,
+    /// The streams, normalised with the weights of the queries.
+    pub queries: u64,
+    /// The weights of the normalisation of the keys, a vector for each
+    /// stream.
+    pub key_norm: u64,
+    /// The weights of the normalisation of the gated value, a vector for each
+    /// stream.
+    pub convolution_norm: u64,
+    /// The gates, one line of 16 f32 for each stream.
+    pub gates: u64,
+    /// The normalised gated value of each stream: the row of the token in the
+    /// ring ([`NgramConvolution::row_offset`]).
+    pub output: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_NGRAM_GATE`] for `n_streams` streams of
+/// `length` elements, with the scores scaled by `1 / sqrt(length)` and the
+/// partial sums exchanged through `workspace`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `n_streams` is zero, the elements of
+/// the projections exceed `u32`, `epsilon` is not a positive normal number,
+/// `workspace` is smaller than [`rms_norm_workspace_bytes`]`(n_shires)`, a
+/// buffer is zero, unaligned or overflows, or any two buffers that are not
+/// both only read overlap.
+pub fn ngram_gate_args(
+    n_shires: u32,
+    buffers: &NgramGateBuffers,
+    workspace: DeviceRegion,
+    length: u32,
+    n_streams: u32,
+    epsilon: f32,
+) -> Result<NgramGateArgs> {
+    check_shires(n_shires)?;
+    let bytes = check_streams(length, n_streams)?;
+    let projection_bytes = check_streams(length, n_streams.saturating_add(1))?;
+    if !(epsilon.is_normal() && epsilon > 0.0) {
+        return Err(limit(format!(
+            "epsilon ({epsilon}) must be a positive normal number"
+        )));
+    }
+    let written = [
+        Extent::new("gates", buffers.gates, ngram_gate_offset(n_streams)).check()?,
+        Extent::new("output", buffers.output, bytes).check()?,
+        check_sum_workspace(n_shires, workspace)?,
+    ];
+    let read = [
+        Extent::new("projections", buffers.projections, projection_bytes).check()?,
+        Extent::new("queries", buffers.queries, bytes).check()?,
+        Extent::new("key_norm", buffers.key_norm, bytes).check()?,
+        Extent::new("convolution_norm", buffers.convolution_norm, bytes).check()?,
+    ];
+    check_written_disjoint(&written, &read)?;
+    Ok(NgramGateArgs {
+        operator: DECODE_OPERATOR_NGRAM_GATE,
+        n_shires,
+        projections: buffers.projections,
+        queries: buffers.queries,
+        key_norm: buffers.key_norm,
+        convolution_norm: buffers.convolution_norm,
+        gates: buffers.gates,
+        output: buffers.output,
+        workspace: workspace.addr,
+        length,
+        n_streams,
+        epsilon_bits: epsilon.to_bits(),
+        inverse_length_bits: (1.0 / length as f32).to_bits(),
+        score_scale_bits: ((1.0 / f64::from(length).sqrt()) as f32).to_bits(),
+        reserved: 0,
+    })
+}
+
+/// The dilated causal convolution of the injection of an n-gram embedding,
+/// and the ring that holds its history (see [`NgramInjectArgs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramConvolution {
+    /// Weights of each channel.
+    pub kernel_length: u32,
+    /// Tokens between the positions to which consecutive weights apply.
+    pub dilation: u32,
+    /// Rows of the ring; at least [`span`](Self::span).
+    pub ring_rows: u32,
+}
+
+impl NgramConvolution {
+    /// The convolution with the smallest ring that holds its history.
+    pub fn new(kernel_length: u32, dilation: u32) -> Self {
+        let mut convolution = Self {
+            kernel_length,
+            dilation,
+            ring_rows: 0,
+        };
+        convolution.ring_rows = u32::try_from(convolution.span()).unwrap_or(u32::MAX);
+        convolution
+    }
+
+    /// Tokens from the oldest to which a weight applies to the current one,
+    /// `(kernel_length - 1) dilation + 1`.
+    pub fn span(&self) -> u64 {
+        u64::from(self.kernel_length.saturating_sub(1)) * u64::from(self.dilation) + 1
+    }
+
+    /// Byte offset within the ring, of rows of `channels` f32, of the row of
+    /// the token at `position`.
+    ///
+    /// # Panics
+    /// If `ring_rows` is zero.
+    pub fn row_offset(&self, position: u32, channels: u32) -> u64 {
+        convolution_ring_row_offset(position, self.ring_rows, channels)
+    }
+
+    /// Checks that the kernel and the dilation are nonzero and that the ring
+    /// holds the history.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.kernel_length == 0 || self.dilation == 0 || u64::from(self.ring_rows) < self.span()
+        {
+            return Err(limit(format!(
+                "kernel_length ({}) and dilation ({}) must be nonzero and span at most \
+                 ring_rows ({})",
+                self.kernel_length, self.dilation, self.ring_rows
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Device buffers of [`DECODE_OPERATOR_NGRAM_INJECT`], in f32; see
+/// [`NgramInjectArgs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramInjectBuffers {
+    /// The streams, one after another; updated in place.
+    pub residual: u64,
+    /// The value projection of the embedding, of the length of a stream.
+    pub value: u64,
+    /// The gates ([`NgramGateBuffers::gates`]).
+    pub gates: u64,
+    /// The ring, [`ring_rows`](NgramConvolution::ring_rows) rows of the
+    /// length of all the streams. It must be evicted once before its first
+    /// use ([`DecodeLauncher::evict`]).
+    pub ring: u64,
+    /// The weights of the convolution ([`pack_convolution_kernel`]),
+    /// [`kernel_length`](NgramConvolution::kernel_length) rows of the same
+    /// length.
+    pub weights: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_NGRAM_INJECT`] into `n_streams` streams of
+/// `length` elements for the token at `position`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `n_streams` is zero, the elements
+/// exceed `u32`, the kernel length or the dilation is zero, the ring has
+/// fewer rows than the convolution spans, a buffer is zero, unaligned or
+/// overflows, or the residual overlaps another buffer.
+pub fn ngram_inject_args(
+    n_shires: u32,
+    buffers: &NgramInjectBuffers,
+    length: u32,
+    n_streams: u32,
+    convolution: &NgramConvolution,
+    position: u32,
+) -> Result<NgramInjectArgs> {
+    check_shires(n_shires)?;
+    let bytes = check_streams(length, n_streams)?;
+    convolution.validate()?;
+    let rows = |count: u32| bytes.saturating_mul(u64::from(count));
+    let residual = Extent::new("residual", buffers.residual, bytes).check()?;
+    let read = [
+        Extent::new("value", buffers.value, u64::from(length) * 4).check()?,
+        Extent::new("gates", buffers.gates, ngram_gate_offset(n_streams)).check()?,
+        Extent::new("ring", buffers.ring, rows(convolution.ring_rows)).check()?,
+        Extent::new("weights", buffers.weights, rows(convolution.kernel_length)).check()?,
+    ];
+    check_written_disjoint(&[residual], &read)?;
+    Ok(NgramInjectArgs {
+        operator: DECODE_OPERATOR_NGRAM_INJECT,
+        n_shires,
+        residual: buffers.residual,
+        value: buffers.value,
+        gates: buffers.gates,
+        ring: buffers.ring,
+        weights: buffers.weights,
+        length,
+        n_streams,
+        kernel_length: convolution.kernel_length,
+        dilation: convolution.dilation,
+        ring_rows: convolution.ring_rows,
+        position,
+    })
 }
 
 /// Heads of the gated delta rule (see [`DeltaRuleArgs`]).
@@ -2841,6 +3067,8 @@ pub enum DecodeOperator {
     StreamNorm,
     ScaledSilu,
     StreamSum,
+    NgramGate,
+    NgramInject,
 }
 
 impl DecodeOperator {
@@ -2868,6 +3096,8 @@ impl DecodeOperator {
         DecodeOperator::StreamNorm,
         DecodeOperator::ScaledSilu,
         DecodeOperator::StreamSum,
+        DecodeOperator::NgramGate,
+        DecodeOperator::NgramInject,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -2895,6 +3125,8 @@ impl DecodeOperator {
             DecodeOperator::StreamNorm => DECODE_OPERATOR_STREAM_NORM,
             DecodeOperator::ScaledSilu => DECODE_OPERATOR_SCALED_SILU,
             DecodeOperator::StreamSum => DECODE_OPERATOR_STREAM_SUM,
+            DecodeOperator::NgramGate => DECODE_OPERATOR_NGRAM_GATE,
+            DecodeOperator::NgramInject => DECODE_OPERATOR_NGRAM_INJECT,
         }
     }
 
@@ -2923,6 +3155,8 @@ impl DecodeOperator {
             DecodeOperator::StreamNorm => "STREAM_NORM",
             DecodeOperator::ScaledSilu => "SCALED_SILU",
             DecodeOperator::StreamSum => "STREAM_SUM",
+            DecodeOperator::NgramGate => "NGRAM_GATE",
+            DecodeOperator::NgramInject => "NGRAM_INJECT",
         }
     }
 
@@ -3017,7 +3251,8 @@ impl LaunchProfile {
 /// The launcher allocates, once, a workspace of
 /// [`matvec_split_workspace_capacity`] bytes for the partial sums of split
 /// matrix-vector products, and one of [`rms_norm_workspace_bytes`] bytes for
-/// the partial sums of cooperative RMS normalisations, and evicts each once.
+/// the partial sums of cooperative RMS normalisations and of the gates of an
+/// n-gram embedding, and evicts each once.
 /// Launches through one launcher are sequential, so they share them.
 ///
 /// The launcher adds the execution cycles of each successful launch to a
@@ -3708,6 +3943,53 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.launch(DecodeOperator::StreamSum, &args)
     }
 
+    /// [`DECODE_OPERATOR_NGRAM_GATE`], with the launcher's workspace;
+    /// see [`ngram_gate_args`].
+    ///
+    /// # Errors
+    /// As [`ngram_gate_args`]; launch and transport errors.
+    pub fn ngram_gate(
+        &self,
+        buffers: &NgramGateBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<LaunchResult> {
+        let workspace = self.rms_norm_workspace;
+        let args = ngram_gate_args(
+            self.n_shires,
+            buffers,
+            workspace,
+            length,
+            n_streams,
+            epsilon,
+        )?;
+        self.launch(DecodeOperator::NgramGate, &args)
+    }
+
+    /// [`DECODE_OPERATOR_NGRAM_INJECT`]; see [`ngram_inject_args`].
+    ///
+    /// # Errors
+    /// As [`ngram_inject_args`]; launch and transport errors.
+    pub fn ngram_inject(
+        &self,
+        buffers: &NgramInjectBuffers,
+        length: u32,
+        n_streams: u32,
+        convolution: &NgramConvolution,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args = ngram_inject_args(
+            self.n_shires,
+            buffers,
+            length,
+            n_streams,
+            convolution,
+            position,
+        )?;
+        self.launch(DecodeOperator::NgramInject, &args)
+    }
+
     /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -4240,6 +4522,53 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::StreamSum, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_NGRAM_GATE`], with the launcher's workspace;
+    /// see [`ngram_gate_args`].
+    ///
+    /// # Errors
+    /// As [`ngram_gate_args`]; [`Error::Limit`] when the program is full.
+    pub fn ngram_gate(
+        &mut self,
+        buffers: &NgramGateBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        let workspace = self.launcher.rms_norm_workspace;
+        let args = ngram_gate_args(
+            self.launcher.n_shires,
+            buffers,
+            workspace,
+            length,
+            n_streams,
+            epsilon,
+        )?;
+        self.push(DecodeOperator::NgramGate, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_NGRAM_INJECT`]; see [`ngram_inject_args`].
+    ///
+    /// # Errors
+    /// As [`ngram_inject_args`]; [`Error::Limit`] when the program is full.
+    pub fn ngram_inject(
+        &mut self,
+        buffers: &NgramInjectBuffers,
+        length: u32,
+        n_streams: u32,
+        convolution: &NgramConvolution,
+        position: u32,
+    ) -> Result<()> {
+        let args = ngram_inject_args(
+            self.launcher.n_shires,
+            buffers,
+            length,
+            n_streams,
+            convolution,
+            position,
+        )?;
+        self.push(DecodeOperator::NgramInject, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -4401,6 +4730,23 @@ pub(crate) trait OperatorQueue {
         scale: f32,
     ) -> Result<()>;
 
+    fn ngram_gate(
+        &mut self,
+        buffers: &NgramGateBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()>;
+
+    fn ngram_inject(
+        &mut self,
+        buffers: &NgramInjectBuffers,
+        length: u32,
+        n_streams: u32,
+        convolution: &NgramConvolution,
+        position: u32,
+    ) -> Result<()>;
+
     fn scaled_swiglu(
         &mut self,
         gate_up: u64,
@@ -4525,6 +4871,28 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         scale: f32,
     ) -> Result<()> {
         DecodeLauncher::stream_sum(*self, streams, gates, output, length, n_streams, scale)
+            .map(drop)
+    }
+
+    fn ngram_gate(
+        &mut self,
+        buffers: &NgramGateBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeLauncher::ngram_gate(*self, buffers, length, n_streams, epsilon).map(drop)
+    }
+
+    fn ngram_inject(
+        &mut self,
+        buffers: &NgramInjectBuffers,
+        length: u32,
+        n_streams: u32,
+        convolution: &NgramConvolution,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::ngram_inject(*self, buffers, length, n_streams, convolution, position)
             .map(drop)
     }
 
@@ -4661,6 +5029,27 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         scale: f32,
     ) -> Result<()> {
         DecodeProgram::stream_sum(self, streams, gates, output, length, n_streams, scale)
+    }
+
+    fn ngram_gate(
+        &mut self,
+        buffers: &NgramGateBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeProgram::ngram_gate(self, buffers, length, n_streams, epsilon)
+    }
+
+    fn ngram_inject(
+        &mut self,
+        buffers: &NgramInjectBuffers,
+        length: u32,
+        n_streams: u32,
+        convolution: &NgramConvolution,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::ngram_inject(self, buffers, length, n_streams, convolution, position)
     }
 
     fn scaled_swiglu(
@@ -5105,6 +5494,140 @@ mod tests {
             0,
             0.25
         )));
+    }
+
+    #[test]
+    fn ngram_gate_buffers_are_disjoint_where_written() {
+        // Four streams of 2048 elements: 32 KiB each buffer, 40 KiB the
+        // projections and 256 bytes the gates.
+        let buffers = NgramGateBuffers {
+            projections: BASE,
+            queries: BASE + 0x1_0000,
+            key_norm: BASE + 0x2_0000,
+            convolution_norm: BASE + 0x3_0000,
+            gates: BASE + 0x4_0000,
+            output: BASE + 0x5_0000,
+        };
+        let workspace = DeviceRegion {
+            addr: BASE + 0x6_0000,
+            size: rms_norm_workspace_bytes(32),
+        };
+        let build = |buffers: &NgramGateBuffers, workspace| {
+            ngram_gate_args(32, buffers, workspace, 2048, 4, 1e-6)
+        };
+        let args = build(&buffers, workspace).unwrap();
+        assert_eq!((args.length, args.n_streams), (2048, 4));
+        assert_eq!(f32::from_bits(args.inverse_length_bits), 1.0 / 2048.0);
+        assert_eq!(
+            f32::from_bits(args.score_scale_bits),
+            (1.0 / 2048.0_f64.sqrt()) as f32
+        );
+        // One vector of weights may serve several normalisations.
+        let shared = NgramGateBuffers {
+            key_norm: buffers.convolution_norm,
+            ..buffers
+        };
+        assert!(build(&shared, workspace).is_ok());
+        for invalid in [
+            // Over the value, which follows the keys.
+            NgramGateBuffers {
+                gates: BASE + 0x9FC0,
+                ..buffers
+            },
+            NgramGateBuffers {
+                output: BASE + 0x9FC0,
+                ..buffers
+            },
+            NgramGateBuffers {
+                output: buffers.queries,
+                ..buffers
+            },
+            NgramGateBuffers {
+                gates: buffers.output + 0x7FC0,
+                ..buffers
+            },
+            NgramGateBuffers {
+                convolution_norm: workspace.addr,
+                ..buffers
+            },
+            NgramGateBuffers {
+                key_norm: 0,
+                ..buffers
+            },
+            NgramGateBuffers {
+                queries: buffers.queries + 4,
+                ..buffers
+            },
+        ] {
+            assert!(is_limit(build(&invalid, workspace)), "{invalid:?}");
+        }
+        let short = DeviceRegion {
+            size: workspace.size - 64,
+            ..workspace
+        };
+        assert!(is_limit(build(&buffers, short)));
+        for (length, n_streams, epsilon) in [
+            (2048, 0, 1e-6),
+            (2040, 4, 1e-6),
+            (1 << 30, 3, 1e-6),
+            (16, u32::MAX, 1e-6),
+            (2048, 4, 0.0),
+            (2048, 4, f32::NAN),
+        ] {
+            assert!(is_limit(ngram_gate_args(
+                32, &buffers, workspace, length, n_streams, epsilon
+            )));
+        }
+    }
+
+    #[test]
+    fn ngram_ring_spans_the_dilated_kernel() {
+        let convolution = NgramConvolution::new(4, 3);
+        assert_eq!((convolution.span(), convolution.ring_rows), (10, 10));
+        assert_eq!(convolution.row_offset(13, 8192), 3 * 8192 * 4);
+        assert_eq!(NgramConvolution::new(1, 3).ring_rows, 1);
+
+        // A ring of ten rows of 32 KiB.
+        let buffers = NgramInjectBuffers {
+            residual: BASE,
+            value: BASE + 0x1_0000,
+            gates: BASE + 0x2_0000,
+            ring: BASE + 0x10_0000,
+            weights: BASE + 0x20_0000,
+        };
+        let build = |buffers: &NgramInjectBuffers, convolution: &NgramConvolution| {
+            ngram_inject_args(32, buffers, 2048, 4, convolution, 7)
+        };
+        let args = build(&buffers, &convolution).unwrap();
+        assert_eq!((args.kernel_length, args.dilation), (4, 3));
+        assert_eq!((args.ring_rows, args.position), (10, 7));
+        let at = |residual| NgramInjectBuffers {
+            residual,
+            ..buffers
+        };
+        assert!(build(&at(buffers.ring + 10 * 0x8000), &convolution).is_ok());
+        for residual in [
+            buffers.ring + 9 * 0x8000,
+            buffers.value,
+            buffers.gates,
+            buffers.weights + 3 * 0x8000,
+            0,
+        ] {
+            assert!(is_limit(build(&at(residual), &convolution)));
+        }
+        for (kernel_length, dilation, ring_rows) in [
+            (4, 3, 9),
+            (0, 3, 10),
+            (4, 0, 10),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            let invalid = NgramConvolution {
+                kernel_length,
+                dilation,
+                ring_rows,
+            };
+            assert!(is_limit(build(&buffers, &invalid)));
+        }
     }
 
     #[test]

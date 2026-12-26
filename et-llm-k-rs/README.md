@@ -48,8 +48,9 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   RMS normalisation by heads), the router of a mixture of experts, products by
   matrices that the router selects from an array, SwiGLU of several
   vectors with a scale for each, the normalisation, activation and gated sum
-  of a residual of several streams (hyper-connections), cache eviction of uploaded weights, an
-  `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
+  of a residual of several streams (hyper-connections), the gate of an n-gram
+  embedding and its injection into the streams through a dilated causal
+  convolution, cache eviction of uploaded weights, an `FCVT.PS.F16` probe, and a stream probe that measures weight-streaming
   rates under several loading schemes. The `PROGRAM` operator runs a table
   of these operators in one launch, separated by a device-wide barrier
   built from the fast local barriers and credit counters of the shires

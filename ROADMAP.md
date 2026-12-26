@@ -175,7 +175,9 @@ cycle).
       150 k per mixer. The Q8_0 products take 54 k cycles less per mixer when
       launched alone.
 - [ ] Injection of the n-gram embedding, whose rows the host supplies with
-      each token.
+      each token. Implemented with two operators (the gate, and the addition
+      with a dilated convolution over a ring of the latest 10 tokens) and in
+      the decoder; verification on hardware outstanding.
 - [ ] The block indexer of the sparse attention, and attention over the
       selected positions.
 

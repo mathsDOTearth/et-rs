@@ -72,12 +72,26 @@
 //! that of the logits, as the two read the same lines. The first mixer of
 //! the first layer adds nothing.
 //!
-//! The recurrent state of a Gated DeltaNet layer is that of the latest
-//! token evaluated. A model with such layers must therefore be given the
-//! tokens of a sequence at consecutive positions from zero, each once;
-//! position zero begins a new sequence without a reset. A model of
-//! attentions alone may also return to an earlier position, which
-//! overwrites the caches from there.
+//! In such a model a layer may begin with the injection ([`NgramInjection`])
+//! of an embedding `e` of the latest tokens, which the caller writes to
+//! [`NgramActivations::embedding`] before each step:
+//!
+//! ```text
+//! STREAM_NORM   x_s, y, i -> x_s, q_s  addition of the pending output, then
+//!                                      norm of the queries
+//! MATVEC        e -> k, v              key of each stream, and value
+//! NGRAM_GATE    k_s, q_s, v -> g_s, r_s  gate, and row of the ring
+//! NGRAM_INJECT  g_s, v, ring -> x_s    x_s += g_s v + silu(convolution)
+//! ```
+//!
+//! The mixer of the layer then adds nothing before it normalises the streams.
+//!
+//! The recurrent state of a Gated DeltaNet layer, and the ring of an
+//! injection, are those of the latest token evaluated. A model with either
+//! must therefore be given the tokens of a sequence at consecutive positions
+//! from zero, each once; position zero begins a new sequence without a
+//! reset. A model of attentions alone may also return to an earlier position,
+//! which overwrites the caches from there.
 //!
 //! [`Decoder::logits`] then applies the final normalisation and the output
 //! projection, leaving the logits in [`DecoderActivations::logits`].
@@ -126,9 +140,9 @@ use crate::abi::{DECODE_BLOCK, ROUTING_BYTES, ROUTING_SCALES_OFFSET};
 use crate::decode::{
     ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram,
     DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers, GateNorm,
-    HeadShape, LaunchProfile, MatrixArray, MatrixShape, OperatorQueue, PhaseTotal,
-    RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape,
-    StreamAddend, StreamNormBuffers, check_whole_lines, limit,
+    HeadShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution, NgramGateBuffers,
+    NgramInjectBuffers, OperatorQueue, PhaseTotal, RopeAppendBuffers, RopeStyle, RoutedCombination,
+    RoutedMatvecBuffers, RouterShape, StreamAddend, StreamNormBuffers, check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -327,6 +341,36 @@ impl StreamShape {
     }
 }
 
+/// Dimensions of the injection of an n-gram embedding into a residual of
+/// several streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramShape {
+    /// Length of the embedding; a nonzero multiple of [`DECODE_BLOCK`].
+    pub input_length: u32,
+    /// Weights of each channel of the convolution.
+    pub kernel_length: u32,
+    /// Tokens between the positions to which consecutive weights apply.
+    pub dilation: u32,
+}
+
+impl NgramShape {
+    /// The convolution, over the smallest ring that holds its history.
+    pub fn convolution(&self) -> NgramConvolution {
+        NgramConvolution::new(self.kernel_length, self.dilation)
+    }
+
+    /// Bytes of the ring of one injection into a residual of
+    /// `residual_length` f32 ([`DecoderShape::residual_length`]).
+    pub fn ring_bytes(&self, residual_length: u32) -> u64 {
+        (u64::from(self.convolution().ring_rows) * u64::from(residual_length)).saturating_mul(4)
+    }
+
+    fn validate(&self) -> Result<()> {
+        check_whole_lines("the length of the n-gram embedding", self.input_length)?;
+        self.convolution().validate()
+    }
+}
+
 /// Dimensions and constants of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecoderShape {
@@ -358,6 +402,9 @@ pub struct DecoderShape {
     /// The streams of the residual; `None` for the usual single one, to
     /// which the output of each part of a layer is added unscaled.
     pub streams: Option<StreamShape>,
+    /// The injection of an n-gram embedding, in a model with
+    /// [`streams`](Self::streams); `None` when no layer has one.
+    pub ngram: Option<NgramShape>,
 }
 
 impl DecoderShape {
@@ -383,8 +430,9 @@ impl DecoderShape {
     ///
     /// # Errors
     /// [`et_soc1::Error::Limit`] when `heads` is invalid, a length is not a
-    /// nonzero multiple of [`DECODE_BLOCK`], or a
-    /// projection length exceeds `u32`.
+    /// nonzero multiple of [`DECODE_BLOCK`], a projection length exceeds
+    /// `u32`, or [`ngram`](Self::ngram) is given without
+    /// [`streams`](Self::streams).
     pub fn validate(&self) -> Result<()> {
         self.heads.validate()?;
         check_whole_lines("embedding_length", self.embedding_length)?;
@@ -407,6 +455,23 @@ impl DecoderShape {
         }
         if let Some(streams) = &self.streams {
             streams.validate(self.embedding_length)?;
+        }
+        if let Some(ngram) = &self.ngram {
+            ngram.validate()?;
+            if self.streams.is_none() {
+                return Err(limit(
+                    "the injection of an n-gram embedding requires residual streams".to_owned(),
+                ));
+            }
+            if self
+                .residual_length()
+                .checked_add(self.embedding_length)
+                .is_none()
+            {
+                return Err(limit(
+                    "the projections of the n-gram embedding exceed u32".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -585,9 +650,42 @@ pub enum ResidualInput {
     Streams(StreamMixer),
 }
 
+/// Device addresses of the weights and the recurrent state of the injection
+/// of an n-gram embedding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgramInjection {
+    /// Packed projection of the embedding to the keys of the streams:
+    /// [`DecoderShape::residual_length`] rows of
+    /// [`input_length`](NgramShape::input_length) columns.
+    pub key: DeviceMatrix,
+    /// Packed projection of the embedding to the value: `embedding_length`
+    /// rows of as many columns, forming one product with
+    /// [`key`](Self::key) when it has the format of `key` and begins where the
+    /// packed rows of `key` end.
+    pub value: DeviceMatrix,
+    /// Weights of the RMS normalisations of the keys,
+    /// [`DecoderShape::residual_length`] f32.
+    pub key_norm: u64,
+    /// Weights of the RMS normalisations of the streams that form the
+    /// queries, as many f32.
+    pub query_norm: u64,
+    /// Weights of the RMS normalisations of the gated value, as many f32.
+    pub convolution_norm: u64,
+    /// Weights of the convolution
+    /// ([`pack_convolution_kernel`](crate::decode::pack_convolution_kernel)),
+    /// [`kernel_length`](NgramShape::kernel_length) rows of as many f32.
+    pub convolution: u64,
+    /// Ring of the normalised gated values of the latest tokens,
+    /// [`NgramShape::ring_bytes`] bytes, evicted once before its first use.
+    pub ring: u64,
+}
+
 /// Device addresses of the weights and the sequence state of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecoderLayer {
+    /// The injection of an n-gram embedding at the beginning of the layer, in
+    /// a model with [`DecoderShape::ngram`]; `None` when the layer has none.
+    pub injection: Option<NgramInjection>,
     /// Input of the token mixer.
     pub mixer_input: ResidualInput,
     /// The token mixer.
@@ -632,10 +730,22 @@ pub struct StreamActivations {
     /// [`StreamShape::down_rows`] f32.
     pub bottleneck: DeviceBuffer<f32>,
     /// Gates of the streams before the sigmoid,
-    /// [`DecoderShape::residual_length`] f32.
+    /// [`DecoderShape::residual_length`] f32; during an injection, the gate of
+    /// the n-gram embedding for each stream in a line of its own.
     pub gates: DeviceBuffer<f32>,
     /// Output of the latest part of a layer, `embedding_length` f32.
     pub part_output: DeviceBuffer<f32>,
+}
+
+/// Activation buffers of the injection of an n-gram embedding.
+#[derive(Clone, Copy, Debug)]
+pub struct NgramActivations {
+    /// The embedding, [`NgramShape::input_length`] f32, which the caller
+    /// writes before each step.
+    pub embedding: DeviceBuffer<f32>,
+    /// The key projection of each stream, then the value projection:
+    /// [`DecoderShape::residual_length`] and `embedding_length` f32.
+    pub projections: DeviceBuffer<f32>,
 }
 
 /// Activation buffers shared by every layer.
@@ -663,6 +773,9 @@ pub struct DecoderActivations {
     pub mixture: Option<MixtureActivations>,
     /// Buffers of the streams; `None` when the residual is a single one.
     pub streams: Option<StreamActivations>,
+    /// Buffers of the injection of an n-gram embedding; `None` when the model
+    /// has none.
+    pub ngram: Option<NgramActivations>,
     /// Logits, written by [`Decoder::logits`].
     pub logits: DeviceBuffer<f32>,
     /// Workspace of the attention operator.
@@ -709,6 +822,13 @@ impl DecoderActivations {
                 part_output: dev.alloc_array(embedding_length)?,
             });
         }
+        let mut ngram_activations = None;
+        if let Some(ngram) = &shape.ngram {
+            ngram_activations = Some(NgramActivations {
+                embedding: dev.alloc_array(ngram.input_length as usize)?,
+                projections: dev.alloc_array(residual_length + embedding_length)?,
+            });
+        }
         let workspace = dev.alloc(shape.heads.attention_workspace_bytes())?;
         // The gate projection of an attention has the length of its output.
         let mut qkv_length = shape.heads.qkv_elements() + shape.heads.query_elements();
@@ -726,6 +846,7 @@ impl DecoderActivations {
             gated: dev.alloc_array(gated_length as usize)?,
             mixture: mixture_activations,
             streams: stream_activations,
+            ngram: ngram_activations,
             logits: dev.alloc_array(shape.vocabulary_size as usize)?,
             workspace,
         })
@@ -738,7 +859,7 @@ impl DecoderActivations {
 /// The decoder holds no sequence state of its own: the caller supplies the
 /// position of each token and the addresses of the caches and recurrent
 /// states. Attention reads the cache positions `0 ..= position`; a model
-/// with Gated DeltaNet layers requires consecutive positions from zero (see
+/// with Gated DeltaNet layers or an [`NgramInjection`] requires consecutive positions from zero (see
 /// the module documentation).
 pub struct Decoder<'a, Tr: Transport> {
     launcher: DecodeLauncher<'a, Tr>,
@@ -765,6 +886,11 @@ fn check_input(shape: &DecoderShape, part: &str, input: &ResidualInput) -> Resul
 fn check_layer(shape: &DecoderShape, index: usize, layer: &DecoderLayer) -> Result<()> {
     for input in [&layer.mixer_input, &layer.feed_forward_input] {
         check_input(shape, &format!("layer {index}"), input)?;
+    }
+    if layer.injection.is_some() && shape.ngram.is_none() {
+        return Err(limit(format!(
+            "layer {index} injects an n-gram embedding, of which the model has no shape"
+        )));
     }
     if matches!(layer.mixer, TokenMixer::DeltaNet(_)) && shape.delta_net.is_none() {
         return Err(limit(format!(
@@ -800,7 +926,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// # Errors
     /// As [`DecoderShape::validate`]; [`et_soc1::Error::Limit`] when
     /// `weights` has no layers, a Gated DeltaNet layer for which `shape`
-    /// has no [`delta_net`](DecoderShape::delta_net), a mixture for which it
+    /// has no [`delta_net`](DecoderShape::delta_net), an injection for which it
+    /// has no [`ngram`](DecoderShape::ngram), a mixture for which it
     /// has no [`mixture`](DecoderShape::mixture) or which differs from it in
     /// having a shared expert, a dense network of zero
     /// [`feed_forward_length`](DecoderShape::feed_forward_length), or an input
@@ -994,6 +1121,42 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     }
 }
 
+/// The output of the latest part of a layer, with the logits of its weights,
+/// as the next normalisation of the streams adds it.
+fn pending_addend(shape: &StreamShape, buffers: &StreamActivations) -> StreamAddend {
+    StreamAddend {
+        vector: buffers.part_output.addr(),
+        logits: buffers.bottleneck.addr() + u64::from(shape.rank) * 4,
+        scale: shape.mean_scale(),
+    }
+}
+
+/// Issues the products of `matrices`, given with their rows, and the vector
+/// of `columns` f32 at `input` to `queue`, one for each run of adjacent
+/// matrices ([`adjacent_products`]), their outputs concatenated at `output`
+/// and the addends, if any, at `bias`.
+fn issue_projections<Q: OperatorQueue>(
+    queue: &mut Q,
+    matrices: &[(DeviceMatrix, u32)],
+    input: u64,
+    columns: u32,
+    bias: Option<u64>,
+    output: u64,
+) -> Result<()> {
+    for product in adjacent_products(matrices, columns) {
+        let offset = u64::from(product.first_row) * 4;
+        queue.matvec(
+            product.weights,
+            input,
+            bias.map(|bias| bias + offset),
+            output + offset,
+            product.rows,
+            columns,
+        )?;
+    }
+    Ok(())
+}
+
 /// Issues the operators of a decoding step to an [`OperatorQueue`]. It holds
 /// no launcher, so that the sequence of operators can be examined without a
 /// device.
@@ -1060,11 +1223,7 @@ impl OperatorIssuer<'_> {
                 residual,
                 weight: mixer.norm,
                 output: normalised,
-                addend: follows.then(|| StreamAddend {
-                    vector: buffers.part_output.addr(),
-                    logits: bottleneck + u64::from(streams.rank) * 4,
-                    scale,
-                }),
+                addend: follows.then(|| pending_addend(streams, buffers)),
             },
             length,
             streams.count,
@@ -1093,6 +1252,83 @@ impl OperatorIssuer<'_> {
             streams.rank,
         )?;
         queue.stream_sum(normalised, gates, output, length, streams.count, scale)
+    }
+
+    /// Issues the operators of `injection` to `queue`, for the token at
+    /// `position`. The output of the preceding part, if the injection
+    /// `follows` one, is first added to the streams.
+    fn issue_injection<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        injection: &NgramInjection,
+        follows: bool,
+        position: u32,
+    ) -> Result<()> {
+        let shape = self.shape;
+        let length = shape.embedding_length;
+        let residual_length = shape.residual_length();
+        let epsilon = shape.rms_norm_epsilon;
+        let (Some(streams), Some(buffers), Some(ngram), Some(ngram_buffers)) = (
+            &shape.streams,
+            &self.activations.streams,
+            &shape.ngram,
+            &self.activations.ngram,
+        ) else {
+            return Err(limit(
+                "an injection of an n-gram embedding in a model without its shape".to_owned(),
+            ));
+        };
+        let residual = self.activations.residual.addr();
+        let queries = buffers.normalised.addr();
+        let gates = buffers.gates.addr();
+        let projections = ngram_buffers.projections.addr();
+        let convolution = ngram.convolution();
+
+        queue.stream_norm(
+            &StreamNormBuffers {
+                residual,
+                weight: injection.query_norm,
+                output: queries,
+                addend: follows.then(|| pending_addend(streams, buffers)),
+            },
+            length,
+            streams.count,
+            epsilon,
+        )?;
+        issue_projections(
+            queue,
+            &[(injection.key, residual_length), (injection.value, length)],
+            ngram_buffers.embedding.addr(),
+            ngram.input_length,
+            None,
+            projections,
+        )?;
+        queue.ngram_gate(
+            &NgramGateBuffers {
+                projections,
+                queries,
+                key_norm: injection.key_norm,
+                convolution_norm: injection.convolution_norm,
+                gates,
+                output: injection.ring + convolution.row_offset(position, residual_length),
+            },
+            length,
+            streams.count,
+            epsilon,
+        )?;
+        queue.ngram_inject(
+            &NgramInjectBuffers {
+                residual,
+                value: projections + u64::from(residual_length) * 4,
+                gates,
+                ring: injection.ring,
+                weights: injection.convolution,
+            },
+            length,
+            streams.count,
+            &convolution,
+            position,
+        )
     }
 
     /// The addend and the output of the products that form the output of a
@@ -1127,7 +1363,14 @@ impl OperatorIssuer<'_> {
         let normalised = activations.normalised.addr();
         let (addend, part_output) = self.part_output();
 
-        self.issue_input(queue, &layer.mixer_input, index > 0, true)?;
+        // The output of the preceding layer enters the streams once: at the
+        // injection, if there is one, and otherwise at the mixer.
+        let mut pending = index > 0;
+        if let Some(injection) = &layer.injection {
+            self.issue_injection(queue, injection, pending, position)?;
+            pending = false;
+        }
+        self.issue_input(queue, &layer.mixer_input, pending, true)?;
         let (output, mixed_length) = match &layer.mixer {
             TokenMixer::Attention(attention) => {
                 self.issue_attention(queue, attention, position)?;
@@ -1277,31 +1520,6 @@ impl OperatorIssuer<'_> {
         )
     }
 
-    /// Issues the products of `matrices`, given with their rows, and the
-    /// normalised residual to `queue`, one for each run of adjacent matrices
-    /// ([`adjacent_products`]), their outputs concatenated at `output` and
-    /// the addends, if any, at `bias`.
-    fn issue_projections<Q: OperatorQueue>(
-        &self,
-        queue: &mut Q,
-        matrices: &[(DeviceMatrix, u32)],
-        bias: Option<u64>,
-        output: u64,
-    ) -> Result<()> {
-        for product in adjacent_products(matrices, self.shape.embedding_length) {
-            let offset = u64::from(product.first_row) * 4;
-            queue.matvec(
-                product.weights,
-                self.activations.normalised.addr(),
-                bias.map(|bias| bias + offset),
-                output + offset,
-                product.rows,
-                self.shape.embedding_length,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Issues the operators of the attention `layer` to `queue`, from the
     /// normalised residual to [`DecoderActivations::mixed`].
     fn issue_attention<Q: OperatorQueue>(
@@ -1324,7 +1542,14 @@ impl OperatorIssuer<'_> {
             (layer.value, kv_rows),
         ];
         matrices.extend(layer.output_gate.map(|gate| (gate, query_rows)));
-        self.issue_projections(queue, &matrices, layer.qkv_bias, qkv)?;
+        issue_projections(
+            queue,
+            &matrices,
+            activations.normalised.addr(),
+            shape.embedding_length,
+            layer.qkv_bias,
+            qkv,
+        )?;
         if let Some(query_norm) = layer.query_norm {
             queue.rms_norm(
                 qkv,
@@ -1406,7 +1631,7 @@ impl OperatorIssuer<'_> {
         let gate = row + heads.qkv_elements() * 4;
         let alpha = gate + heads.output_elements() * 4;
         let beta = alpha + u64::from(heads.value_heads) * 4;
-        self.issue_projections(
+        issue_projections(
             queue,
             &[
                 (layer.qkv, heads.qkv_elements() as u32),
@@ -1414,6 +1639,8 @@ impl OperatorIssuer<'_> {
                 (layer.alpha, heads.value_heads),
                 (layer.beta, heads.value_heads),
             ],
+            self.activations.normalised.addr(),
+            self.shape.embedding_length,
             None,
             row,
         )?;
@@ -1480,7 +1707,7 @@ pub struct StepPhaseTotal {
     pub total: PhaseTotal,
 }
 
-/// One matrix-vector product of the projections of a token mixer: `rows`
+/// One matrix-vector product of the projections of one vector: `rows`
 /// rows of their concatenated outputs from `first_row`, whose packed weights
 /// begin at `weights`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1530,7 +1757,8 @@ mod tests {
     use super::*;
     use crate::abi::rms_norm_workspace_bytes;
     use crate::decode::{
-        KvCacheFormat, MatrixFormat, scaled_silu_args, stream_norm_args, stream_sum_args,
+        KvCacheFormat, MatrixFormat, ngram_gate_args, ngram_inject_args, scaled_silu_args,
+        stream_norm_args, stream_sum_args,
     };
     use et_soc1::Error;
     use et_soc1::transport::{DramInfo, PoppedResponse};
@@ -1554,6 +1782,7 @@ mod tests {
             delta_net: None,
             mixture: None,
             streams: None,
+            ngram: None,
         }
     }
 
@@ -1729,6 +1958,7 @@ mod tests {
             value_cache: 0x1000,
         };
         let layer = |feed_forward| DecoderLayer {
+            injection: None,
             mixer_input: ResidualInput::Norm(0x1000),
             mixer: TokenMixer::Attention(attention),
             feed_forward_input: ResidualInput::Norm(0x1000),
@@ -1799,6 +2029,143 @@ mod tests {
         }
     }
 
+    /// A model of four streams with the n-gram embedding of Qwen 4.
+    fn ngram_model_shape() -> DecoderShape {
+        DecoderShape {
+            streams: Some(StreamShape {
+                count: 4,
+                rank: 256,
+            }),
+            ngram: Some(NgramShape {
+                input_length: 2048,
+                kernel_length: 4,
+                dilation: 3,
+            }),
+            ..qwen2_shape()
+        }
+    }
+
+    #[test]
+    fn ngram_dimensions() {
+        let shape = ngram_model_shape();
+        assert!(shape.validate().is_ok());
+        let ngram = shape.ngram.unwrap();
+        assert_eq!(ngram.convolution().ring_rows, 10);
+        assert_eq!(ngram.ring_bytes(8192), 320 << 10);
+        let without_streams = DecoderShape {
+            streams: None,
+            ..shape
+        };
+        assert!(matches!(without_streams.validate(), Err(Error::Limit(_))));
+        for change in [
+            |ngram: &mut NgramShape| ngram.input_length = 0,
+            |ngram: &mut NgramShape| ngram.input_length = 2040,
+            |ngram: &mut NgramShape| ngram.kernel_length = 0,
+            |ngram: &mut NgramShape| ngram.dilation = 0,
+            |ngram: &mut NgramShape| ngram.dilation = u32::MAX,
+        ] {
+            let mut shape = shape;
+            change(shape.ngram.as_mut().unwrap());
+            assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+
+    #[test]
+    fn an_injection_takes_the_pending_output_of_the_preceding_layer() {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let mixer = ResidualInput::Streams(StreamMixer {
+            norm: 0x10_0000,
+            down: matrix,
+            up: matrix,
+        });
+        let dense = FeedForward::Dense {
+            gate_up: matrix,
+            down: matrix,
+        };
+        let shape = ngram_model_shape();
+        let key = DeviceMatrix::q8_0(0x100_0000);
+        let key_bytes = MatrixFormat::Q8_0.matrix_bytes(4 * 896, 2048);
+        let ring = 0x20_0000;
+        let adjacent = NgramInjection {
+            key,
+            value: key.offset(key_bytes),
+            key_norm: 0x10_0000,
+            query_norm: 0x10_0000,
+            convolution_norm: 0x10_0000,
+            convolution: 0x11_0000,
+            ring,
+        };
+        let separate = NgramInjection {
+            value: DeviceMatrix::f16(0x200_0000),
+            ..adjacent
+        };
+        let (plain, _) = issue_token(&shape, mixer, dense, [None; 2]);
+        let layer_operators = (plain.len() - 6) / 2;
+        for (index, injection, products) in [(0, adjacent, 1), (1, adjacent, 1), (1, separate, 2)] {
+            let mut injections = [None; 2];
+            injections[index] = Some(injection);
+            let (issued, activations) = issue_token(&shape, mixer, dense, injections);
+            let part_output = activations.streams.unwrap().part_output.addr();
+            let first = index * layer_operators;
+            let count = 3 + products;
+            let injected = &issued[first..first + count];
+            let mut operators = vec![DecodeOperator::StreamNorm];
+            operators.extend(vec![DecodeOperator::MatvecF16; products]);
+            operators.extend([DecodeOperator::NgramGate, DecodeOperator::NgramInject]);
+            assert_eq!(
+                injected
+                    .iter()
+                    .map(|issued| issued.operator)
+                    .collect::<Vec<_>>(),
+                operators
+            );
+            // The injection adds the pending output, and the mixer after it
+            // nothing.
+            assert_eq!(injected[0].addend, (index > 0).then_some(part_output));
+            assert_eq!(injected[count - 1].output, activations.residual.addr());
+            // The row of position 13 in a ring of ten rows.
+            assert_eq!(injected[count - 2].output, ring + 3 * 4 * 896 * 4);
+            assert_eq!(issued[first + count].operator, DecodeOperator::StreamNorm);
+            assert_eq!(issued[first + count].addend, None);
+
+            // Every other operator is that of the model without an injection.
+            let mut others = issued.clone();
+            others.drain(first..first + count);
+            assert_eq!(others.len(), plain.len());
+            for (other, plain) in others.iter().zip(&plain) {
+                assert_eq!(other.operator, plain.operator);
+            }
+        }
+
+        let model_without = DecoderShape {
+            ngram: None,
+            ..shape
+        };
+        let layer = DecoderLayer {
+            injection: Some(adjacent),
+            mixer_input: mixer,
+            mixer: TokenMixer::DeltaNet(DeltaNetLayer {
+                qkv: matrix,
+                gate: matrix,
+                alpha: matrix,
+                beta: matrix,
+                convolution: 0x1000,
+                decay_rate: 0x1000,
+                decay_offset: 0x1000,
+                output_norm: 0x1000,
+                output: matrix,
+                ring: 0x1000,
+                state: 0x1000,
+            }),
+            feed_forward_input: mixer,
+            feed_forward: dense,
+        };
+        assert!(matches!(
+            check_layer(&model_without, 1, &layer),
+            Err(Error::Limit(message)) if message.contains("n-gram")
+        ));
+    }
+
     #[test]
     fn inputs_require_the_residual_that_they_read() {
         let single = qwen2_shape();
@@ -1834,6 +2201,9 @@ mod tests {
             assert!(matches!(shape.validate(), Err(Error::Limit(_))));
         }
     }
+
+    /// Position of the token whose operators the tests examine.
+    const POSITION: u32 = 13;
 
     /// A transport of a device that can only allocate.
     struct AllocationTransport;
@@ -1969,6 +2339,31 @@ mod tests {
             stream_sum_args(32, streams, gates, output, length, n_streams, scale)?;
             self.push(DecodeOperator::StreamSum, None, output)
         }
+        fn ngram_gate(
+            &mut self,
+            buffers: &NgramGateBuffers,
+            length: u32,
+            n_streams: u32,
+            epsilon: f32,
+        ) -> Result<()> {
+            let workspace = DeviceRegion {
+                addr: 0x1_0000,
+                size: rms_norm_workspace_bytes(32),
+            };
+            ngram_gate_args(32, buffers, workspace, length, n_streams, epsilon)?;
+            self.push(DecodeOperator::NgramGate, None, buffers.output)
+        }
+        fn ngram_inject(
+            &mut self,
+            buffers: &NgramInjectBuffers,
+            length: u32,
+            n_streams: u32,
+            convolution: &NgramConvolution,
+            position: u32,
+        ) -> Result<()> {
+            ngram_inject_args(32, buffers, length, n_streams, convolution, position)?;
+            self.push(DecodeOperator::NgramInject, None, buffers.residual)
+        }
         fn scaled_swiglu(&mut self, _: u64, output: u64, _: u64, _: u32, _: u32) -> Result<()> {
             self.push(DecodeOperator::ScaledSwiglu, None, output)
         }
@@ -2019,9 +2414,11 @@ mod tests {
         shape: &DecoderShape,
         input: ResidualInput,
         feed_forward: FeedForward,
+        injections: [Option<NgramInjection>; 2],
     ) -> (Vec<Issued>, DecoderActivations) {
         let matrix = DeviceMatrix::q8_0(0x1000);
         let layer = DecoderLayer {
+            injection: None,
             mixer_input: input,
             mixer: TokenMixer::Attention(AttentionLayer {
                 query: matrix,
@@ -2038,13 +2435,16 @@ mod tests {
             feed_forward_input: input,
             feed_forward,
         };
-        check_layer(shape, 0, &layer).unwrap();
+        let layers = injections.map(|injection| DecoderLayer { injection, ..layer });
+        for layer in &layers {
+            check_layer(shape, 0, layer).unwrap();
+        }
         let weights = DecoderWeights {
             rope_table: DeviceRegion {
                 addr: 0x1000,
                 size: 1 << 20,
             },
-            layers: vec![layer; 2],
+            layers: layers.to_vec(),
             output_input: input,
             output: matrix,
         };
@@ -2056,7 +2456,7 @@ mod tests {
             weights: &weights,
             activations: &activations,
         }
-        .issue_step(&mut recorder, 0, true)
+        .issue_step(&mut recorder, POSITION, true)
         .unwrap();
         (recorder.0, activations)
     }
@@ -2107,9 +2507,13 @@ mod tests {
                 }),
                 ..single_shape
             };
-            let (issued, activations) = issue_token(&shape, mixer, feed_forward);
-            let (single, single_activations) =
-                issue_token(&single_shape, ResidualInput::Norm(0x1000), feed_forward);
+            let (issued, activations) = issue_token(&shape, mixer, feed_forward, [None; 2]);
+            let (single, single_activations) = issue_token(
+                &single_shape,
+                ResidualInput::Norm(0x1000),
+                feed_forward,
+                [None; 2],
+            );
             let residual = activations.residual.addr();
             let part_output = activations.streams.unwrap().part_output.addr();
             let single_residual = single_activations.residual.addr();
