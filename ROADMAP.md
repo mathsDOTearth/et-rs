@@ -166,11 +166,14 @@ cycle).
 
 ### 0.12.0: Qwen 4 (milestone 7)
 
-- [ ] The residual stream of 4 branches: normalisation of each branch, a
+- [x] The residual stream of 4 branches: normalisation of each branch, a
       gating bottleneck of rank 256, their mean, and the weighted addition of
       the block output to each branch. Implemented with three operators and in
-      the decoder; five phases read the residual in place of one. The `decode`
-      example has not yet run on hardware.
+      the decoder; five phases read the residual in place of one. Verified on
+      hardware (2026-12-26): two mixers of 4 branches of width 2048 with F16
+      products take 301 k cycles in one program (57.5 bytes per cycle), about
+      150 k per mixer. The Q8_0 products take 54 k cycles less per mixer when
+      launched alone.
 - [ ] Injection of the n-gram embedding, whose rows the host supplies with
       each token.
 - [ ] The block indexer of the sparse attention, and attention over the
