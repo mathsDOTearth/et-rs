@@ -93,6 +93,15 @@
 //! - the mixture of that model as one program, with experts selected from
 //!   16, over several tokens, every stage checked against the reference from
 //!   the device's input of the stage;
+//! - the normalisation of the streams of a residual of several streams, with
+//!   and without the addition of an output to them, for one stream on a
+//!   shire and for several, which share the workspace of their shire;
+//! - scaled SiLU, in place and into another buffer, and the gated sum of
+//!   streams;
+//! - matrix-vector products with the shapes of the stream mixers of a
+//!   35B-parameter model (4 streams of 2048, rank 256), and two of those
+//!   mixers as one program over several tokens, every stage checked as for
+//!   the mixture;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -120,10 +129,10 @@ use et_llm::decode::{
     DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix,
     GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixArray, MatrixFormat,
     MatvecSplitPolicy, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
-    RouterShape, decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
-    is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix,
-    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
-    q8_0_block_value, rope_table,
+    RouterShape, StreamAddend, StreamNormBuffers, decode_attention_chunk_blocks, f16_bits_flushed,
+    f16_round, f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity,
+    pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix,
+    q4_k_scale_min, q6_k_block_quant, q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -1062,6 +1071,42 @@ fn main() -> Result<()> {
         outcomes.push(scaled_swiglu_case(&bench, length, vectors, first_scale)?);
     }
     outcomes.push(mixture_program_case(&bench, 5)?);
+
+    // Four streams, as in the model; then more streams than shires, so that
+    // a shire evaluates several with one workspace.
+    for (length, streams) in [
+        (2048, 4),
+        (48, 4),
+        (2048, 2 * n_shires + 1),
+        (16, 3 * n_shires),
+    ] {
+        for with_addend in [false, true] {
+            outcomes.push(stream_norm_case(&bench, length, streams, with_addend)?);
+        }
+    }
+    for in_place in [false, true] {
+        outcomes.push(scaled_silu_case(&bench, 256, in_place)?);
+    }
+    for (length, streams) in [(2048, 4), (16, 37)] {
+        outcomes.push(stream_sum_case(&bench, length, streams)?);
+    }
+    for format in [MatrixFormat::F16, MatrixFormat::Q8_0] {
+        for (name, rows, cols) in [
+            ("matvec 272 x 8192, stream mixer", 272, 8192),
+            ("matvec 8192 x 256, stream mixer", 8192, 256),
+        ] {
+            outcomes.push(matvec_case(
+                &bench,
+                name,
+                format,
+                rows,
+                cols,
+                Addend::None,
+                MatvecSplitPolicy::Auto,
+            )?);
+        }
+    }
+    outcomes.push(stream_program_case(&bench, 5)?);
 
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);
@@ -3582,6 +3627,359 @@ fn mixture_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
     }
     if tokens > 1 && selections.iter().all(|selected| *selected == selections[0]) {
         check.fail(|| "every token selected the same experts".to_string());
+    }
+    let median_cycles = median(&mut cycles);
+    Ok(check.report(&format!(
+        "{tokens} tokens, median {median_cycles} cycles{}",
+        bench.rates(weight_bytes, median_cycles)
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Residuals of several streams
+// ---------------------------------------------------------------------------
+
+/// Epsilon of the normalisation of the streams.
+const STREAM_NORM_EPSILON: f32 = 1e-6;
+
+/// `x_s + 2 sigmoid(scale i_s) y` in f64 for the streams `x_s` of
+/// `residual`, the output `y` and the logits `i`, and the tolerance of each
+/// element: the error of the sigmoid relative to one, and the roundings of
+/// the weight, of its product and of the sum.
+fn stream_update_reference(
+    residual: &[f32],
+    output: &[f32],
+    logits: &[f32],
+    scale: f32,
+) -> Vec<(f64, f64)> {
+    residual
+        .chunks_exact(output.len())
+        .zip(logits)
+        .flat_map(|(stream, &logit)| {
+            let weight = 2.0 * sigmoid(f64::from(logit) * f64::from(scale));
+            stream.iter().zip(output).map(move |(&x, &y)| {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let tolerance = 2.0 * SWIGLU_RELATIVE_TOLERANCE * y.abs()
+                    + 4.0 * F32_UNIT_ROUNDOFF * (x.abs() + 2.0 * y.abs());
+                (x + weight * y, tolerance)
+            })
+        })
+        .collect()
+}
+
+/// The RMS normalisation of each stream of `length` elements of `residual`
+/// with its own weights, in f64, and the tolerance of each element.
+fn stream_norm_reference(residual: &[f32], weights: &[f32], length: usize) -> Vec<(f64, f64)> {
+    residual
+        .chunks_exact(length)
+        .zip(weights.chunks_exact(length))
+        .flat_map(|(stream, weights)| {
+            let squares: f64 = stream.iter().map(|&x| f64::from(x).powi(2)).sum();
+            let mean_square = squares / length as f64;
+            let factor = 1.0 / (mean_square + f64::from(STREAM_NORM_EPSILON)).sqrt();
+            stream.iter().zip(weights).map(move |(&x, &weight)| {
+                let expected = f64::from(x) * factor * f64::from(weight);
+                (expected, RMS_NORM_RELATIVE_TOLERANCE * expected.abs())
+            })
+        })
+        .collect()
+}
+
+/// `scale sum_s n_s sigmoid(z_s)` in f64 for the streams `n` and the gates
+/// `z`, and the tolerance of each element.
+fn stream_sum_reference(
+    streams: &[f32],
+    gates: &[f32],
+    length: usize,
+    scale: f32,
+) -> Vec<(f64, f64)> {
+    let scale = f64::from(scale);
+    let rounding = (streams.len() / length + 2) as f64 * F32_UNIT_ROUNDOFF;
+    (0..length)
+        .map(|index| {
+            let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+            let elements = streams.iter().zip(gates).skip(index).step_by(length);
+            for (&value, &gate) in elements {
+                sum += f64::from(value) * sigmoid(f64::from(gate));
+                magnitude += f64::from(value).abs();
+            }
+            let tolerance = (SWIGLU_RELATIVE_TOLERANCE + rounding) * magnitude * scale;
+            (scale * sum, tolerance + 1e-30)
+        })
+        .collect()
+}
+
+/// `n_streams` streams of `length` elements, each of its own range, so that
+/// each has its own factor.
+fn random_streams(generator: &mut XorShift, length: u32, n_streams: u32) -> Vec<f32> {
+    (1..=n_streams)
+        .flat_map(|stream| generator.vector(length as usize, stream as f32))
+        .collect()
+}
+
+/// The normalisation of `n_streams` streams of `length` elements, after the
+/// weighted addition of an output if `with_addend`. The logits of the
+/// weights begin within a line, and reach magnitudes at which the sigmoid
+/// saturates.
+fn stream_norm_case(bench: &Bench, length: u32, n_streams: u32, with_addend: bool) -> Result<bool> {
+    const FIRST_LOGIT: usize = 3;
+    const SCALE: f32 = 0.25;
+    let elements = (length * n_streams) as usize;
+    let mut generator =
+        XorShift(0xA076_1D64_78BD_642F ^ u64::from(length) ^ (u64::from(n_streams) << 32));
+    let residual_host = random_streams(&mut generator, length, n_streams);
+    let weights_host = generator.vector(elements, 1.5);
+    let addend_host = generator.vector(length as usize, 2.0);
+    let mut logits_host = vec![f32::NAN; FIRST_LOGIT];
+    logits_host.extend(generator.vector(n_streams as usize, 16.0));
+    logits_host[FIRST_LOGIT] = -400.0;
+    logits_host[FIRST_LOGIT + 1] = 400.0;
+
+    let residual = bench.dev.upload(&residual_host)?;
+    let weights = bench.dev.upload(&weights_host)?;
+    let addend = bench.dev.upload(&addend_host)?;
+    let logits = bench.dev.upload(&logits_host)?;
+    let output = bench.nan_buffer(elements)?;
+    let result = bench.launcher.stream_norm(
+        &StreamNormBuffers {
+            residual: residual.addr(),
+            weight: weights.addr(),
+            output: output.addr(),
+            addend: with_addend.then(|| StreamAddend {
+                vector: addend.addr(),
+                logits: logits.addr() + FIRST_LOGIT as u64 * 4,
+                scale: SCALE,
+            }),
+        },
+        length,
+        n_streams,
+        STREAM_NORM_EPSILON,
+    )?;
+    let device_residual = bench.dev.download(&residual)?;
+    let device_output = bench.dev.download(&output)?;
+
+    let mut check = Check::new(format!(
+        "stream norm {n_streams} x {length}{}",
+        if with_addend { ", addend" } else { "" }
+    ));
+    if with_addend {
+        let reference = stream_update_reference(
+            &residual_host,
+            &addend_host,
+            &logits_host[FIRST_LOGIT..],
+            SCALE,
+        );
+        check_rows(&mut check, "residual ", &reference, &device_residual);
+    } else {
+        for (index, (&expected, &value)) in residual_host.iter().zip(&device_residual).enumerate() {
+            check.exact(|| format!("residual element {index}"), expected, value);
+        }
+    }
+    let reference = stream_norm_reference(&device_residual, &weights_host, length as usize);
+    check_rows(&mut check, "output ", &reference, &device_output);
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// `silu(x / 4)` of `length` elements.
+fn scaled_silu_case(bench: &Bench, length: u32, in_place: bool) -> Result<bool> {
+    const SCALE: f32 = 0.25;
+    let elements = length as usize;
+    let mut generator = XorShift(0xE703_7ED1_A0B4_28DB ^ u64::from(length));
+    // One line beyond the operand, which must remain untouched.
+    let mut input_host = generator.vector(elements + 16, 32.0);
+    input_host[0] = -400.0;
+    input_host[1] = 400.0;
+    let input = bench.dev.upload(&input_host)?;
+    let output = if in_place {
+        input
+    } else {
+        bench.nan_buffer(elements)?
+    };
+    let result = bench
+        .launcher
+        .scaled_silu(input.addr(), output.addr(), length, SCALE)?;
+    let device = bench.dev.download(&output)?;
+    let mut check = Check::new(format!(
+        "scaled silu {length}{}",
+        if in_place { ", in place" } else { "" }
+    ));
+    let reference: Vec<(f64, f64)> = input_host[..elements]
+        .iter()
+        .map(|&x| {
+            let x = f64::from(x) * f64::from(SCALE);
+            (x * sigmoid(x), SWIGLU_RELATIVE_TOLERANCE * x.abs() + 1e-30)
+        })
+        .collect();
+    check_rows(&mut check, "", &reference, &device[..elements]);
+    if in_place {
+        for (index, (&expected, &value)) in
+            input_host.iter().zip(&device).enumerate().skip(elements)
+        {
+            check.exact(|| format!("element {index} beyond"), expected, value);
+        }
+    }
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// The gated mean of `n_streams` streams of `length` elements.
+fn stream_sum_case(bench: &Bench, length: u32, n_streams: u32) -> Result<bool> {
+    let scale = 1.0 / n_streams as f32;
+    let mut generator =
+        XorShift(0x8EBC_6AF0_9C88_C6E3 ^ u64::from(length) ^ (u64::from(n_streams) << 32));
+    let streams_host = random_streams(&mut generator, length, n_streams);
+    let mut gates_host = generator.vector(streams_host.len(), 8.0);
+    gates_host[0] = -100.0;
+    gates_host[1] = 100.0;
+    let streams = bench.dev.upload(&streams_host)?;
+    let gates = bench.dev.upload(&gates_host)?;
+    let output = bench.nan_buffer(length as usize)?;
+    let result = bench.launcher.stream_sum(
+        streams.addr(),
+        gates.addr(),
+        output.addr(),
+        length,
+        n_streams,
+        scale,
+    )?;
+    let device = bench.dev.download(&output)?;
+    let mut check = Check::new(format!("stream sum {n_streams} x {length}"));
+    let reference = stream_sum_reference(&streams_host, &gates_host, length as usize, scale);
+    check_rows(&mut check, "", &reference, &device);
+    Ok(check.report(&bench.timing(&result, None)))
+}
+
+/// Activation buffers of one stream mixer.
+struct MixerBuffers {
+    normalised: DeviceBuffer<f32>,
+    bottleneck: DeviceBuffer<f32>,
+    gates: DeviceBuffer<f32>,
+    output: DeviceBuffer<f32>,
+}
+
+/// Two stream mixers of a 35B-parameter model (4 streams of 2048, rank 256)
+/// as one program over `tokens` tokens of random input: the first reads the
+/// residual, and the second adds an output to it, with the weights that the
+/// first has predicted, and reads the result.
+///
+/// The two write separate buffers, so that every stage can be compared with
+/// the reference computed from the device's output of the preceding stages.
+/// Only the bottleneck, which the activation overwrites, is compared after
+/// two stages. The weights are such that the gates vary over the range of
+/// the sigmoid.
+fn stream_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
+    const WIDTH: u32 = 2048;
+    const STREAMS: u32 = 4;
+    const RANK: u32 = 256;
+    const SCALE: f32 = 1.0 / STREAMS as f32;
+    /// Bound of the derivative of SiLU.
+    const SILU_SLOPE: f64 = 1.1;
+    use RoutedCombination::Concatenate;
+    let elements = WIDTH * STREAMS;
+    let down_rows = (RANK + STREAMS).next_multiple_of(16);
+    let down = ExpertMatrices::generate(bench, MatrixFormat::F16, down_rows, elements, 1)?;
+    let up = ExpertMatrices::generate(bench, MatrixFormat::F16, elements, RANK, 1)?;
+    let weight_bytes = 2 * (down.weight_bytes(1) + up.weight_bytes(1));
+
+    let mut generator = XorShift(0x5899_65CC_7537_4CC3);
+    let norm_host = generator.vector(elements as usize, 0.15);
+    let norm = bench.dev.upload(&norm_host)?;
+    let mut check = Check::new(format!("two stream mixers, {STREAMS} x {WIDTH}"));
+    let mut cycles = Vec::new();
+    for token in 0..tokens {
+        down.evict(bench)?;
+        up.evict(bench)?;
+        let residual_host = random_streams(&mut generator, WIDTH, STREAMS);
+        let part_host = generator.vector(WIDTH as usize, 2.0);
+        let residual = bench.dev.upload(&residual_host)?;
+        let part_output = bench.dev.upload(&part_host)?;
+        let mut mixers = Vec::new();
+        for _ in 0..2 {
+            mixers.push(MixerBuffers {
+                normalised: bench.nan_buffer(elements as usize)?,
+                bottleneck: bench.nan_buffer(down_rows as usize)?,
+                gates: bench.nan_buffer(elements as usize)?,
+                output: bench.nan_buffer(WIDTH as usize)?,
+            });
+        }
+
+        let mut program = bench.launcher.program();
+        let mut addend = None;
+        for buffers in &mixers {
+            let (normalised, bottleneck, gates) = (
+                buffers.normalised.addr(),
+                buffers.bottleneck.addr(),
+                buffers.gates.addr(),
+            );
+            program.stream_norm(
+                &StreamNormBuffers {
+                    residual: residual.addr(),
+                    weight: norm.addr(),
+                    output: normalised,
+                    addend,
+                },
+                WIDTH,
+                STREAMS,
+                STREAM_NORM_EPSILON,
+            )?;
+            program.matvec(
+                down.array.matrix,
+                normalised,
+                None,
+                bottleneck,
+                down_rows,
+                elements,
+            )?;
+            program.scaled_silu(bottleneck, bottleneck, RANK, SCALE)?;
+            program.matvec(up.array.matrix, bottleneck, None, gates, elements, RANK)?;
+            program.stream_sum(
+                normalised,
+                gates,
+                buffers.output.addr(),
+                WIDTH,
+                STREAMS,
+                SCALE,
+            )?;
+            addend = Some(StreamAddend {
+                vector: part_output.addr(),
+                logits: bottleneck + u64::from(RANK) * 4,
+                scale: SCALE,
+            });
+        }
+        cycles.push(program.run()?.timing.execute_dur);
+
+        let updated = bench.dev.download(&residual)?;
+        let mut current = &residual_host;
+        for (index, buffers) in mixers.iter().enumerate() {
+            let context = |stage: &str| format!("token {token}, mixer {index}, {stage} ");
+            let normalised = bench.dev.download(&buffers.normalised)?;
+            let reference = stream_norm_reference(current, &norm_host, WIDTH as usize);
+            check_rows(&mut check, &context("norm"), &reference, &normalised);
+
+            let bottleneck = bench.dev.download(&buffers.bottleneck)?;
+            let mut reference = down.reference(&[0], Concatenate, &normalised, None);
+            for (value, tolerance) in &mut reference[..RANK as usize] {
+                let x = *value * f64::from(SCALE);
+                *value = x * sigmoid(x);
+                *tolerance = SILU_SLOPE * f64::from(SCALE) * *tolerance
+                    + SWIGLU_RELATIVE_TOLERANCE * x.abs();
+            }
+            check_rows(&mut check, &context("bottleneck"), &reference, &bottleneck);
+
+            let gates = bench.dev.download(&buffers.gates)?;
+            let reference = up.reference(&[0], Concatenate, &bottleneck[..RANK as usize], None);
+            check_rows(&mut check, &context("gates"), &reference, &gates);
+
+            let output = bench.dev.download(&buffers.output)?;
+            let reference = stream_sum_reference(&normalised, &gates, WIDTH as usize, SCALE);
+            check_rows(&mut check, &context("sum"), &reference, &output);
+
+            if index == 0 {
+                let logits = &bottleneck[RANK as usize..][..STREAMS as usize];
+                let reference = stream_update_reference(&residual_host, &part_host, logits, SCALE);
+                check_rows(&mut check, &context("update"), &reference, &updated);
+                current = &updated;
+            }
+        }
     }
     let median_cycles = median(&mut cycles);
     Ok(check.report(&format!(

@@ -52,6 +52,16 @@
 //! applies the weights ([`DecodeLauncher::route`],
 //! [`DecodeLauncher::routed_matvec`], [`DecodeLauncher::scaled_swiglu`]).
 //!
+//! # Residuals of several streams
+//!
+//! With hyper-connections a model has several residual streams, of which
+//! each part of a layer reads a gated mean and to each of which its output
+//! is added with a weight of its own. STREAM_NORM adds the output of the
+//! preceding part and normalises every stream; SCALED_SILU is the activation
+//! of the bottleneck from which a matrix-vector product forms the gates; and
+//! STREAM_SUM forms the gated mean ([`DecodeLauncher::stream_norm`],
+//! [`DecodeLauncher::scaled_silu`], [`DecodeLauncher::stream_sum`]).
+//!
 //! # Weight formats
 //!
 //! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
@@ -105,22 +115,24 @@ use crate::abi::{
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
     DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
     DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC,
-    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_PROBE,
+    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
+    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
     DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
     DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs,
     PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
     ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
     Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs,
-    RoutedMatvecArgs, ScaledSwigluArgs, ShortConvolutionArgs, SwigluArgs,
-    convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
-    decode_attention_workspace_bytes, delta_rule_state_bytes, f16_bits_flushed_from_f32_bits,
-    f16_bits_from_f32_bits, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
-    kv_cache_f16_bytes, matvec_splits, matvec_workspace_bytes, program_args_bytes,
-    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
-    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
-    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
-    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs,
+    StreamSumArgs, SwigluArgs, convolution_ring_row_offset, decode_attention_chunks,
+    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, delta_rule_state_bytes,
+    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
+    matvec_workspace_bytes, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
+    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
+    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    rms_norm_workspace_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -928,6 +940,19 @@ impl Extent {
             address,
             bytes,
         }
+    }
+
+    /// The lines that hold `elements` f32 at `address`, which need only be
+    /// 4-byte aligned.
+    fn lines_of(name: &'static str, address: u64, elements: u32) -> Result<Self> {
+        if !address.is_multiple_of(4) {
+            return Err(limit(format!(
+                "{name} at {address:#x} must be 4-byte aligned"
+            )));
+        }
+        let line_offset = address % CACHE_LINE as u64;
+        let bytes = (line_offset + u64::from(elements) * 4).next_multiple_of(CACHE_LINE as u64);
+        Self::new(name, address - line_offset, bytes).check()
     }
 
     /// Checks that the buffer is nonzero, line-aligned and within the
@@ -1876,17 +1901,10 @@ pub fn scaled_swiglu_args(
             "{vectors} vectors of {length} elements must be nonzero and within u32"
         )));
     }
-    if !scales.is_multiple_of(4) {
-        return Err(limit(format!(
-            "scales at {scales:#x} must be 4-byte aligned"
-        )));
-    }
     let output_bytes = u64::from(length) * u64::from(vectors) * 4;
     let gate_up_extent = Extent::new("gate_up", gate_up, 2 * output_bytes).check()?;
     let output_extent = Extent::new("output", output, output_bytes).check()?;
-    let line_offset = scales % CACHE_LINE as u64;
-    let scales_bytes = (line_offset + u64::from(vectors) * 4).next_multiple_of(CACHE_LINE as u64);
-    let scales_extent = Extent::new("scales", scales - line_offset, scales_bytes).check()?;
+    let scales_extent = Extent::lines_of("scales", scales, vectors)?;
     output_extent.check_disjoint(gate_up_extent)?;
     output_extent.check_disjoint(scales_extent)?;
     Ok(ScaledSwigluArgs {
@@ -1897,6 +1915,202 @@ pub fn scaled_swiglu_args(
         scales,
         length,
         vectors,
+    })
+}
+
+/// The vector that [`DECODE_OPERATOR_STREAM_NORM`] adds to each stream of a
+/// residual, and its weight for each: `2 sigmoid(scale logit)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamAddend {
+    /// The vector, of the length of a stream, in f32.
+    pub vector: u64,
+    /// The logits, one f32 for each stream; 4-byte aligned.
+    pub logits: u64,
+    /// The scale of the logits.
+    pub scale: f32,
+}
+
+/// Device buffers of [`DECODE_OPERATOR_STREAM_NORM`], each of the length of
+/// all the streams, in f32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamNormBuffers {
+    /// The streams, one after another; updated when there is an addend, and
+    /// otherwise only read.
+    pub residual: u64,
+    /// The weights of the normalisation, a vector for each stream.
+    pub weight: u64,
+    /// The normalised streams.
+    pub output: u64,
+    /// The addition that precedes the normalisation, if any.
+    pub addend: Option<StreamAddend>,
+}
+
+/// The bytes of `n_streams` streams of `length` f32.
+///
+/// # Errors
+/// [`Error::Limit`] when `length` is not a nonzero multiple of
+/// [`DECODE_BLOCK`], `n_streams` is zero, or the elements exceed `u32`.
+fn check_streams(length: u32, n_streams: u32) -> Result<u64> {
+    check_whole_lines("length", length)?;
+    match length.checked_mul(n_streams) {
+        None | Some(0) => Err(limit(format!(
+            "{n_streams} streams of {length} elements must be nonzero and within u32"
+        ))),
+        Some(elements) => Ok(u64::from(elements) * 4),
+    }
+}
+
+/// Checks that the factor `name` is finite.
+fn check_scale(name: &str, scale: f32) -> Result<()> {
+    if scale.is_finite() {
+        Ok(())
+    } else {
+        Err(limit(format!("{name} ({scale}) must be finite")))
+    }
+}
+
+/// Arguments of [`DECODE_OPERATOR_STREAM_NORM`] for `n_streams` streams of
+/// `length` elements, with the partial sums of squares exchanged through
+/// `workspace`.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `n_streams` is zero, the elements
+/// exceed `u32`, `epsilon` is negative or not finite, the scale of the
+/// logits is not finite, `workspace` is smaller than
+/// [`rms_norm_workspace_bytes`]`(n_shires)`, a buffer is zero, unaligned (the
+/// logits to 4 bytes, the others to 64) or overflows, or any two buffers
+/// that are not both only read overlap.
+pub fn stream_norm_args(
+    n_shires: u32,
+    buffers: &StreamNormBuffers,
+    workspace: DeviceRegion,
+    length: u32,
+    n_streams: u32,
+    epsilon: f32,
+) -> Result<StreamNormArgs> {
+    check_shires(n_shires)?;
+    let bytes = check_streams(length, n_streams)?;
+    if !(epsilon.is_finite() && epsilon >= 0.0) {
+        return Err(limit(format!(
+            "epsilon ({epsilon}) must be finite and non-negative"
+        )));
+    }
+    let workspace_bytes = rms_norm_workspace_bytes(n_shires);
+    if workspace.size < workspace_bytes {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {workspace_bytes} bytes of {n_shires} shires",
+            workspace.size
+        )));
+    }
+    let written = [
+        Extent::new("residual", buffers.residual, bytes).check()?,
+        Extent::new("output", buffers.output, bytes).check()?,
+        Extent::new("workspace", workspace.addr, workspace_bytes).check()?,
+    ];
+    let mut read = vec![Extent::new("weight", buffers.weight, bytes).check()?];
+    if let Some(addend) = &buffers.addend {
+        check_scale("the scale of the logits", addend.scale)?;
+        read.push(Extent::new("addend", addend.vector, u64::from(length) * 4).check()?);
+        read.push(Extent::lines_of("addend logits", addend.logits, n_streams)?);
+    }
+    for (index, buffer) in written.iter().enumerate() {
+        for &other in written[index + 1..].iter().chain(&read) {
+            buffer.check_disjoint(other)?;
+        }
+    }
+    let addend = buffers.addend.unwrap_or(StreamAddend {
+        vector: 0,
+        logits: 0,
+        scale: 0.0,
+    });
+    Ok(StreamNormArgs {
+        operator: DECODE_OPERATOR_STREAM_NORM,
+        n_shires,
+        residual: buffers.residual,
+        weight: buffers.weight,
+        output: buffers.output,
+        addend: addend.vector,
+        addend_logits: addend.logits,
+        workspace: workspace.addr,
+        length,
+        n_streams,
+        epsilon_bits: epsilon.to_bits(),
+        inverse_length_bits: (1.0 / length as f32).to_bits(),
+        addend_scale_bits: addend.scale.to_bits(),
+        reserved: 0,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_SCALED_SILU`] over `length` elements.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `scale` is not finite, a buffer is
+/// zero, unaligned or overflows, or `output` is neither `input` nor disjoint
+/// from it.
+pub fn scaled_silu_args(
+    n_shires: u32,
+    input: u64,
+    output: u64,
+    length: u32,
+    scale: f32,
+) -> Result<ScaledSiluArgs> {
+    check_shires(n_shires)?;
+    check_whole_lines("length", length)?;
+    check_scale("scale", scale)?;
+    let bytes = u64::from(length) * 4;
+    let input_extent = Extent::new("input", input, bytes).check()?;
+    let output_extent = Extent::new("output", output, bytes).check()?;
+    output_extent.check_same_or_disjoint(input_extent)?;
+    Ok(ScaledSiluArgs {
+        operator: DECODE_OPERATOR_SCALED_SILU,
+        n_shires,
+        input,
+        output,
+        length,
+        scale_bits: scale.to_bits(),
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_STREAM_SUM`] over `n_streams` streams of
+/// `length` elements: with `scale = 1 / n_streams`, the mean of the gated
+/// streams.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
+/// nonzero multiple of [`DECODE_BLOCK`], `n_streams` is zero, the elements
+/// exceed `u32`, `scale` is not finite, a buffer is zero, unaligned or
+/// overflows, or `output` overlaps `streams` or `gates`.
+pub fn stream_sum_args(
+    n_shires: u32,
+    streams: u64,
+    gates: u64,
+    output: u64,
+    length: u32,
+    n_streams: u32,
+    scale: f32,
+) -> Result<StreamSumArgs> {
+    check_shires(n_shires)?;
+    let bytes = check_streams(length, n_streams)?;
+    check_scale("scale", scale)?;
+    let output_extent = Extent::new("output", output, u64::from(length) * 4).check()?;
+    for input in [
+        Extent::new("streams", streams, bytes),
+        Extent::new("gates", gates, bytes),
+    ] {
+        output_extent.check_disjoint(input.check()?)?;
+    }
+    Ok(StreamSumArgs {
+        operator: DECODE_OPERATOR_STREAM_SUM,
+        n_shires,
+        streams,
+        gates,
+        output,
+        length,
+        n_streams,
+        scale_bits: scale.to_bits(),
+        reserved: 0,
     })
 }
 
@@ -2624,6 +2838,9 @@ pub enum DecodeOperator {
     Route,
     RoutedMatvec,
     ScaledSwiglu,
+    StreamNorm,
+    ScaledSilu,
+    StreamSum,
 }
 
 impl DecodeOperator {
@@ -2648,6 +2865,9 @@ impl DecodeOperator {
         DecodeOperator::Route,
         DecodeOperator::RoutedMatvec,
         DecodeOperator::ScaledSwiglu,
+        DecodeOperator::StreamNorm,
+        DecodeOperator::ScaledSilu,
+        DecodeOperator::StreamSum,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -2672,6 +2892,9 @@ impl DecodeOperator {
             DecodeOperator::Route => DECODE_OPERATOR_ROUTE,
             DecodeOperator::RoutedMatvec => DECODE_OPERATOR_ROUTED_MATVEC,
             DecodeOperator::ScaledSwiglu => DECODE_OPERATOR_SCALED_SWIGLU,
+            DecodeOperator::StreamNorm => DECODE_OPERATOR_STREAM_NORM,
+            DecodeOperator::ScaledSilu => DECODE_OPERATOR_SCALED_SILU,
+            DecodeOperator::StreamSum => DECODE_OPERATOR_STREAM_SUM,
         }
     }
 
@@ -2697,6 +2920,9 @@ impl DecodeOperator {
             DecodeOperator::Route => "ROUTE",
             DecodeOperator::RoutedMatvec => "ROUTED_MATVEC",
             DecodeOperator::ScaledSwiglu => "SCALED_SWIGLU",
+            DecodeOperator::StreamNorm => "STREAM_NORM",
+            DecodeOperator::ScaledSilu => "SCALED_SILU",
+            DecodeOperator::StreamSum => "STREAM_SUM",
         }
     }
 
@@ -3418,6 +3644,70 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.launch(DecodeOperator::ScaledSwiglu, &args)
     }
 
+    /// [`DECODE_OPERATOR_STREAM_NORM`], with the launcher's workspace;
+    /// see [`stream_norm_args`].
+    ///
+    /// # Errors
+    /// As [`stream_norm_args`]; launch and transport errors.
+    pub fn stream_norm(
+        &self,
+        buffers: &StreamNormBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<LaunchResult> {
+        let workspace = self.rms_norm_workspace;
+        let args = stream_norm_args(
+            self.n_shires,
+            buffers,
+            workspace,
+            length,
+            n_streams,
+            epsilon,
+        )?;
+        self.launch(DecodeOperator::StreamNorm, &args)
+    }
+
+    /// [`DECODE_OPERATOR_SCALED_SILU`]; see [`scaled_silu_args`].
+    ///
+    /// # Errors
+    /// As [`scaled_silu_args`]; launch and transport errors.
+    pub fn scaled_silu(
+        &self,
+        input: u64,
+        output: u64,
+        length: u32,
+        scale: f32,
+    ) -> Result<LaunchResult> {
+        let args = scaled_silu_args(self.n_shires, input, output, length, scale)?;
+        self.launch(DecodeOperator::ScaledSilu, &args)
+    }
+
+    /// [`DECODE_OPERATOR_STREAM_SUM`]; see [`stream_sum_args`].
+    ///
+    /// # Errors
+    /// As [`stream_sum_args`]; launch and transport errors.
+    pub fn stream_sum(
+        &self,
+        streams: u64,
+        gates: u64,
+        output: u64,
+        length: u32,
+        n_streams: u32,
+        scale: f32,
+    ) -> Result<LaunchResult> {
+        let args = stream_sum_args(
+            self.n_shires,
+            streams,
+            gates,
+            output,
+            length,
+            n_streams,
+            scale,
+        )?;
+        self.launch(DecodeOperator::StreamSum, &args)
+    }
+
     /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -3892,6 +4182,64 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::ScaledSwiglu, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_STREAM_NORM`], with the launcher's workspace;
+    /// see [`stream_norm_args`].
+    ///
+    /// # Errors
+    /// As [`stream_norm_args`]; [`Error::Limit`] when the program is full.
+    pub fn stream_norm(
+        &mut self,
+        buffers: &StreamNormBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        let workspace = self.launcher.rms_norm_workspace;
+        let args = stream_norm_args(
+            self.launcher.n_shires,
+            buffers,
+            workspace,
+            length,
+            n_streams,
+            epsilon,
+        )?;
+        self.push(DecodeOperator::StreamNorm, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_SCALED_SILU`]; see [`scaled_silu_args`].
+    ///
+    /// # Errors
+    /// As [`scaled_silu_args`]; [`Error::Limit`] when the program is full.
+    pub fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
+        let args = scaled_silu_args(self.launcher.n_shires, input, output, length, scale)?;
+        self.push(DecodeOperator::ScaledSilu, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_STREAM_SUM`]; see [`stream_sum_args`].
+    ///
+    /// # Errors
+    /// As [`stream_sum_args`]; [`Error::Limit`] when the program is full.
+    pub fn stream_sum(
+        &mut self,
+        streams: u64,
+        gates: u64,
+        output: u64,
+        length: u32,
+        n_streams: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let args = stream_sum_args(
+            self.launcher.n_shires,
+            streams,
+            gates,
+            output,
+            length,
+            n_streams,
+            scale,
+        )?;
+        self.push(DecodeOperator::StreamSum, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -4033,6 +4381,26 @@ pub(crate) trait OperatorQueue {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()>;
 
+    fn stream_norm(
+        &mut self,
+        buffers: &StreamNormBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()>;
+
+    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()>;
+
+    fn stream_sum(
+        &mut self,
+        streams: u64,
+        gates: u64,
+        output: u64,
+        length: u32,
+        n_streams: u32,
+        scale: f32,
+    ) -> Result<()>;
+
     fn scaled_swiglu(
         &mut self,
         gate_up: u64,
@@ -4131,6 +4499,33 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeLauncher::routed_matvec(*self, weights, slots, combination, buffers).map(drop)
+    }
+
+    fn stream_norm(
+        &mut self,
+        buffers: &StreamNormBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeLauncher::stream_norm(*self, buffers, length, n_streams, epsilon).map(drop)
+    }
+
+    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
+        DecodeLauncher::scaled_silu(*self, input, output, length, scale).map(drop)
+    }
+
+    fn stream_sum(
+        &mut self,
+        streams: u64,
+        gates: u64,
+        output: u64,
+        length: u32,
+        n_streams: u32,
+        scale: f32,
+    ) -> Result<()> {
+        DecodeLauncher::stream_sum(*self, streams, gates, output, length, n_streams, scale)
+            .map(drop)
     }
 
     fn scaled_swiglu(
@@ -4240,6 +4635,32 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeProgram::routed_matvec(self, weights, slots, combination, buffers)
+    }
+
+    fn stream_norm(
+        &mut self,
+        buffers: &StreamNormBuffers,
+        length: u32,
+        n_streams: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        DecodeProgram::stream_norm(self, buffers, length, n_streams, epsilon)
+    }
+
+    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
+        DecodeProgram::scaled_silu(self, input, output, length, scale)
+    }
+
+    fn stream_sum(
+        &mut self,
+        streams: u64,
+        gates: u64,
+        output: u64,
+        length: u32,
+        n_streams: u32,
+        scale: f32,
+    ) -> Result<()> {
+        DecodeProgram::stream_sum(self, streams, gates, output, length, n_streams, scale)
     }
 
     fn scaled_swiglu(
@@ -4588,6 +5009,116 @@ mod tests {
         assert!(is_limit(build(scales - 4 + 64, scales + 32)));
         assert!(is_limit(scaled_swiglu_args(
             32, BASE, output, scales, 512, 0
+        )));
+    }
+
+    #[test]
+    fn stream_norm_buffers_are_disjoint_where_written() {
+        // Four streams of 2048 elements: 32 KiB each buffer, 8 KiB the addend.
+        let buffers = StreamNormBuffers {
+            residual: BASE,
+            weight: BASE + 0x1_0000,
+            output: BASE + 0x2_0000,
+            addend: Some(StreamAddend {
+                vector: BASE + 0x3_0000,
+                logits: BASE + 0x4_0400,
+                scale: 0.25,
+            }),
+        };
+        let workspace = DeviceRegion {
+            addr: BASE + 0x5_0000,
+            size: rms_norm_workspace_bytes(32),
+        };
+        let build = |buffers: &StreamNormBuffers, workspace| {
+            stream_norm_args(32, buffers, workspace, 2048, 4, 1e-6)
+        };
+        let args = build(&buffers, workspace).unwrap();
+        assert_eq!((args.length, args.n_streams), (2048, 4));
+        assert_eq!(args.addend_logits, BASE + 0x4_0400);
+        assert_eq!(f32::from_bits(args.addend_scale_bits), 0.25);
+        assert_eq!(f32::from_bits(args.inverse_length_bits), 1.0 / 2048.0);
+
+        let without = StreamNormBuffers {
+            addend: None,
+            ..buffers
+        };
+        let args = build(&without, workspace).unwrap();
+        assert_eq!((args.addend, args.addend_logits), (0, 0));
+
+        let with_addend = |vector, logits, scale| StreamNormBuffers {
+            addend: Some(StreamAddend {
+                vector,
+                logits,
+                scale,
+            }),
+            ..buffers
+        };
+        let (vector, logits) = (BASE + 0x3_0000, BASE + 0x4_0400);
+        for invalid in [
+            // In place, or over the last stream of the residual.
+            StreamNormBuffers {
+                output: BASE,
+                ..without
+            },
+            StreamNormBuffers {
+                weight: BASE + 0x7FC0,
+                ..without
+            },
+            StreamNormBuffers {
+                output: workspace.addr,
+                ..without
+            },
+            with_addend(BASE + 0x2_0000, logits, 0.25),
+            with_addend(vector, BASE + 0x7FFC, 0.25),
+            with_addend(vector, logits + 2, 0.25),
+            with_addend(vector, 0, 0.25),
+            with_addend(0, logits, 0.25),
+            with_addend(vector, logits, f32::NAN),
+        ] {
+            assert!(is_limit(build(&invalid, workspace)), "{invalid:?}");
+        }
+        let short = DeviceRegion {
+            size: workspace.size - 64,
+            ..workspace
+        };
+        assert!(is_limit(build(&buffers, short)));
+        for (length, n_streams) in [(2048, 0), (2040, 4), (1 << 30, 4)] {
+            assert!(is_limit(stream_norm_args(
+                32, &without, workspace, length, n_streams, 1e-6
+            )));
+        }
+    }
+
+    #[test]
+    fn stream_sum_output_is_disjoint_from_its_inputs() {
+        let build = |output| stream_sum_args(32, BASE, BASE + 0x1_0000, output, 2048, 4, 0.25);
+        let args = build(BASE + 0x8000).unwrap();
+        assert_eq!(f32::from_bits(args.scale_bits), 0.25);
+        assert!(is_limit(build(BASE + 0x6000)));
+        assert!(is_limit(build(BASE + 0x1_0000)));
+        assert!(is_limit(stream_sum_args(
+            32,
+            BASE,
+            BASE + 0x1_0000,
+            BASE + 0x8000,
+            2048,
+            0,
+            0.25
+        )));
+    }
+
+    #[test]
+    fn scaled_silu_is_in_place_or_disjoint() {
+        assert!(scaled_silu_args(32, BASE, BASE, 256, 0.25).is_ok());
+        assert!(scaled_silu_args(32, BASE, BASE + 1024, 256, 0.25).is_ok());
+        assert!(is_limit(scaled_silu_args(32, BASE, BASE + 64, 256, 0.25)));
+        assert!(is_limit(scaled_silu_args(32, BASE, BASE, 260, 0.25)));
+        assert!(is_limit(scaled_silu_args(
+            32,
+            BASE,
+            BASE,
+            256,
+            f32::INFINITY
         )));
     }
 

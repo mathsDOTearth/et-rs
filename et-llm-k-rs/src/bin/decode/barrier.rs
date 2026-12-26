@@ -215,8 +215,9 @@ impl Barrier {
 
 /// Waits until every worker of shire `shire`, this worker's own, has
 /// reached this barrier: the shire-local barrier of a cooperative
-/// `DECODE_OPERATOR_RMS_NORM` (`et_llm::abi::RMS_NORM_FLB_SHIRE`). Returns
-/// `false` if the wait timed out, after which the launch must be abandoned.
+/// `DECODE_OPERATOR_RMS_NORM` and of `DECODE_OPERATOR_STREAM_NORM`
+/// (`et_llm::abi::RMS_NORM_FLB_SHIRE`). Returns `false` if the wait timed
+/// out, after which the launch must be abandoned.
 ///
 /// The last worker to arrive sends a credit to FCC `BARRIER_FCC_RELEASE`
 /// of every worker of the shire. Between two calls of [`Barrier::wait`]
@@ -224,7 +225,8 @@ impl Barrier {
 /// barrier: it is sent only once every worker of the shire has consumed
 /// the preceding release, and the following release is sent only once
 /// every worker of the launch, and so every worker of this shire, has
-/// consumed it.
+/// consumed it. Consecutive calls are likewise distinct, since a worker
+/// arrives at the second only after it has consumed the credit of the first.
 ///
 /// # Safety
 /// Every worker of the shire must call this function the same number of

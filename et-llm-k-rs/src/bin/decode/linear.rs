@@ -95,7 +95,7 @@
 //! # Prefetch
 //!
 //! With a nonzero `prefetch_lead_bytes`, a
-//! [`RollingPrefetch`](crate::prefetch::RollingPrefetch) accompanies
+//! [`RollingPrefetch`] accompanies
 //! the loads of each item: before each block of columns (Q4_K chunk, Q6_K
 //! quarter) it issues the PrefetchVA to L2, of up to 16 lines each, that
 //! bring the requested lines to at least the lead beyond the start of the

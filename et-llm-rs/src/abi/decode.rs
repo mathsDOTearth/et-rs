@@ -241,8 +241,17 @@ pub const DECODE_OPERATOR_ROUTED_MATVEC: u32 = 17;
 /// `h_v = scale_v silu(gate_v) * up_v` for several vectors
 /// ([`ScaledSwigluArgs`]).
 pub const DECODE_OPERATOR_SCALED_SWIGLU: u32 = 18;
+/// RMS normalisation of each stream of a residual with a weight vector of
+/// its own, optionally after the weighted addition of one vector to every
+/// stream ([`StreamNormArgs`]).
+pub const DECODE_OPERATOR_STREAM_NORM: u32 = 19;
+/// `y = silu(scale x)` ([`ScaledSiluArgs`]).
+pub const DECODE_OPERATOR_SCALED_SILU: u32 = 20;
+/// Sum of the streams of a residual, each element weighted by the sigmoid
+/// of its gate ([`StreamSumArgs`]).
+pub const DECODE_OPERATOR_STREAM_SUM: u32 = 21;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 19;
+pub const DECODE_OPERATORS: u32 = 22;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -530,7 +539,8 @@ unsafe impl DeviceArgs for RmsNormArgs {}
 const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
 
 /// FLB counter of each shire at which the Minions of a cooperative
-/// [`DECODE_OPERATOR_RMS_NORM`] meet ([`RmsNormArgs`]). The last to arrive
+/// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]) or of a
+/// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]) meet. The last to arrive
 /// sends one credit to FCC [`BARRIER_FCC_RELEASE`] of every Minion of its
 /// shire, and each waits for that credit. The credit cannot be confused
 /// with a release of the device-wide barrier: that release follows the
@@ -543,14 +553,14 @@ const _: () = assert!(
         && RMS_NORM_FLB_SHIRE != BARRIER_FLB_COLLECTORS
 );
 
-/// Bytes of the workspace of a cooperative [`DECODE_OPERATOR_RMS_NORM`] on
-/// `n_shires` shires: one line per Minion.
+/// Bytes of the workspace of a cooperative [`DECODE_OPERATOR_RMS_NORM`], or
+/// of a [`DECODE_OPERATOR_STREAM_NORM`], on `n_shires` shires: one line per Minion.
 pub const fn rms_norm_workspace_bytes(n_shires: u32) -> u64 {
     n_shires as u64 * MINIONS_PER_SHIRE as u64 * 64
 }
 
 /// Byte offset, within the workspace of a cooperative
-/// [`DECODE_OPERATOR_RMS_NORM`], of the line of partial sums of Minion
+/// [`DECODE_OPERATOR_RMS_NORM`] or of a [`DECODE_OPERATOR_STREAM_NORM`], of the line of partial sums of Minion
 /// `minion` of shire `shire`.
 pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
     (shire as u64 * MINIONS_PER_SHIRE as u64 + minion as u64) * 64
@@ -1003,6 +1013,129 @@ pub struct ScaledSwigluArgs {
 // SAFETY: repr(C), two u32, three u64 and two u32 fields, no padding.
 unsafe impl DeviceArgs for ScaledSwigluArgs {}
 const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() == 40);
+
+/// Arguments of [`DECODE_OPERATOR_STREAM_NORM`]: for each stream `s` of the
+/// `n_streams` consecutive vectors `x_s` of `length` elements at `residual`,
+/// each with a weight vector `w_s` of its own,
+///
+/// ```text
+/// x_s      = x_s + 2 sigmoid(addend_scale z_s) a        with an addend a
+/// output_s = w_s x_s / sqrt(sum x_s^2 / length + epsilon)
+/// ```
+///
+/// with `z` the `n_streams` elements at `addend_logits`. The sums `x_s` are
+/// written back to `residual`; without an addend the residual is only read.
+///
+/// Stream `s` is evaluated by the 32 Minions of shire `s % n_shires`; Minion
+/// `m` updates lines `m, m + 32, ..` of the stream, sums their squares into
+/// its line of the workspace ([`rms_norm_partial_offset`]), and normalises
+/// the same lines after the shire-local barrier of [`RMS_NORM_FLB_SHIRE`].
+/// Each line of the residual is thus read once, for the addition and the
+/// normalisation together. The other shires are idle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamNormArgs {
+    /// [`DECODE_OPERATOR_STREAM_NORM`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the streams, `n_streams length` f32.
+    pub residual: u64,
+    /// Device address of the weights, `n_streams length` f32.
+    pub weight: u64,
+    /// Device address of the normalised streams, `n_streams length` f32;
+    /// disjoint from every other buffer.
+    pub output: u64,
+    /// Device address of the vector added to every stream, `length` f32;
+    /// zero for none.
+    pub addend: u64,
+    /// Device address of the logits of the weights of the addend,
+    /// `n_streams` f32, 4-byte aligned; zero without an addend.
+    pub addend_logits: u64,
+    /// Device address of the workspace, at least
+    /// [`rms_norm_workspace_bytes`]`(n_shires)` bytes, line-aligned.
+    pub workspace: u64,
+    /// Elements of each stream; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Streams; nonzero.
+    pub n_streams: u32,
+    /// Bit pattern of the f32 `epsilon`.
+    pub epsilon_bits: u32,
+    /// Bit pattern of the f32 `1 / length`.
+    pub inverse_length_bits: u32,
+    /// Bit pattern of the f32 `addend_scale`.
+    pub addend_scale_bits: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, six u64 and six u32 fields, no padding.
+unsafe impl DeviceArgs for StreamNormArgs {}
+const _: () = assert!(core::mem::size_of::<StreamNormArgs>() == 80);
+
+/// Arguments of [`DECODE_OPERATOR_SCALED_SILU`]:
+/// `output[i] = silu(scale input[i])`.
+///
+/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
+/// `output` may equal `input`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledSiluArgs {
+    /// [`DECODE_OPERATOR_SCALED_SILU`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the input, `length` f32.
+    pub input: u64,
+    /// Device address of the output, `length` f32.
+    pub output: u64,
+    /// Elements; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Bit pattern of the f32 `scale`.
+    pub scale_bits: u32,
+}
+
+// SAFETY: repr(C), two u32, two u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for ScaledSiluArgs {}
+const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() == 32);
+
+/// Arguments of [`DECODE_OPERATOR_STREAM_SUM`]: for the `n_streams`
+/// consecutive vectors `x_s` of `streams` and `z_s` of `gates`, of `length`
+/// elements,
+///
+/// ```text
+/// output[i] = scale sum_s x_s[i] sigmoid(z_s[i])
+/// ```
+///
+/// Line `l` of the output is computed by worker `l % (32 n_shires)`, in
+/// ascending order of the streams. The output overlaps neither input.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamSumArgs {
+    /// [`DECODE_OPERATOR_STREAM_SUM`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the streams, `n_streams length` f32.
+    pub streams: u64,
+    /// Device address of the gates before the sigmoid, `n_streams length`
+    /// f32.
+    pub gates: u64,
+    /// Device address of the output, `length` f32.
+    pub output: u64,
+    /// Elements of each stream; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Streams; nonzero.
+    pub n_streams: u32,
+    /// Bit pattern of the f32 `scale`.
+    pub scale_bits: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.
+unsafe impl DeviceArgs for StreamSumArgs {}
+const _: () = assert!(core::mem::size_of::<StreamSumArgs>() == 48);
 
 /// Key of the f32 bit pattern `bits` whose order as a signed integer is that
 /// of the f32 values: the two zeros are equal, and every NaN is above
@@ -1634,6 +1767,9 @@ const _: () = assert!(core::mem::size_of::<GateArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RouteArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<StreamNormArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<StreamSumArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -1664,6 +1800,9 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_ROUTE
             | DECODE_OPERATOR_ROUTED_MATVEC
             | DECODE_OPERATOR_SCALED_SWIGLU
+            | DECODE_OPERATOR_STREAM_NORM
+            | DECODE_OPERATOR_SCALED_SILU
+            | DECODE_OPERATOR_STREAM_SUM
     )
 }
 
@@ -2365,7 +2504,9 @@ mod tests {
             .collect();
         assert_eq!(
             allowed,
-            [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            [
+                0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+            ]
         );
         assert_eq!(
             program_record_offset(DECODE_OPERATORS - 1) + 16,

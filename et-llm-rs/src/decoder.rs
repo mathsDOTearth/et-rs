@@ -53,6 +53,25 @@
 //! ROUTED_MATVEC  g, routing -> x  (+ x)  sum of the down projections
 //! ```
 //!
+//! A model with hyper-connections ([`StreamShape`]) has several residual
+//! streams `x_s` in place of `x`. Each normalisation is replaced by a mixer
+//! ([`StreamMixer`]) that reads a gated mean of the normalised streams, and
+//! the output `y` of each part of a layer, written in place of `x` above, is
+//! added to every stream with a weight that the mixer has predicted:
+//!
+//! ```text
+//! STREAM_NORM  x_s, y, i -> x_s, n_s   x_s += 2 sigmoid(i_s / n) y, then norm
+//! MATVEC       n -> r, i               bottleneck and logits of the weights
+//! SCALED_SILU  r -> r                  silu(r / n)
+//! MATVEC       r -> z                  gate of each element of each stream
+//! STREAM_SUM   n_s, z_s -> h           mean of n_s sigmoid(z_s)
+//! ```
+//!
+//! with `n` the number of streams. The addition of the output of one part is
+//! issued with the normalisation that the next part begins with, or with
+//! that of the logits, as the two read the same lines. The first mixer of
+//! the first layer adds nothing.
+//!
 //! The recurrent state of a Gated DeltaNet layer is that of the latest
 //! token evaluated. A model with such layers must therefore be given the
 //! tokens of a sequence at consecutive positions from zero, each once;
@@ -101,7 +120,7 @@
 //! [`pack_q6_k_matrix`]: crate::decode::pack_q6_k_matrix
 
 use et_soc1::transport::Transport;
-use et_soc1::{DeviceBuffer, DeviceRegion, Result};
+use et_soc1::{Device, DeviceBuffer, DeviceRegion, Result};
 
 use crate::abi::{DECODE_BLOCK, ROUTING_BYTES, ROUTING_SCALES_OFFSET};
 use crate::decode::{
@@ -109,7 +128,7 @@ use crate::decode::{
     DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers, GateNorm,
     HeadShape, LaunchProfile, MatrixArray, MatrixShape, OperatorQueue, PhaseTotal,
     RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape,
-    check_whole_lines, limit,
+    StreamAddend, StreamNormBuffers, check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -265,6 +284,49 @@ impl MixtureShape {
     }
 }
 
+/// Dimensions of a residual of several streams (hyper-connections).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamShape {
+    /// Number of streams, each of [`DecoderShape::embedding_length`].
+    pub count: u32,
+    /// Rank of the bottleneck from which the gates of the streams are
+    /// computed; a nonzero multiple of [`DECODE_BLOCK`].
+    pub rank: u32,
+}
+
+impl StreamShape {
+    /// Rows of [`StreamMixer::down`] for a part of a layer: the bottleneck,
+    /// then the logit of the weight of each stream, then rows of zeros up to a
+    /// multiple of [`DECODE_BLOCK`]. `u32::MAX` if the count overflows.
+    pub fn down_rows(&self) -> u32 {
+        self.rank
+            .checked_add(self.count)
+            .and_then(|rows| rows.checked_next_multiple_of(DECODE_BLOCK))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The factor `1 / count` of the mean over the streams, by which the
+    /// projections of the bottleneck are scaled also.
+    pub fn mean_scale(&self) -> f32 {
+        1.0 / self.count as f32
+    }
+
+    fn validate(&self, embedding_length: u32) -> Result<()> {
+        check_whole_lines("the rank of the stream mixers", self.rank)?;
+        if self.count == 0
+            || self.down_rows() == u32::MAX
+            || embedding_length.checked_mul(self.count).is_none()
+        {
+            return Err(limit(format!(
+                "{} streams of {embedding_length} elements and rank {} must be nonzero and \
+                 within u32",
+                self.count, self.rank
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Dimensions and constants of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecoderShape {
@@ -293,9 +355,18 @@ pub struct DecoderShape {
     pub delta_net: Option<DeltaNetShape>,
     /// The mixtures of experts; `None` when the model has none.
     pub mixture: Option<MixtureShape>,
+    /// The streams of the residual; `None` for the usual single one, to
+    /// which the output of each part of a layer is added unscaled.
+    pub streams: Option<StreamShape>,
 }
 
 impl DecoderShape {
+    /// f32 elements of the residual: `embedding_length` for each stream.
+    pub fn residual_length(&self) -> u32 {
+        self.embedding_length
+            .saturating_mul(self.streams.map_or(1, |streams| streams.count))
+    }
+
     /// f32 elements of the concatenated query, key and value projections.
     pub fn qkv_length(&self) -> u32 {
         self.heads.qkv_elements() as u32
@@ -333,6 +404,9 @@ impl DecoderShape {
         }
         if let Some(mixture) = &self.mixture {
             mixture.validate()?;
+        }
+        if let Some(streams) = &self.streams {
+            streams.validate(self.embedding_length)?;
         }
         Ok(())
     }
@@ -479,16 +553,47 @@ pub enum FeedForward {
     Mixture(MixtureLayer),
 }
 
+/// Device addresses of the weights with which one part of a model reads a
+/// residual of several streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamMixer {
+    /// Weights of the RMS normalisations of the streams,
+    /// [`DecoderShape::residual_length`] f32.
+    pub norm: u64,
+    /// Packed projection of the normalised streams, of
+    /// [`DecoderShape::residual_length`] columns: for a part of a layer,
+    /// [`StreamShape::down_rows`] rows, and for the logits, which add nothing
+    /// to the streams, the [`rank`](StreamShape::rank) rows of the bottleneck
+    /// alone.
+    pub down: DeviceMatrix,
+    /// Packed projection of the bottleneck to the gates of the streams:
+    /// [`DecoderShape::residual_length`] rows of
+    /// [`rank`](StreamShape::rank) columns.
+    pub up: DeviceMatrix,
+}
+
+/// How a part of a model reads its input from the residual. Further ways may
+/// be added in minor releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResidualInput {
+    /// The RMS normalisation of a residual of one stream, with the address of
+    /// its weight of `embedding_length` f32.
+    Norm(u64),
+    /// The gated mean of the normalised streams; in a model with
+    /// [`DecoderShape::streams`].
+    Streams(StreamMixer),
+}
+
 /// Device addresses of the weights and the sequence state of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecoderLayer {
-    /// Weight of the normalisation before the token mixer,
-    /// `embedding_length` f32.
-    pub mixer_norm: u64,
+    /// Input of the token mixer.
+    pub mixer_input: ResidualInput,
     /// The token mixer.
     pub mixer: TokenMixer,
-    /// Feed-forward norm weight, `embedding_length` f32.
-    pub feed_forward_norm: u64,
+    /// Input of the feed-forward network.
+    pub feed_forward_input: ResidualInput,
     /// The feed-forward network.
     pub feed_forward: FeedForward,
 }
@@ -501,8 +606,8 @@ pub struct DecoderWeights {
     pub rope_table: DeviceRegion,
     /// The layers, in order of evaluation.
     pub layers: Vec<DecoderLayer>,
-    /// Final norm weight, `embedding_length` f32.
-    pub output_norm: u64,
+    /// Input of the output projection.
+    pub output_input: ResidualInput,
     /// Packed output projection: `vocabulary_size` rows of
     /// `embedding_length` columns.
     pub output: DeviceMatrix,
@@ -517,12 +622,30 @@ pub struct MixtureActivations {
     pub routing: DeviceBuffer<u32>,
 }
 
+/// Activation buffers of a residual of several streams.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamActivations {
+    /// The normalised streams, [`DecoderShape::residual_length`] f32.
+    pub normalised: DeviceBuffer<f32>,
+    /// The bottleneck, then the logits of the weights with which the output
+    /// of the current part of a layer is to be added to the streams,
+    /// [`StreamShape::down_rows`] f32.
+    pub bottleneck: DeviceBuffer<f32>,
+    /// Gates of the streams before the sigmoid,
+    /// [`DecoderShape::residual_length`] f32.
+    pub gates: DeviceBuffer<f32>,
+    /// Output of the latest part of a layer, `embedding_length` f32.
+    pub part_output: DeviceBuffer<f32>,
+}
+
 /// Activation buffers shared by every layer.
 #[derive(Clone, Copy, Debug)]
 pub struct DecoderActivations {
-    /// The residual stream `x`, into which the caller writes the embedding.
+    /// The residual `x`, [`DecoderShape::residual_length`] f32, into every
+    /// stream of which the caller writes the embedding.
     pub residual: DeviceBuffer<f32>,
-    /// The normalised residual `h`.
+    /// The normalised residual `h`, or the gated mean of the normalised
+    /// streams.
     pub normalised: DeviceBuffer<f32>,
     /// Query, key, value and gate projections of an attention, or the
     /// convolved queries, keys and values of a Gated DeltaNet.
@@ -538,6 +661,8 @@ pub struct DecoderActivations {
     pub gated: DeviceBuffer<f32>,
     /// Buffers of the mixtures; `None` when the model has none.
     pub mixture: Option<MixtureActivations>,
+    /// Buffers of the streams; `None` when the residual is a single one.
+    pub streams: Option<StreamActivations>,
     /// Logits, written by [`Decoder::logits`].
     pub logits: DeviceBuffer<f32>,
     /// Workspace of the attention operator.
@@ -553,7 +678,17 @@ impl DecoderActivations {
         launcher: &DecodeLauncher<'_, Tr>,
         shape: &DecoderShape,
     ) -> Result<Self> {
-        let dev = launcher.device();
+        let activations = Self::allocate(launcher.device(), shape)?;
+        // As for the workspaces of the launcher, no dirty line left by an
+        // earlier process may be written back over the partial results of a
+        // split attention.
+        launcher.evict_workspace(activations.workspace)?;
+        Ok(activations)
+    }
+
+    /// Allocates the buffers of `shape` on `dev`, without evicting the
+    /// attention workspace.
+    fn allocate<Tr: Transport>(dev: &Device<Tr>, shape: &DecoderShape) -> Result<Self> {
         let embedding_length = shape.embedding_length as usize;
         let mut gated_length = u64::from(shape.feed_forward_length);
         let mut mixture_activations = None;
@@ -564,11 +699,17 @@ impl DecoderActivations {
                 routing: dev.alloc_array(ROUTING_BYTES as usize / 4)?,
             });
         }
-        // As for the workspaces of the launcher, no dirty line left by an
-        // earlier process may be written back over the partial results of a
-        // split attention.
+        let residual_length = shape.residual_length() as usize;
+        let mut stream_activations = None;
+        if let Some(streams) = &shape.streams {
+            stream_activations = Some(StreamActivations {
+                normalised: dev.alloc_array(residual_length)?,
+                bottleneck: dev.alloc_array(streams.down_rows() as usize)?,
+                gates: dev.alloc_array(residual_length)?,
+                part_output: dev.alloc_array(embedding_length)?,
+            });
+        }
         let workspace = dev.alloc(shape.heads.attention_workspace_bytes())?;
-        launcher.evict_workspace(workspace)?;
         // The gate projection of an attention has the length of its output.
         let mut qkv_length = shape.heads.qkv_elements() + shape.heads.query_elements();
         let mut mixed_length = shape.heads.query_elements();
@@ -577,13 +718,14 @@ impl DecoderActivations {
             mixed_length = mixed_length.max(delta_net.heads.output_elements());
         }
         Ok(Self {
-            residual: dev.alloc_array(embedding_length)?,
+            residual: dev.alloc_array(residual_length)?,
             normalised: dev.alloc_array(embedding_length)?,
             qkv: dev.alloc_array(qkv_length as usize)?,
             mixed: dev.alloc_array(mixed_length as usize)?,
             gate_up: dev.alloc_array(2 * gated_length as usize)?,
             gated: dev.alloc_array(gated_length as usize)?,
             mixture: mixture_activations,
+            streams: stream_activations,
             logits: dev.alloc_array(shape.vocabulary_size as usize)?,
             workspace,
         })
@@ -606,9 +748,24 @@ pub struct Decoder<'a, Tr: Transport> {
     schedule: DecodeSchedule,
 }
 
+/// Checks that `input`, that of the part of a model named `part`, reads a
+/// residual of the kind that `shape` has.
+fn check_input(shape: &DecoderShape, part: &str, input: &ResidualInput) -> Result<()> {
+    if matches!(input, ResidualInput::Streams(_)) == shape.streams.is_some() {
+        Ok(())
+    } else {
+        Err(limit(format!(
+            "{part} and the shape of the model differ in having several residual streams"
+        )))
+    }
+}
+
 /// Checks that `shape` has the dimensions of the networks of `layer`, of
-/// index `index`.
+/// index `index`, and a residual of the kind that they read.
 fn check_layer(shape: &DecoderShape, index: usize, layer: &DecoderLayer) -> Result<()> {
+    for input in [&layer.mixer_input, &layer.feed_forward_input] {
+        check_input(shape, &format!("layer {index}"), input)?;
+    }
     if matches!(layer.mixer, TokenMixer::DeltaNet(_)) && shape.delta_net.is_none() {
         return Err(limit(format!(
             "layer {index} is a Gated DeltaNet, of which the model has no shape"
@@ -645,8 +802,10 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// `weights` has no layers, a Gated DeltaNet layer for which `shape`
     /// has no [`delta_net`](DecoderShape::delta_net), a mixture for which it
     /// has no [`mixture`](DecoderShape::mixture) or which differs from it in
-    /// having a shared expert, or a dense network of zero
-    /// [`feed_forward_length`](DecoderShape::feed_forward_length); allocation
+    /// having a shared expert, a dense network of zero
+    /// [`feed_forward_length`](DecoderShape::feed_forward_length), or an input
+    /// that differs from [`streams`](DecoderShape::streams) in the kind of
+    /// residual; allocation
     /// errors; launch and transport errors evicting the attention workspace.
     pub fn new(
         launcher: DecodeLauncher<'a, Tr>,
@@ -660,6 +819,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         for (index, layer) in weights.layers.iter().enumerate() {
             check_layer(&shape, index, layer)?;
         }
+        check_input(&shape, "the output projection", &weights.output_input)?;
         let activations = DecoderActivations::alloc(&launcher, &shape)?;
         Ok(Self {
             launcher,
@@ -763,7 +923,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`crate::abi::PROGRAM_MAX_PHASES`] phases.
     pub fn program(&self, position: u32, logits: bool) -> Result<DecodeProgram<'_, 'a, Tr>> {
         let mut program = self.launcher.program();
-        self.issue_step(&mut program, position, logits)?;
+        self.issuer().issue_step(&mut program, position, logits)?;
         Ok(program)
     }
 
@@ -780,12 +940,70 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         match self.schedule {
             DecodeSchedule::Launches => {
                 let mut queue = &self.launcher;
-                self.issue_step(&mut queue, position, logits)
+                self.issuer().issue_step(&mut queue, position, logits)
             }
             DecodeSchedule::Program => self.program(position, logits)?.run().map(drop),
         }
     }
 
+    /// Runs every layer on the residual stream for the token at `position`,
+    /// appending its keys and values to the caches.
+    ///
+    /// # Errors
+    /// As the argument builders of [`crate::decode`], in particular when
+    /// `position` is not below the cache capacity; launch and transport
+    /// errors.
+    pub fn layers(&self, position: u32) -> Result<()> {
+        self.issuer()
+            .issue_step(&mut &self.launcher, position, false)
+    }
+
+    /// Runs layer `index` on the residual stream for the token at
+    /// `position`.
+    ///
+    /// In a model of several streams, the output of the feed-forward network
+    /// remains in [`StreamActivations::part_output`], and is added to the
+    /// streams by the next layer or by [`logits`](Self::logits); layer 0
+    /// begins a token, and adds nothing at its beginning.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when `index` is out of range; as
+    /// [`layers`](Self::layers).
+    pub fn layer(&self, index: usize, position: u32) -> Result<()> {
+        self.issuer()
+            .issue_layer(&mut &self.launcher, index, position)
+    }
+
+    /// Applies the final normalisation, or stream mixer, and the output
+    /// projection to the residual, writing [`DecoderActivations::logits`].
+    ///
+    /// # Errors
+    /// As the argument builders of [`crate::decode`]; launch and transport
+    /// errors.
+    pub fn logits(&self) -> Result<()> {
+        self.issuer().issue_logits(&mut &self.launcher)
+    }
+
+    /// The issuer of the operators of this decoder.
+    fn issuer(&self) -> OperatorIssuer<'_> {
+        OperatorIssuer {
+            shape: &self.shape,
+            weights: &self.weights,
+            activations: &self.activations,
+        }
+    }
+}
+
+/// Issues the operators of a decoding step to an [`OperatorQueue`]. It holds
+/// no launcher, so that the sequence of operators can be examined without a
+/// device.
+struct OperatorIssuer<'d> {
+    shape: &'d DecoderShape,
+    weights: &'d DecoderWeights,
+    activations: &'d DecoderActivations,
+}
+
+impl OperatorIssuer<'_> {
     /// Issues the operators of [`step`](Self::step) to `queue`.
     fn issue_step<Q: OperatorQueue>(
         &self,
@@ -802,25 +1020,93 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         Ok(())
     }
 
-    /// Runs every layer on the residual stream for the token at `position`,
-    /// appending its keys and values to the caches.
+    /// Issues to `queue` the operators by which a part of the model reads
+    /// `input` from the residual into [`DecoderActivations::normalised`].
     ///
-    /// # Errors
-    /// As the argument builders of [`crate::decode`], in particular when
-    /// `position` is not below the cache capacity; launch and transport
-    /// errors.
-    pub fn layers(&self, position: u32) -> Result<()> {
-        self.issue_step(&mut &self.launcher, position, false)
+    /// With several streams, the output of the preceding part, if `follows`
+    /// one, is first added to them; and the logits of the weights of the
+    /// output of this part are computed if it `adds` one.
+    fn issue_input<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        input: &ResidualInput,
+        follows: bool,
+        adds: bool,
+    ) -> Result<()> {
+        let shape = self.shape;
+        let length = shape.embedding_length;
+        let epsilon = shape.rms_norm_epsilon;
+        let residual = self.activations.residual.addr();
+        let output = self.activations.normalised.addr();
+        let mixer = match input {
+            ResidualInput::Norm(weight) => {
+                return queue.rms_norm(residual, *weight, output, length, 1, epsilon);
+            }
+            ResidualInput::Streams(mixer) => mixer,
+        };
+        let (Some(streams), Some(buffers)) = (&shape.streams, &self.activations.streams) else {
+            return Err(limit(
+                "a mixer of residual streams in a model without their shape".to_owned(),
+            ));
+        };
+        let normalised = buffers.normalised.addr();
+        let bottleneck = buffers.bottleneck.addr();
+        let gates = buffers.gates.addr();
+        let scale = streams.mean_scale();
+        let residual_length = shape.residual_length();
+
+        queue.stream_norm(
+            &StreamNormBuffers {
+                residual,
+                weight: mixer.norm,
+                output: normalised,
+                addend: follows.then(|| StreamAddend {
+                    vector: buffers.part_output.addr(),
+                    logits: bottleneck + u64::from(streams.rank) * 4,
+                    scale,
+                }),
+            },
+            length,
+            streams.count,
+            epsilon,
+        )?;
+        let down_rows = if adds {
+            streams.down_rows()
+        } else {
+            streams.rank
+        };
+        queue.matvec(
+            mixer.down,
+            normalised,
+            None,
+            bottleneck,
+            down_rows,
+            residual_length,
+        )?;
+        queue.scaled_silu(bottleneck, bottleneck, streams.rank, scale)?;
+        queue.matvec(
+            mixer.up,
+            bottleneck,
+            None,
+            gates,
+            residual_length,
+            streams.rank,
+        )?;
+        queue.stream_sum(normalised, gates, output, length, streams.count, scale)
     }
 
-    /// Runs layer `index` on the residual stream for the token at
-    /// `position`.
-    ///
-    /// # Errors
-    /// [`et_soc1::Error::Limit`] when `index` is out of range; as
-    /// [`layers`](Self::layers).
-    pub fn layer(&self, index: usize, position: u32) -> Result<()> {
-        self.issue_layer(&mut &self.launcher, index, position)
+    /// The addend and the output of the products that form the output of a
+    /// part of a layer: the residual for both when it is a single stream,
+    /// and otherwise no addend and the buffer from which the next part adds
+    /// the output to the streams.
+    fn part_output(&self) -> (Option<u64>, u64) {
+        match &self.activations.streams {
+            Some(streams) => (None, streams.part_output.addr()),
+            None => {
+                let residual = self.activations.residual.addr();
+                (Some(residual), residual)
+            }
+        }
     }
 
     /// Issues the operators of layer `index` to `queue`.
@@ -836,19 +1122,12 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                 self.weights.layers.len()
             ))
         })?;
-        let shape = &self.shape;
-        let activations = &self.activations;
-        let residual = activations.residual.addr();
+        let shape = self.shape;
+        let activations = self.activations;
         let normalised = activations.normalised.addr();
+        let (addend, part_output) = self.part_output();
 
-        queue.rms_norm(
-            residual,
-            layer.mixer_norm,
-            normalised,
-            shape.embedding_length,
-            1,
-            shape.rms_norm_epsilon,
-        )?;
+        self.issue_input(queue, &layer.mixer_input, index > 0, true)?;
         let (output, mixed_length) = match &layer.mixer {
             TokenMixer::Attention(attention) => {
                 self.issue_attention(queue, attention, position)?;
@@ -865,20 +1144,13 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         queue.matvec(
             output,
             activations.mixed.addr(),
-            Some(residual),
-            residual,
+            addend,
+            part_output,
             shape.embedding_length,
             mixed_length,
         )?;
 
-        queue.rms_norm(
-            residual,
-            layer.feed_forward_norm,
-            normalised,
-            shape.embedding_length,
-            1,
-            shape.rms_norm_epsilon,
-        )?;
+        self.issue_input(queue, &layer.feed_forward_input, true, true)?;
         match layer.feed_forward {
             FeedForward::Dense {
                 gate_up: gate_up_weights,
@@ -898,8 +1170,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
                 queue.matvec(
                     down,
                     gated,
-                    Some(residual),
-                    residual,
+                    addend,
+                    part_output,
                     shape.embedding_length,
                     shape.feed_forward_length,
                 )
@@ -917,7 +1189,9 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     }
 
     /// Issues the operators of the mixture `layer` to `queue`, from the
-    /// normalised residual to the residual stream.
+    /// normalised residual to the output of the part ([`part_output`]).
+    ///
+    /// [`part_output`]: Self::part_output
     fn issue_mixture<Q: OperatorQueue>(
         &self,
         queue: &mut Q,
@@ -926,7 +1200,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         buffers: &MixtureActivations,
     ) -> Result<()> {
         let embedding_length = self.shape.embedding_length;
-        let residual = self.activations.residual.addr();
+        let (mut addend, output) = self.part_output();
         let normalised = self.activations.normalised.addr();
         let gate_up = self.activations.gate_up.addr();
         let gated = self.activations.gated.addr();
@@ -983,11 +1257,12 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             queue.matvec(
                 expert.down,
                 shared_gated,
-                Some(residual),
-                residual,
+                addend,
+                output,
                 embedding_length,
                 length,
             )?;
+            addend = Some(output);
         }
         queue.routed_matvec(
             &shape.down_array(layer.down, embedding_length),
@@ -996,8 +1271,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             &RoutedMatvecBuffers {
                 routing,
                 input: gated,
-                addend: Some(residual),
-                output: residual,
+                addend,
+                output,
             },
         )
     }
@@ -1035,9 +1310,9 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         layer: &AttentionLayer,
         position: u32,
     ) -> Result<()> {
-        let shape = &self.shape;
+        let shape = self.shape;
         let heads = &shape.heads;
-        let activations = &self.activations;
+        let activations = self.activations;
         let qkv = activations.qkv.addr();
         let mixed = activations.mixed.addr();
 
@@ -1173,28 +1448,11 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         )
     }
 
-    /// Applies the final normalisation and the output projection to the
-    /// residual stream, writing [`DecoderActivations::logits`].
-    ///
-    /// # Errors
-    /// As the argument builders of [`crate::decode`]; launch and transport
-    /// errors.
-    pub fn logits(&self) -> Result<()> {
-        self.issue_logits(&mut &self.launcher)
-    }
-
     /// Issues the operators of [`logits`](Self::logits) to `queue`.
     fn issue_logits<Q: OperatorQueue>(&self, queue: &mut Q) -> Result<()> {
-        let shape = &self.shape;
-        let activations = &self.activations;
-        queue.rms_norm(
-            activations.residual.addr(),
-            self.weights.output_norm,
-            activations.normalised.addr(),
-            shape.embedding_length,
-            1,
-            shape.rms_norm_epsilon,
-        )?;
+        let shape = self.shape;
+        let activations = self.activations;
+        self.issue_input(queue, &self.weights.output_input, true, false)?;
         queue.matvec(
             self.weights.output,
             activations.normalised.addr(),
@@ -1270,8 +1528,12 @@ pub fn adjacent_products(matrices: &[(DeviceMatrix, u32)], cols: u32) -> Vec<Row
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::{KvCacheFormat, MatrixFormat};
+    use crate::abi::rms_norm_workspace_bytes;
+    use crate::decode::{
+        KvCacheFormat, MatrixFormat, scaled_silu_args, stream_norm_args, stream_sum_args,
+    };
     use et_soc1::Error;
+    use et_soc1::transport::{DramInfo, PoppedResponse};
 
     fn qwen2_shape() -> DecoderShape {
         DecoderShape {
@@ -1291,6 +1553,7 @@ mod tests {
             attention_scale: 0.125,
             delta_net: None,
             mixture: None,
+            streams: None,
         }
     }
 
@@ -1466,9 +1729,9 @@ mod tests {
             value_cache: 0x1000,
         };
         let layer = |feed_forward| DecoderLayer {
-            mixer_norm: 0x1000,
+            mixer_input: ResidualInput::Norm(0x1000),
             mixer: TokenMixer::Attention(attention),
-            feed_forward_norm: 0x1000,
+            feed_forward_input: ResidualInput::Norm(0x1000),
             feed_forward,
         };
         let mixture = |shared: bool| {
@@ -1507,6 +1770,58 @@ mod tests {
     }
 
     #[test]
+    fn stream_dimensions() {
+        let streams = StreamShape {
+            count: 4,
+            rank: 256,
+        };
+        assert_eq!(streams.down_rows(), 272);
+        assert_eq!(streams.mean_scale(), 0.25);
+        let shape = DecoderShape {
+            streams: Some(streams),
+            ..qwen2_shape()
+        };
+        assert!(shape.validate().is_ok());
+        assert_eq!(shape.residual_length(), 4 * 896);
+        assert_eq!(qwen2_shape().residual_length(), 896);
+        for (count, rank) in [
+            (0, 256),
+            (4, 0),
+            (4, 250),
+            (1 << 30, 256),
+            (4, u32::MAX - 15),
+        ] {
+            let shape = DecoderShape {
+                streams: Some(StreamShape { count, rank }),
+                ..shape
+            };
+            assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+
+    #[test]
+    fn inputs_require_the_residual_that_they_read() {
+        let single = qwen2_shape();
+        let several = DecoderShape {
+            streams: Some(StreamShape {
+                count: 4,
+                rank: 256,
+            }),
+            ..single
+        };
+        let norm = ResidualInput::Norm(0x1000);
+        let mixer = ResidualInput::Streams(StreamMixer {
+            norm: 0x1000,
+            down: DeviceMatrix::q8_0(0x2000),
+            up: DeviceMatrix::q8_0(0x3000),
+        });
+        assert!(check_input(&single, "part", &norm).is_ok());
+        assert!(check_input(&several, "part", &mixer).is_ok());
+        assert!(check_input(&single, "part", &mixer).is_err());
+        assert!(check_input(&several, "part", &norm).is_err());
+    }
+
+    #[test]
     fn rejects_partial_blocks() {
         for change in [
             |shape: &mut DecoderShape| shape.embedding_length = 900,
@@ -1517,6 +1832,340 @@ mod tests {
             let mut shape = qwen2_shape();
             change(&mut shape);
             assert!(matches!(shape.validate(), Err(Error::Limit(_))));
+        }
+    }
+
+    /// A transport of a device that can only allocate.
+    struct AllocationTransport;
+
+    impl Transport for AllocationTransport {
+        fn dram_info(&self) -> Result<DramInfo> {
+            Ok(DramInfo {
+                base: 0x80_0000_0000,
+                size: 1 << 30,
+                dma_max_elem_size: 1 << 16,
+                dma_max_elem_count: 4,
+                dma_alignment: 64,
+            })
+        }
+        fn fw_update(&self, _: &[u8]) -> Result<()> {
+            unreachable!("no firmware is loaded")
+        }
+        fn sq_count(&self) -> Result<u16> {
+            Ok(1)
+        }
+        fn sq_max_msg_size(&self) -> Result<u16> {
+            Ok(4096)
+        }
+        fn push_sq(&self, _: u16, _: &[u8], _: u8) -> Result<bool> {
+            unreachable!("no command is issued")
+        }
+        fn pop_cq(&self) -> Result<Option<PoppedResponse>> {
+            Ok(None)
+        }
+        fn extract_trace(&self, _: u8) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An operator that a decoder has issued.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Issued {
+        operator: DecodeOperator,
+        /// The vector that the operator adds, if any.
+        addend: Option<u64>,
+        output: u64,
+    }
+
+    /// A queue that records the operators, and checks the arguments of those
+    /// on residual streams with their builders.
+    #[derive(Default)]
+    struct Recorder(Vec<Issued>);
+
+    impl Recorder {
+        fn push(
+            &mut self,
+            operator: DecodeOperator,
+            addend: Option<u64>,
+            output: u64,
+        ) -> Result<()> {
+            self.0.push(Issued {
+                operator,
+                addend,
+                output,
+            });
+            Ok(())
+        }
+    }
+
+    impl OperatorQueue for Recorder {
+        fn rms_norm(&mut self, _: u64, _: u64, output: u64, _: u32, _: u32, _: f32) -> Result<()> {
+            self.push(DecodeOperator::RmsNorm, None, output)
+        }
+        fn matvec(
+            &mut self,
+            _: DeviceMatrix,
+            _: u64,
+            addend: Option<u64>,
+            output: u64,
+            _: u32,
+            _: u32,
+        ) -> Result<()> {
+            self.push(DecodeOperator::MatvecF16, addend, output)
+        }
+        fn rope_append(
+            &mut self,
+            _: &HeadShape,
+            _: RopeStyle,
+            _: u32,
+            buffers: &RopeAppendBuffers,
+            _: u32,
+        ) -> Result<()> {
+            self.push(DecodeOperator::RopeAppend, None, buffers.key_cache)
+        }
+        fn swiglu(&mut self, _: u64, output: u64, _: u32) -> Result<()> {
+            self.push(DecodeOperator::Swiglu, None, output)
+        }
+        fn route(&mut self, _: &RouterShape, _: u64, routing: u64) -> Result<()> {
+            self.push(DecodeOperator::Route, None, routing)
+        }
+        fn routed_matvec(
+            &mut self,
+            _: &MatrixArray,
+            _: u32,
+            _: RoutedCombination,
+            buffers: &RoutedMatvecBuffers,
+        ) -> Result<()> {
+            self.push(DecodeOperator::RoutedMatvec, buffers.addend, buffers.output)
+        }
+        fn stream_norm(
+            &mut self,
+            buffers: &StreamNormBuffers,
+            length: u32,
+            n_streams: u32,
+            epsilon: f32,
+        ) -> Result<()> {
+            let workspace = DeviceRegion {
+                addr: 0x1_0000,
+                size: rms_norm_workspace_bytes(32),
+            };
+            stream_norm_args(32, buffers, workspace, length, n_streams, epsilon)?;
+            let addend = buffers.addend.map(|addend| addend.vector);
+            self.push(DecodeOperator::StreamNorm, addend, buffers.output)
+        }
+        fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
+            scaled_silu_args(32, input, output, length, scale)?;
+            self.push(DecodeOperator::ScaledSilu, None, output)
+        }
+        fn stream_sum(
+            &mut self,
+            streams: u64,
+            gates: u64,
+            output: u64,
+            length: u32,
+            n_streams: u32,
+            scale: f32,
+        ) -> Result<()> {
+            stream_sum_args(32, streams, gates, output, length, n_streams, scale)?;
+            self.push(DecodeOperator::StreamSum, None, output)
+        }
+        fn scaled_swiglu(&mut self, _: u64, output: u64, _: u64, _: u32, _: u32) -> Result<()> {
+            self.push(DecodeOperator::ScaledSwiglu, None, output)
+        }
+        fn attention(
+            &mut self,
+            _: &HeadShape,
+            _: u32,
+            _: f32,
+            buffers: &DecodeAttentionBuffers,
+        ) -> Result<()> {
+            self.push(DecodeOperator::Attention, None, buffers.output)
+        }
+        fn short_convolution(
+            &mut self,
+            _: &ConvolutionShape,
+            _: u64,
+            _: u64,
+            output: u64,
+            _: u32,
+        ) -> Result<()> {
+            self.push(DecodeOperator::ShortConvolution, None, output)
+        }
+        fn delta_rule(
+            &mut self,
+            _: &DeltaRuleShape,
+            _: f32,
+            buffers: &DeltaRuleBuffers,
+            _: u32,
+        ) -> Result<()> {
+            self.push(DecodeOperator::DeltaRule, None, buffers.output)
+        }
+        fn gate(
+            &mut self,
+            _: GateActivation,
+            _: Option<GateNorm>,
+            buffers: &GateBuffers,
+            _: u32,
+            _: u32,
+        ) -> Result<()> {
+            self.push(DecodeOperator::Gate, None, buffers.output)
+        }
+    }
+
+    /// The operators of one token, with logits, of a model of two attention
+    /// layers with the feed-forward network `feed_forward`, and the
+    /// activation buffers that they use.
+    fn issue_token(
+        shape: &DecoderShape,
+        input: ResidualInput,
+        feed_forward: FeedForward,
+    ) -> (Vec<Issued>, DecoderActivations) {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let layer = DecoderLayer {
+            mixer_input: input,
+            mixer: TokenMixer::Attention(AttentionLayer {
+                query: matrix,
+                key: matrix,
+                value: matrix,
+                output_gate: None,
+                qkv_bias: None,
+                query_norm: None,
+                key_norm: None,
+                output: matrix,
+                key_cache: 0x1000,
+                value_cache: 0x1000,
+            }),
+            feed_forward_input: input,
+            feed_forward,
+        };
+        check_layer(shape, 0, &layer).unwrap();
+        let weights = DecoderWeights {
+            rope_table: DeviceRegion {
+                addr: 0x1000,
+                size: 1 << 20,
+            },
+            layers: vec![layer; 2],
+            output_input: input,
+            output: matrix,
+        };
+        let device = Device::with_transport(AllocationTransport).unwrap();
+        let activations = DecoderActivations::allocate(&device, shape).unwrap();
+        let mut recorder = Recorder::default();
+        OperatorIssuer {
+            shape,
+            weights: &weights,
+            activations: &activations,
+        }
+        .issue_step(&mut recorder, 0, true)
+        .unwrap();
+        (recorder.0, activations)
+    }
+
+    #[test]
+    fn every_part_output_enters_the_streams_once() {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let mixer = ResidualInput::Streams(StreamMixer {
+            norm: 0x10_0000,
+            down: matrix,
+            up: matrix,
+        });
+        let dense = FeedForward::Dense {
+            gate_up: matrix,
+            down: matrix,
+        };
+        let mixture = |shared: bool| {
+            FeedForward::Mixture(MixtureLayer {
+                router: matrix,
+                gate_up: matrix,
+                down: matrix,
+                shared: shared.then_some(SharedExpert {
+                    gate_up: matrix,
+                    down: matrix,
+                }),
+            })
+        };
+        let mixture_shape = |shared: bool| {
+            let mixture = qwen36_mixture();
+            Some(MixtureShape {
+                shared_length: mixture.shared_length.filter(|_| shared),
+                ..mixture
+            })
+        };
+        for (feed_forward, mixture) in [
+            (dense, None),
+            (mixture(true), mixture_shape(true)),
+            (mixture(false), mixture_shape(false)),
+        ] {
+            let single_shape = DecoderShape {
+                mixture,
+                ..qwen2_shape()
+            };
+            let shape = DecoderShape {
+                streams: Some(StreamShape {
+                    count: 4,
+                    rank: 256,
+                }),
+                ..single_shape
+            };
+            let (issued, activations) = issue_token(&shape, mixer, feed_forward);
+            let (single, single_activations) =
+                issue_token(&single_shape, ResidualInput::Norm(0x1000), feed_forward);
+            let residual = activations.residual.addr();
+            let part_output = activations.streams.unwrap().part_output.addr();
+            let single_residual = single_activations.residual.addr();
+
+            // Two parts in each of the two layers, and the logits: each read
+            // of the streams takes the place of one normalisation.
+            let mut remaining = issued.as_slice();
+            let mut reads = 0;
+            for expected in &single {
+                if expected.operator == DecodeOperator::RmsNorm {
+                    let (read, rest) = remaining.split_at(5);
+                    let operators: Vec<_> = read.iter().map(|issued| issued.operator).collect();
+                    assert_eq!(
+                        operators,
+                        [
+                            DecodeOperator::StreamNorm,
+                            DecodeOperator::MatvecF16,
+                            DecodeOperator::ScaledSilu,
+                            DecodeOperator::MatvecF16,
+                            DecodeOperator::StreamSum,
+                        ]
+                    );
+                    assert_eq!(read[0].addend, (reads > 0).then_some(part_output));
+                    assert_eq!(read[4].output, activations.normalised.addr());
+                    reads += 1;
+                    remaining = rest;
+                } else {
+                    let (issued, rest) = remaining.split_first().unwrap();
+                    assert_eq!(issued.operator, expected.operator);
+                    // The products that end a part of a layer: the first adds
+                    // nothing to the output of the part, and those after it
+                    // add to that output.
+                    if expected.output == single_residual {
+                        assert_eq!(expected.addend, Some(single_residual));
+                        assert_eq!(issued.output, part_output);
+                    } else {
+                        assert_ne!(issued.output, part_output);
+                    }
+                    remaining = rest;
+                }
+            }
+            assert!(remaining.is_empty());
+            assert_eq!(reads, 5);
+
+            let mut written = false;
+            for issued in &issued {
+                assert_ne!(issued.output, residual);
+                if issued.operator == DecodeOperator::StreamNorm {
+                    assert_eq!(issued.addend.is_some(), written);
+                    written = false;
+                } else if issued.output == part_output {
+                    assert_eq!(issued.addend, written.then_some(part_output));
+                    written = true;
+                }
+            }
+            assert!(!written);
         }
     }
 }

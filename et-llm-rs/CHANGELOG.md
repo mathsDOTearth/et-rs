@@ -8,6 +8,36 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+The residual of several streams (hyper-connections) of Qwen 4. The operators
+require the `decode-rs` of this version; the arguments of the existing
+operators, and the programs of models with one residual stream, are
+unchanged.
+
+### Added
+
+- `DECODE_OPERATOR_STREAM_NORM` (`stream_norm`): RMS normalisation of each
+  stream with its own weights, optionally after the addition of the output of
+  the preceding part of a layer, weighted by `2 sigmoid(scale i_s)` for each
+  stream `s`.
+- `DECODE_OPERATOR_SCALED_SILU` (`scaled_silu`): `silu(scale x)`, in place or
+  into another buffer.
+- `DECODE_OPERATOR_STREAM_SUM` (`stream_sum`): the scaled sum of the streams,
+  each times the sigmoid of its gates.
+- `DecoderShape::streams` (`StreamShape`), `StreamMixer`, `ResidualInput` and
+  `DecoderActivations::streams` (`StreamActivations`): decoders whose residual
+  has several streams.
+- `decode` example: the three operators, matrix-vector products with the
+  shapes of the stream mixers of Qwen 4, and two of its mixers as one program.
+
+### Changed
+
+- `DecoderShape` and `DecoderActivations` have the additional field
+  `streams`, `None` for a single stream.
+- `DecoderLayer::mixer_norm` and `feed_forward_norm`, and
+  `DecoderWeights::output_norm`, are replaced by `mixer_input`,
+  `feed_forward_input` and `output_input` of type `ResidualInput`. For a
+  single stream, an address `norm` becomes `ResidualInput::Norm(norm)`.
+
 ## [0.11.0] - 2026-12-26
 
 Version 0.11.0, requiring the SDK crates at 0.7.0: the operators of mixtures

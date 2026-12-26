@@ -44,18 +44,18 @@ pub(crate) const ONE_BITS: u32 = 0x3F80_0000;
 /// Bit pattern of the f32 nearest `-log2(e)`.
 pub(crate) const NEGATIVE_LOG2_E_BITS: u32 = (-core::f32::consts::LOG2_E).to_bits();
 
-/// The output lines that one worker of `DECODE_OPERATOR_RMS_NORM` scales:
+/// The lines of a vector that one worker of a normalisation sums or scales:
 /// `first, first + step, ..` below `lines`.
 #[derive(Clone, Copy)]
-struct LineShare {
-    first: usize,
-    step: usize,
-    lines: usize,
+pub(crate) struct LineShare {
+    pub(crate) first: usize,
+    pub(crate) step: usize,
+    pub(crate) lines: usize,
 }
 
 impl LineShare {
     /// Indices of the lines of the share.
-    fn lines(self) -> impl Iterator<Item = usize> {
+    pub(crate) fn lines(self) -> impl Iterator<Item = usize> {
         (self.first..self.lines).step_by(self.step)
     }
 
@@ -65,7 +65,7 @@ impl LineShare {
     ///
     /// # Safety
     /// As `operation`, for every line of the share.
-    unsafe fn maintain(self, base: usize, operation: unsafe fn(usize, usize)) {
+    pub(crate) unsafe fn maintain(self, base: usize, operation: unsafe fn(usize, usize)) {
         if self.step == 1 {
             // SAFETY: forwarded from the caller.
             unsafe { operation(base + self.first * LINE, (self.lines - self.first) * LINE) };
@@ -354,7 +354,7 @@ unsafe fn sum_squares(input: usize, lines: usize) {
 /// # Safety
 /// f1 and f4..f8 may hold no live value.
 #[inline(always)]
-unsafe fn reciprocal_root(
+pub(crate) unsafe fn reciprocal_root(
     epsilon_bits: u32,
     inverse_length_bits: u32,
     line_buffer: &mut LineBuffer,
@@ -396,7 +396,7 @@ unsafe fn reciprocal_root(
 /// current in this hart's caches, and the output lines belong to this hart
 /// alone; f10..f13 may hold no live value.
 #[inline(always)]
-unsafe fn scale(input: usize, weight: usize, output: usize, share: LineShare) {
+pub(crate) unsafe fn scale(input: usize, weight: usize, output: usize, share: LineShare) {
     // SAFETY: per the caller.
     unsafe {
         for line in share.lines() {

@@ -168,7 +168,9 @@ cycle).
 
 - [ ] The residual stream of 4 branches: normalisation of each branch, a
       gating bottleneck of rank 256, their mean, and the weighted addition of
-      the block output to each branch.
+      the block output to each branch. Implemented with three operators and in
+      the decoder; five phases read the residual in place of one. The `decode`
+      example has not yet run on hardware.
 - [ ] Injection of the n-gram embedding, whose rows the host supplies with
       each token.
 - [ ] The block indexer of the sparse attention, and attention over the
