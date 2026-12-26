@@ -174,10 +174,13 @@ cycle).
       products take 301 k cycles in one program (57.5 bytes per cycle), about
       150 k per mixer. The Q8_0 products take 54 k cycles less per mixer when
       launched alone.
-- [ ] Injection of the n-gram embedding, whose rows the host supplies with
+- [x] Injection of the n-gram embedding, whose rows the host supplies with
       each token. Implemented with two operators (the gate, and the addition
       with a dilated convolution over a ring of the latest 10 tokens) and in
-      the decoder; verification on hardware outstanding.
+      the decoder. The operators are verified on hardware (2026-12-26): the
+      injection into 4 branches of width 2048, with a 10240 x 2048 Q8_0
+      product, takes 222 k cycles as one program (100.4 bytes per cycle, the
+      DRAM ceiling), once per token.
 - [ ] The block indexer of the sparse attention, and attention over the
       selected positions.
 
