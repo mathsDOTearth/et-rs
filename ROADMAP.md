@@ -137,16 +137,22 @@ its fixed pause replaced by the growing one.
 
 ### 0.11.0: mixture of experts (milestone 6, Qwen3.6-35B-A3B)
 
-The three operators and their use by `Decoder` were written on 2026-12-26 and
-await their first run on hardware, with the `decode` example. They become
-complete when it passes.
+The three operators passed the `decode` example on aifoundry3 on 2026-12-26
+(9f87a2f), separately and as one program with the dimensions of Qwen3.6 (8 of
+16 experts and the shared one): 371 k cycles for one mixture, of which about
+40 k are the launch. `Decoder` issues the same operators but has not yet run a
+mixture on hardware; et-llama will be its first use. The run showed that the
+split policy left the gate and up product of the experts, of exactly 512 row
+groups, unsplit (177 k to 183 k cycles, against 141 k in two splits). The
+policy now splits it, which awaits a run. Selection among 256 experts, by one
+worker, costs about 28 k cycles more than among 15.
 
-- [ ] Router: softmax over the experts, selection of the largest 8 and
+- [x] Router: softmax over the experts, selection of the largest 8 and
       renormalisation, on the device.
-- [ ] Matrix-vector products whose matrices are chosen at run time from a
+- [x] Matrix-vector products whose matrices are chosen at run time from a
       packed array of constant stride, several in one phase, and the weighted
       sum of their outputs.
-- [ ] A shared expert scaled by a scalar gate.
+- [x] A shared expert scaled by a scalar gate.
 
 ### 0.12.0: Qwen 4 (milestone 7)
 

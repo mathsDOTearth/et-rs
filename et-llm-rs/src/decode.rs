@@ -1213,7 +1213,7 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
 /// 1152 x 896 54.3 k against 57.6 k.
 const MATVEC_COMBINE_COST_COLUMNS: u64 = 16;
 
-/// Number of row groups from which [`matvec_split_columns`] leaves a
+/// Number of row groups beyond which [`matvec_split_columns`] leaves a
 /// matrix-vector product unsplit because, streamed by one worker each, they
 /// already draw close to the DRAM bandwidth of the device; splitting such a
 /// product then adds the combining of partial sums but shortens the launch
@@ -1227,7 +1227,9 @@ const MATVEC_COMBINE_COST_COLUMNS: u64 = 16;
 /// (9728 x 896 unsplit). The 608 row groups of 9728 x 896 took 205.7 k
 /// cycles unsplit and 210.1 k to 223.4 k cycles in 2 to 4 splits. The
 /// threshold lies between 448 and 608 streams, at about 90% of the
-/// saturated rate.
+/// saturated rate. The threshold itself is split: the 512 row groups of
+/// eight Q4_K experts of 1024 x 2048 took 140.9 k cycles in 2 splits of 1024
+/// columns, against 176.6 k and 183.0 k unsplit (2026-12-26).
 pub const MATVEC_SATURATION_GROUPS: u32 = 512;
 
 /// Upper bound on the items (row groups times splits) of a split product,
@@ -1273,14 +1275,13 @@ pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 2048;
 /// fewer splits on a tie. Every split measured in more than one round was
 /// slower than one in a single round (896 x 4864 in 19 splits of 256
 /// columns: 216.7 k cycles, against 119.2 k in 16 splits of 304). Products
-/// with at least `min(W, MATVEC_SATURATION_GROUPS)` row groups are not
-/// split: they occupy every worker or already draw close to the DRAM
-/// bandwidth.
+/// of more than [`MATVEC_SATURATION_GROUPS`] row groups are not split: they
+/// already draw close to the DRAM bandwidth.
 ///
 /// A product of `G >= W` row groups leaves the [`matvec_whole_groups`] of
 /// its full rounds whole, and `G` above is the number of the remaining row
-/// groups, those of its last, partial round; when there are none, or at
-/// least `MATVEC_SATURATION_GROUPS`, the product is unsplit. Measured on
+/// groups, those of its last, partial round; when there are none, or more
+/// than `MATVEC_SATURATION_GROUPS`, the product is unsplit. Measured on
 /// aifoundry3 (2026-12-21), the 96 row groups that a Q4_K 17920 x 1536
 /// product has beyond the 1024 of one round cost 80 k cycles unsplit
 /// (274.1 k against 194.3 k for 16384 x 1536), whilst even splits of every
@@ -1319,8 +1320,8 @@ fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u
     let groups = u64::from(split_groups);
     let blocks = cols / block;
     let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
-    let unsplit_groups = workers.min(u64::from(MATVEC_SATURATION_GROUPS));
-    if groups == 0 || blocks == 0 || workers == 0 || groups >= unsplit_groups {
+    let saturated = groups > u64::from(MATVEC_SATURATION_GROUPS);
+    if groups == 0 || blocks == 0 || workers == 0 || saturated {
         return cols;
     }
     let mut best = (u64::from(cols), blocks);
@@ -4545,6 +4546,12 @@ mod tests {
         // The policy for the composite of Qwen3.6: one split per expert.
         let split = MatvecSplitPolicy::Auto.split(MatrixFormat::Q4_K, 2048, 4096, 32);
         assert_eq!(routed_split(&down, 8, sum, split), (0, 512));
+        // The composite of its gate and up projections has as many row
+        // groups as the saturation threshold, and occupies every worker.
+        let split = MatvecSplitPolicy::Auto.split(MatrixFormat::Q4_K, 8192, 2048, 32);
+        assert_eq!(split, (0, 1024));
+        let split = MatvecSplitPolicy::Auto.split(MatrixFormat::Q4_K, 8208, 2048, 32);
+        assert_eq!(split, (0, 2048));
     }
 
     #[test]
@@ -5108,9 +5115,9 @@ mod tests {
         assert_eq!(matvec_split_columns(1152, 896, 32), 128);
         // Bandwidth-saturating (608 row groups): unsplit.
         assert_eq!(matvec_split_columns(9728, 896, 32), 896);
-        assert_eq!(matvec_split_columns(16 * 512, 896, 32), 896);
-        // Below the threshold: as many splits as fit one round.
-        assert_eq!(matvec_split_columns(16 * 511, 896, 32), 448);
+        assert_eq!(matvec_split_columns(16 * 513, 896, 32), 896);
+        // Up to the threshold: as many splits as fit one round.
+        assert_eq!(matvec_split_columns(16 * 512, 896, 32), 448);
         assert_eq!(matvec_split_columns(16 * 300, 896, 32), 304);
         // Whole rounds of row groups: unsplit.
         assert_eq!(matvec_split_columns(16 * 1024, 896, 32), 896);
@@ -5335,7 +5342,7 @@ mod tests {
                     let splits = matvec_splits(cols, columns);
                     let split_rows = rows - 16 * matvec_whole_groups(rows, n_shires);
                     if splits > 1 {
-                        assert!(split_rows / 16 < workers.min(MATVEC_SATURATION_GROUPS));
+                        assert!(split_rows / 16 <= MATVEC_SATURATION_GROUPS);
                         assert!((split_rows / 16) * splits <= workers);
                     }
                     assert!(

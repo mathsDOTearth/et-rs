@@ -41,6 +41,12 @@ unchanged. Source changes are required where a `DecoderShape` or
 - `DecoderShape` gains `mixture`, `None` for a model without mixtures;
   `feed_forward_length` may be zero if every layer has a mixture.
 - `DecoderActivations` gains `mixture`.
+- The automatic split of matrix-vector products includes those of exactly
+  `MATVEC_SATURATION_GROUPS` (512) row groups, such as the gate and up
+  projections of eight experts of length 512: 141 k cycles in two splits,
+  against 177 k to 183 k unsplit.
+- The `decode` example reports each largest error also as a fraction of its
+  tolerance.
 
 ## [0.10.0] - 2026-12-24
 

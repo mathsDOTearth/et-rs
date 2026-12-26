@@ -157,6 +157,8 @@ struct Check {
     compared: usize,
     failures: usize,
     max_error: f64,
+    /// Largest quotient of an error and its tolerance.
+    max_fraction: f64,
 }
 
 impl Check {
@@ -166,6 +168,7 @@ impl Check {
             compared: 0,
             failures: 0,
             max_error: 0.0,
+            max_fraction: 0.0,
         }
     }
 
@@ -183,6 +186,9 @@ impl Check {
         let error = (reference - f64::from(device)).abs();
         if error <= tolerance {
             self.max_error = self.max_error.max(error);
+            if tolerance > 0.0 {
+                self.max_fraction = self.max_fraction.max(error / tolerance);
+            }
         } else {
             self.fail(|| format!("{}: reference {reference:.7e}, device {device:e}", what()));
         }
@@ -215,6 +221,7 @@ impl Check {
         self.compared += other.compared;
         self.failures += other.failures;
         self.max_error = self.max_error.max(other.max_error);
+        self.max_fraction = self.max_fraction.max(other.max_fraction);
     }
 
     /// Prints the outcome with `detail`; returns whether every element
@@ -226,8 +233,8 @@ impl Check {
             format!("FAIL {}/{}", self.failures, self.compared)
         };
         println!(
-            "  {:<44} {outcome}: {detail}, max error {:.2e}",
-            self.name, self.max_error
+            "  {:<44} {outcome}: {detail}, max error {:.2e} ({:.3} of tolerance)",
+            self.name, self.max_error, self.max_fraction
         );
         self.failures == 0
     }
@@ -3396,7 +3403,10 @@ fn scaled_swiglu_case(
 /// random input, its experts selected from 16.
 ///
 /// Every stage is compared with the reference computed from the device's
-/// output of the preceding stages, so that no tolerance accumulates.
+/// output of the preceding stages, so that no tolerance accumulates. The
+/// synthetic weights reach 6e4, and SwiGLU multiplies two of their products,
+/// so that the final outputs reach about 1e16: the error is to be judged by
+/// its fraction of the tolerance, not by its magnitude.
 fn mixture_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
     const WIDTH: u32 = 2048;
     const EXPERT_LENGTH: u32 = 512;
