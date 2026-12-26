@@ -181,6 +181,10 @@ cycle).
       injection into 4 branches of width 2048, with a 10240 x 2048 Q8_0
       product, takes 222 k cycles as one program (100.4 bytes per cycle, the
       DRAM ceiling), once per token.
+- [x] Agreement of et-llama with its host reference on Qwen4-35B-A3B Q4_K_M
+      (2026-12-26), within 2048 tokens of context, where sparse attention
+      reads every earlier token: logits within 2.2e-5 at the 24 positions
+      compared, and 13.2 tokens/s. The 81 stream mixers take 22% of the phase cycles.
 - [ ] The block indexer of the sparse attention, and attention over the
       selected positions.
 
