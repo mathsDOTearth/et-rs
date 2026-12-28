@@ -13,7 +13,7 @@ use et_kernel::simd::{broadcast_ps_bits, fadd_ps, fmadd_ps, fmul_ps, load_ps, st
 use et_llm::abi::{ScaledSiluArgs, StreamNormArgs, StreamSumArgs, rms_norm_partial_offset};
 
 use crate::barrier::wait_shire;
-use crate::elementwise::{LineShare, reciprocal_root, scale, sigmoid_line};
+use crate::elementwise::{LineShare, await_prefetch, reciprocal_root, scale, sigmoid_line};
 use crate::isa::{LineBuffer, broadcast_load_ps};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
@@ -114,9 +114,12 @@ unsafe fn update_and_normalise(
     // stream and of the output, and its workspace line. The code between the
     // PS instructions uses no floating point.
     unsafe {
-        share.maintain(residual, cache_invalidate);
+        // The misses of the share overlap one another and that of the logit.
+        let vectors = [residual, weight, output, addend];
+        let vectors = &vectors[..if adds { 4 } else { 3 }];
+        share.invalidate(vectors);
+        share.prefetch(vectors);
         if adds {
-            share.maintain(addend, cache_invalidate);
             let logit = args.addend_logits as usize
                 + token * args.logits_stride_bytes as usize
                 + 4 * token_stream;
@@ -128,6 +131,8 @@ unsafe fn update_and_normalise(
             sigmoid_line();
             fadd_ps::<14, 4, 4>();
         }
+        // The loop below writes lines that the prefetch reads.
+        await_prefetch();
         broadcast_ps_bits(0, 0);
         broadcast_ps_bits(0, 1);
         for line in share.lines() {
@@ -159,12 +164,9 @@ unsafe fn update_and_normalise(
             fadd_ps::<0, 0, 2>();
         }
         reciprocal_root(args.epsilon_bits, args.inverse_length_bits, line_buffer);
-        share.maintain(weight, cache_invalidate);
         scale(residual, weight, output, share);
-        share.maintain(output, cache_writeback);
-        if adds {
-            share.maintain(residual, cache_writeback);
-        }
+        let written = [output, residual];
+        share.write_back(&written[..if adds { 2 } else { 1 }]);
     }
     true
 }
@@ -234,14 +236,21 @@ pub fn stream_sum(args: &StreamSumArgs, worker: Worker) -> i64 {
         // of every token and the output for one, disjoint from them; the output line belongs
         // to this worker alone.
         unsafe {
+            // One line of every stream of the token, and its gates.
+            let share = LineShare {
+                first: token * n_streams * lines + line,
+                step: lines,
+                lines: (token + 1) * n_streams * lines,
+            };
+            let vectors = [args.streams as usize, args.gates as usize];
+            share.invalidate(&vectors);
+            share.prefetch(&vectors);
             broadcast_ps_bits(0, 10);
             broadcast_ps_bits(0, 11);
             for stream in token * n_streams..(token + 1) * n_streams {
                 let offset = stream * stream_bytes + line * LINE;
                 let values = args.streams as usize + offset;
                 let gates = args.gates as usize + offset;
-                cache_invalidate(values, LINE);
-                cache_invalidate(gates, LINE);
                 load_ps(0, gates);
                 load_ps(1, gates + HIGH_HALF);
                 load_ps(2, values);

@@ -1,5 +1,6 @@
 //! `DECODE_OPERATOR_PROGRAM`: a sequence of operators in one launch,
-//! separated by device-wide barriers ([`crate::barrier`]).
+//! separated by device-wide barriers ([`crate::barrier`]), except between
+//! matrix-vector products that the host has found independent and joined.
 //!
 //! A launch costs about 100 us of host and firmware time, against a few
 //! tens of microseconds of work for most operators of a decoding step; a
@@ -16,9 +17,9 @@ use et_abi::DeviceArgs;
 use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::timestamp;
 use et_llm::abi::{
-    DecodeHeader, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, program_phase_allowed, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset,
+    DecodeHeader, MatvecArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, program_phase_allowed, program_phase_joinable,
+    program_phase_record_bytes, program_phase_record_offset, program_record_offset,
 };
 
 use crate::barrier::{Barrier, barrier_arguments_valid};
@@ -33,6 +34,16 @@ use crate::{STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned, 
 unsafe fn phase_arguments(arguments: *const u8, phase: u32) -> *const u8 {
     // SAFETY: forwarded from the caller.
     unsafe { arguments.add(PROGRAM_TABLE_OFFSET + phase as usize * PROGRAM_PHASE_BYTES) }
+}
+
+/// Whether the phase of `operator` at `pointer` is joined to the next: no
+/// barrier follows it.
+///
+/// # Safety
+/// `pointer` must address the slot of a phase of operator `operator`.
+unsafe fn joins_next(operator: u32, pointer: *const u8) -> bool {
+    // SAFETY: the slot of a joinable phase holds MatvecArgs.
+    program_phase_joinable(operator) && unsafe { MatvecArgs::from_ptr(pointer) }.joins_next != 0
 }
 
 /// Runs the program whose header `args` begins the arguments at
@@ -51,12 +62,24 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
     {
         return STATUS_BAD_ARGUMENTS;
     }
+    let mut joined = false;
     for phase in 0..args.phases {
         // SAFETY: phase < phases; the host staged every slot.
-        let header = unsafe { DecodeHeader::from_ptr(phase_arguments(arguments, phase)) };
-        if !program_phase_allowed(header.operator) || header.n_shires != args.n_shires {
+        let (header, joins) = unsafe {
+            let pointer = phase_arguments(arguments, phase);
+            let header = DecodeHeader::from_ptr(pointer);
+            (header, joins_next(header.operator, pointer))
+        };
+        if !program_phase_allowed(header.operator)
+            || header.n_shires != args.n_shires
+            || (joined && !program_phase_joinable(header.operator))
+        {
             return STATUS_BAD_ARGUMENTS;
         }
+        joined = joins;
+    }
+    if joined {
+        return STATUS_BAD_ARGUMENTS;
     }
 
     // Worker 0 times the phases when either record is requested; the
@@ -94,11 +117,14 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
                 status = phase_status;
             }
         }
-        // A barrier separates consecutive phases; when timing, one also
-        // closes the last phase, so that its cycles span every worker.
-        if phase + 1 < args.phases || timed {
+        // A barrier separates consecutive phases that are not joined; when
+        // timing, one also closes the last phase, so that its cycles span
+        // every worker.
+        // SAFETY: the slot is that of `operator`.
+        let joins = unsafe { joins_next(operator, pointer) };
+        if !joins && (phase + 1 < args.phases || timed) {
             // SAFETY: every worker passes the same number of barriers,
-            // failed phases included, and no phase operator uses the FLB or
+            // failed phases included, joined phases contain none, and no phase operator uses the FLB or
             // credit counters other than through barrier::wait_shire, which
             // a cooperative RMS normalisation completes within its phase
             // (or, when a worker of its shire skips the phase after a

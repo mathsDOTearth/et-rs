@@ -152,6 +152,10 @@ pub enum BatchOperator {
         gate_stride_bytes: u32,
         /// Position of the first token.
         position: u32,
+        /// The deferral of the updates of the state, by which the tokens are
+        /// provisional; `None` to update it by every token. With updates to
+        /// settle, the batch may have no tokens, and then settles those alone.
+        deferral: Option<DeltaRuleDeferral>,
     },
     /// [`DECODE_OPERATOR_GATE`]; see [`gate_args`].
     Gate {
@@ -221,6 +225,28 @@ fn check_positions(position: u32, tokens: u32) -> Result<()> {
     }
 }
 
+/// Checks the counts of `deferral` for `tokens` tokens from `position`.
+fn check_deferral(deferral: &DeltaRuleDeferral, position: u32, tokens: u32) -> Result<()> {
+    let DeltaRuleDeferral {
+        record_rows,
+        pending,
+        settled,
+        ..
+    } = *deferral;
+    if settled > pending || pending > position {
+        return Err(limit(format!(
+            "of the {pending} pending updates before position {position}, {settled} cannot be \
+             settled"
+        )));
+    }
+    if u64::from(record_rows) < u64::from(pending) + u64::from(tokens) {
+        return Err(limit(format!(
+            "{record_rows} records are fewer than {pending} pending updates and {tokens} tokens"
+        )));
+    }
+    Ok(())
+}
+
 /// The lines from the first to the last of `tokens` groups of `elements` f32,
 /// which need only be 4-byte aligned.
 fn strided_lines(
@@ -265,7 +291,8 @@ impl BatchOperator {
     ///
     /// # Errors
     /// [`Error::Limit`] when `tokens` is outside
-    /// `1..=`[`MATMUL_MAX_TOKENS`], a dimension or the first token is invalid
+    /// `1..=`[`MATMUL_MAX_TOKENS`] (or `0` for deferred updates that are to be
+    /// settled), a dimension or the first token is invalid
     /// for the operator of one token, a stride is not of whole lines or is less
     /// than the vectors of a token, a buffer of the batch overflows or overlaps
     /// another as the operator does not admit, or the positions of the batch
@@ -276,7 +303,14 @@ impl BatchOperator {
         workspace: DeviceRegion,
         tokens: u32,
     ) -> Result<BatchArgs> {
-        if tokens == 0 || tokens > MATMUL_MAX_TOKENS {
+        let settles = matches!(
+            self,
+            BatchOperator::DeltaRule {
+                deferral: Some(DeltaRuleDeferral { settled: 1.., .. }),
+                ..
+            }
+        );
+        if (tokens == 0 && !settles) || tokens > MATMUL_MAX_TOKENS {
             return Err(limit(format!(
                 "tokens ({tokens}) must be from 1 to {MATMUL_MAX_TOKENS}"
             )));
@@ -518,19 +552,21 @@ impl BatchOperator {
                 buffers,
                 gate_stride_bytes,
                 position,
+                deferral,
             } => {
                 let args = delta_rule_args(n_shires, &shape, epsilon, &buffers, position)?;
-                check_positions(position, tokens)?;
+                let evaluated = tokens.max(1);
+                check_positions(position, evaluated)?;
                 let gate_inputs = |name, address| {
                     TokenVectors {
                         address,
                         stride_bytes: gate_stride_bytes,
                     }
-                    .extent(name, tokens, u64::from(shape.value_heads))
+                    .extent(name, evaluated, u64::from(shape.value_heads))
                 };
                 let head_bytes = u64::from(shape.value_heads) * 4;
-                let qkv_bytes = packed_bytes(shape.qkv_elements(), tokens);
-                let output_bytes = packed_bytes(shape.output_elements(), tokens);
+                let qkv_bytes = packed_bytes(shape.qkv_elements(), evaluated);
+                let output_bytes = packed_bytes(shape.output_elements(), evaluated);
                 let read = [
                     Extent::new("qkv", buffers.qkv, qkv_bytes).check()?,
                     gate_inputs("alpha", buffers.alpha)?,
@@ -538,14 +574,35 @@ impl BatchOperator {
                     Extent::new("decay_rate", buffers.decay_rate, head_bytes),
                     Extent::new("decay_offset", buffers.decay_offset, head_bytes),
                 ];
+                let output = Extent::new("output", buffers.output, output_bytes).check()?;
+                let state = Extent::new("state", buffers.state, shape.state_bytes());
+                let args = DeltaRuleArgs {
+                    tokens,
+                    gate_stride_bytes,
+                    ..args
+                };
+                let Some(deferral) = deferral else {
+                    check_written_disjoint(&[output, state], &read)?;
+                    return Ok(BatchArgs::DeltaRule(args));
+                };
+                check_deferral(&deferral, position, tokens)?;
+                let record_bytes = shape
+                    .record_bytes()
+                    .saturating_mul(u64::from(deferral.record_rows));
+                let workspace_bytes = shape.workspace_bytes(n_shires);
                 let written = [
-                    Extent::new("output", buffers.output, output_bytes).check()?,
-                    Extent::new("state", buffers.state, shape.state_bytes()),
+                    output,
+                    state,
+                    Extent::new("records", deferral.records, record_bytes).check()?,
+                    Extent::new("workspace", deferral.workspace, workspace_bytes).check()?,
                 ];
                 check_written_disjoint(&written, &read)?;
                 Ok(BatchArgs::DeltaRule(DeltaRuleArgs {
-                    tokens,
-                    gate_stride_bytes,
+                    record_rows: deferral.record_rows,
+                    records: deferral.records,
+                    workspace: deferral.workspace,
+                    pending: deferral.pending,
+                    settled: deferral.settled,
                     ..args
                 }))
             }
@@ -700,6 +757,15 @@ mod tests {
     }
 
     fn delta_rule(gate_stride_bytes: u32, output: u64, position: u32) -> BatchOperator {
+        delta_rule_with(gate_stride_bytes, output, position, None)
+    }
+
+    fn delta_rule_with(
+        gate_stride_bytes: u32,
+        output: u64,
+        position: u32,
+        deferral: Option<DeltaRuleDeferral>,
+    ) -> BatchOperator {
         BatchOperator::DeltaRule {
             shape: DeltaRuleShape {
                 key_heads: 16,
@@ -718,6 +784,7 @@ mod tests {
             },
             gate_stride_bytes,
             position,
+            deferral,
         }
     }
 
@@ -923,5 +990,50 @@ mod tests {
         let before_state = buffer(5) - 2 * 32 * 128 * 4;
         assert_accepted(delta_rule(128, before_state, 0), 2);
         assert_rejected(delta_rule(128, before_state, 0), 3);
+    }
+
+    #[test]
+    fn deferred_updates_are_checked() {
+        let deferral = DeltaRuleDeferral {
+            records: buffer(7),
+            record_rows: 8,
+            workspace: buffer(8),
+            pending: 3,
+            settled: 2,
+        };
+        let operator =
+            |position, deferral| delta_rule_with(128, buffer(6), position, Some(deferral));
+        assert_accepted(operator(3, deferral), 5);
+        assert_rejected(operator(3, deferral), 6);
+        assert_rejected(operator(2, deferral), 1);
+        let settled = |settled| DeltaRuleDeferral {
+            settled,
+            ..deferral
+        };
+        assert_accepted(operator(3, settled(3)), 1);
+        assert_rejected(operator(3, settled(4)), 1);
+        assert_accepted(operator(3, settled(3)), 0);
+        assert_rejected(operator(3, settled(0)), 0);
+        assert_rejected(delta_rule(128, buffer(6), 3), 0);
+        for overlapping in [
+            DeltaRuleDeferral {
+                records: buffer(5),
+                ..deferral
+            },
+            DeltaRuleDeferral {
+                workspace: buffer(7),
+                ..deferral
+            },
+            DeltaRuleDeferral {
+                workspace: buffer(0),
+                ..deferral
+            },
+            DeltaRuleDeferral {
+                records: 0,
+                ..deferral
+            },
+        ] {
+            assert_rejected(operator(3, overlapping), 1);
+        }
     }
 }

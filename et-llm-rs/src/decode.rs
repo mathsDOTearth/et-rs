@@ -171,14 +171,15 @@ use crate::abi::{
     ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs, SwigluArgs,
     attention_batch_workspace_bytes, block_key_bytes, convolution_ring_row_offset,
     decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
-    delta_rule_state_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes,
-    matmul_workspace_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
-    program_args_bytes, program_phase_allowed, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
-    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
-    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
-    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
+    delta_rule_record_bytes, delta_rule_state_bytes, delta_rule_workspace_bytes,
+    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matmul_workspace_bytes,
+    matvec_splits, matvec_workspace_bytes, ngram_gate_offset, program_args_bytes,
+    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
+    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
+    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
+    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1169,6 +1170,76 @@ pub fn matvec_args(
         workspace: 0,
         whole_groups: 0,
         prefetch_lead_bytes: 0,
+        first_worker: 0,
+        joins_next: 0,
+    })
+}
+
+/// Whether the outputs of the matrix-vector products `first` and `second` are
+/// disjoint from every buffer of the other, workspaces excepted, so that
+/// their order does not affect the results.
+fn products_independent(first: &MatvecArgs, second: &MatvecArgs) -> bool {
+    let output = |args: &MatvecArgs| Extent::new("output", args.output, u64::from(args.rows) * 4);
+    let separate = |written: &MatvecArgs, other: &MatvecArgs| {
+        let written = output(written);
+        let weights = MatrixFormat::of_operator(other.operator).is_some_and(|format| {
+            let bytes = format.matrix_bytes(other.rows, other.cols);
+            !written.overlaps(Extent::new("weights", other.weights, bytes))
+        });
+        let input = Extent::new("input", other.input, u64::from(other.cols) * 4);
+        let addend = Extent::new("addend", other.addend, u64::from(other.rows) * 4);
+        weights
+            && !written.overlaps(input)
+            && !written.overlaps(output(other))
+            && (other.addend == 0 || !written.overlaps(addend))
+    };
+    separate(first, second) && separate(second, first)
+}
+
+/// The items of the matrix-vector product `args` and the bytes of the
+/// workspace that it occupies (see [`MatvecArgs`]).
+fn product_items(args: &MatvecArgs) -> (u32, u64) {
+    let groups = args.rows / DECODE_BLOCK;
+    let splits = matvec_splits(args.cols, args.split_columns);
+    if splits == 1 {
+        return (groups, 0);
+    }
+    let split_groups = groups - args.whole_groups;
+    (
+        args.whole_groups + split_groups * splits,
+        matvec_workspace_bytes(split_groups * DECODE_BLOCK, splits),
+    )
+}
+
+/// `next`, a product whose workspace is the first part of `workspace`, placed
+/// after the products `group` that it is to join on `n_shires` shires: its
+/// items follow theirs in the order of the workers, and its workspace follows
+/// theirs. `None` when it depends on one of them or the workspace does not
+/// hold the partial sums of all.
+fn join_product(
+    group: &[MatvecArgs],
+    next: MatvecArgs,
+    workspace: DeviceRegion,
+    n_shires: u32,
+) -> Option<MatvecArgs> {
+    let last = group.last()?;
+    if !group.iter().all(|args| products_independent(args, &next)) {
+        return None;
+    }
+    let used: u64 = group.iter().map(|args| product_items(args).1).sum();
+    let (_, required) = product_items(&next);
+    if used + required > workspace.size {
+        return None;
+    }
+    let workers = n_shires * MINIONS_PER_SHIRE;
+    Some(MatvecArgs {
+        first_worker: (last.first_worker + product_items(last).0 % workers) % workers,
+        workspace: if required == 0 {
+            0
+        } else {
+            workspace.addr + used
+        },
+        ..next
     })
 }
 
@@ -2971,6 +3042,11 @@ pub struct IndexerShape {
     /// Capacity of the caches in positions; a nonzero multiple of
     /// [`DECODE_BLOCK`].
     pub context: u32,
+    /// Latest blocks whose separate keys are kept; nonzero. One suffices when
+    /// the positions only ascend. For the last `n` tokens to be withdrawn and
+    /// others evaluated at their positions, `1 + ceil(n / block_length)` are
+    /// required.
+    pub open_blocks: u32,
 }
 
 impl IndexerShape {
@@ -2988,10 +3064,10 @@ impl IndexerShape {
                 self.block_length
             )));
         }
-        if self.query_heads == 0 || self.block_count == 0 {
+        if self.query_heads == 0 || self.block_count == 0 || self.open_blocks == 0 {
             return Err(limit(format!(
-                "query_heads ({}) and block_count ({}) must be nonzero",
-                self.query_heads, self.block_count
+                "query_heads ({}), block_count ({}) and open_blocks ({}) must be nonzero",
+                self.query_heads, self.block_count, self.open_blocks
             )));
         }
         if self.query_heads.checked_mul(self.key_length).is_none() {
@@ -3008,10 +3084,12 @@ impl IndexerShape {
         self.query_heads * self.key_length
     }
 
-    /// Bytes of the keys of the tokens of an incomplete block,
-    /// `(block_length - 1) key_length` f32.
+    /// Bytes of the separate keys of the latest blocks,
+    /// `open_blocks (block_length - 1) key_length` f32. Saturates at
+    /// `u64::MAX`.
     pub const fn open_key_bytes(&self) -> u64 {
-        (self.block_length as u64 - 1) * self.key_length as u64 * 4
+        ((self.block_length as u64 - 1) * self.key_length as u64 * 4)
+            .saturating_mul(self.open_blocks as u64)
     }
 
     /// Bytes of the block keys, a whole number of lines for each 16 blocks.
@@ -3140,6 +3218,8 @@ pub fn index_append_args(
         rotated_dimensions,
         epsilon_bits: epsilon.to_bits(),
         inverse_length_bits: (1.0 / shape.key_length as f32).to_bits(),
+        open_blocks: shape.open_blocks,
+        reserved: 0,
     })
 }
 
@@ -3258,6 +3338,18 @@ impl DeltaRuleShape {
     pub fn state_bytes(&self) -> u64 {
         delta_rule_state_bytes(self.value_heads, self.head_length)
     }
+
+    /// Bytes of the record of a deferred update of one token,
+    /// [`delta_rule_record_bytes`].
+    pub fn record_bytes(&self) -> u64 {
+        delta_rule_record_bytes(self.key_heads, self.value_heads, self.head_length)
+    }
+
+    /// Bytes of the workspace of deferred updates on `n_shires` shires,
+    /// [`delta_rule_workspace_bytes`].
+    pub fn workspace_bytes(&self, n_shires: u32) -> u64 {
+        delta_rule_workspace_bytes(n_shires, self.head_length)
+    }
 }
 
 /// Device buffers of [`DECODE_OPERATOR_DELTA_RULE`]; see [`DeltaRuleArgs`]
@@ -3355,8 +3447,36 @@ pub fn delta_rule_args(
         prefetch_lead_bytes: 0,
         tokens: 1,
         gate_stride_bytes: 0,
-        reserved: 0,
+        record_rows: 0,
+        records: 0,
+        workspace: 0,
+        pending: 0,
+        settled: 0,
     })
+}
+
+/// The deferral of the updates of the state of a gated delta rule, by which
+/// the tokens evaluated may be withdrawn afterwards; see "Deferred updates" of
+/// [`DeltaRuleArgs`]. The records and the workspace must be evicted once before
+/// their first use ([`DecodeLauncher::evict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRuleDeferral {
+    /// The ring of the records of the updates, `record_rows`
+    /// [`DeltaRuleShape::record_bytes`] bytes.
+    pub records: u64,
+    /// Rows of the ring, at least the pending updates and the tokens
+    /// evaluated together.
+    pub record_rows: u32,
+    /// Space for one unit of the state for each worker,
+    /// [`DeltaRuleShape::workspace_bytes`] bytes; any number of layers may
+    /// share it.
+    pub workspace: u64,
+    /// Tokens immediately before the first one evaluated whose updates the
+    /// state in memory lacks.
+    pub pending: u32,
+    /// The leading pending updates that the state in memory is to receive,
+    /// which cannot be withdrawn thereafter.
+    pub settled: u32,
 }
 
 /// The activation of the gates of [`DECODE_OPERATOR_GATE`]. Further
@@ -3697,10 +3817,16 @@ impl AttentionPrefetchScope {
     }
 }
 
+/// Cycles that an attention spends on a block of a chunk, in units of those
+/// that it spends on combining a chunk, as [`decode_attention_chunk_blocks`]
+/// assumes.
+const ATTENTION_COMBINING_DIVISOR: u32 = 12;
+
 /// Blocks of [`DECODE_BLOCK`] positions in each chunk of an attention of
 /// `query_heads` query and `kv_heads` key/value heads over `positions`
-/// positions on `n_shires` shires, or zero for no split: the fewest blocks
-/// for which no worker receives a second item. A shire holds
+/// positions on `n_shires` shires, or zero for no split: the greater of the
+/// fewest blocks for which no worker receives a second item and
+/// `sqrt(blocks / 12)`, rounded to the nearest integer. A shire holds
 /// [`decode_attention_pairs_per_shire`] pairs of a key/value head and a
 /// chunk at a time (see [`decode_attention_worker`](crate::abi::decode_attention_worker)), so a head may have up
 /// to `n_shires` times that, divided by `kv_heads`, chunks.
@@ -3710,6 +3836,13 @@ impl AttentionPrefetchScope {
 /// statistics and output line), so with chunks of one block combining
 /// reads no more lines than computing while a head has at most
 /// `2 head_dim / 3` chunks.
+///
+/// The square root follows from a cost of `a` cycles per block of a chunk and
+/// `c` per chunk combined, `a b + c blocks / b` for chunks of `b` blocks, which
+/// is least at `b = sqrt(blocks c / a)`. Fits to cycle counts of aifoundry3
+/// (32 shires, chunks of 1 to 4 blocks and no split) give `c / a` between 0.06
+/// and 0.08 for the 14:2, 12:2 and 8:2 shapes with `head_dim` 64 to 128, and
+/// 0.24 for the 32:8 shape with `head_dim` 128.
 ///
 /// `query_heads` must be a nonzero multiple of `kv_heads`.
 pub fn decode_attention_chunk_blocks(
@@ -3722,7 +3855,11 @@ pub fn decode_attention_chunk_blocks(
     let group = query_heads / kv_heads.max(1);
     let pairs = n_shires.saturating_mul(decode_attention_pairs_per_shire(group.max(1)));
     let chunks = (pairs / kv_heads.max(1)).max(1);
-    let chunk_blocks = blocks.div_ceil(chunks);
+    // round(sqrt(blocks / d)) = floor((floor(sqrt(4 blocks / d)) + 1) / 2).
+    let balanced_blocks = (4 * blocks / ATTENTION_COMBINING_DIVISOR)
+        .isqrt()
+        .div_ceil(2);
+    let chunk_blocks = blocks.div_ceil(chunks).max(balanced_blocks);
     if chunk_blocks >= blocks {
         0
     } else {
@@ -3910,12 +4047,23 @@ pub fn attention_batch_args(
 /// Fewest blocks of a chunk that [`attention_batch_chunk_blocks`] gives.
 const ATTENTION_BATCH_LEAST_CHUNK_BLOCKS: u32 = 4;
 
+/// Most items per worker into which [`attention_batch_chunk_blocks`] divides
+/// an attention; on 32 shires they are [`ATTENTION_BATCH_RECORDS`] items.
+const ATTENTION_BATCH_MOST_WORKER_ITEMS: u64 = 4;
+
 /// Blocks of [`DECODE_BLOCK`] positions in each chunk of an attention of
 /// `query_heads` query heads over a batch of `tokens` tokens, the last of
 /// which attends to `last_positions` positions, on `n_shires` shires, or zero
-/// for no split. The positions are divided only where the tokens and query
-/// heads are fewer than the workers, into the most chunks for which no worker
-/// receives a second item, each of at least 4 blocks.
+/// for no split. The positions are divided into the most chunks of at least 4
+/// blocks for which a worker receives at most 4 items and the workspace holds
+/// the records of every chunk.
+///
+/// The division is worthwhile even where the tokens and query heads occupy
+/// every worker, since the keys and values of a short chunk remain in the
+/// caches for the later tokens. On aifoundry3 (32 shires) it takes 0.62 to
+/// 1.10 of the cycles of a division that gives no worker a second item, for 32
+/// and 128 tokens over 544 to 2048 positions with 8, 14 and 16 query heads,
+/// and fewer in 8 of those 12 cases.
 pub fn attention_batch_chunk_blocks(
     query_heads: u32,
     last_positions: u32,
@@ -3925,7 +4073,7 @@ pub fn attention_batch_chunk_blocks(
     let blocks = last_positions.div_ceil(DECODE_BLOCK);
     let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
     let attentions = (u64::from(query_heads) * u64::from(tokens)).max(1);
-    let chunks = (workers / attentions)
+    let chunks = (workers * ATTENTION_BATCH_MOST_WORKER_ITEMS / attentions)
         .min(u64::from(ATTENTION_BATCH_RECORDS) / attentions)
         .min(u64::from(blocks / ATTENTION_BATCH_LEAST_CHUNK_BLOCKS))
         .max(1) as u32;
@@ -4368,6 +4516,8 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     /// precedence over `matvec_split_policy`.
     matvec_split_overrides: RefCell<Vec<(u32, u32, MatvecSplitPolicy)>>,
     matvec_prefetch_lead_bytes: Cell<u32>,
+    /// Whether programs join independent matrix-vector products.
+    joined_products: Cell<bool>,
     matmul_workspace: DeviceRegion,
     matmul_prefetch_lead_bytes: Cell<u32>,
     rms_norm_workspace: DeviceRegion,
@@ -4432,6 +4582,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             matvec_split_overrides: RefCell::new(Vec::new()),
             matvec_prefetch_lead_bytes: Cell::new(0),
+            joined_products: Cell::new(true),
             matmul_workspace,
             matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
             rms_norm_workspace,
@@ -4487,6 +4638,23 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.profile.set(LaunchProfile::default());
         self.phase_profile_phases.set(0);
         self.dev.fill(self.program_record, 0)
+    }
+
+    /// Whether [`DecodeProgram::matvec`] joins independent products; true by
+    /// default.
+    pub fn joined_products(&self) -> bool {
+        self.joined_products.get()
+    }
+
+    /// Sets whether [`DecodeProgram::matvec`] joins a product to the
+    /// matrix-vector products immediately before it when none reads or writes
+    /// what another writes. No barrier then separates them, and the items of
+    /// each begin at the worker after the last item of the preceding one, so
+    /// that a short product occupies workers that a product of fewer row
+    /// groups than workers leaves idle. The results are unaffected. Products
+    /// already appended to a program are not altered.
+    pub fn set_joined_products(&self, joined: bool) {
+        self.joined_products.set(joined);
     }
 
     /// Whether programs add the cycles of each phase to the phase record
@@ -4781,6 +4949,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             phases: Vec::new(),
             operators: Vec::new(),
             matrices: Vec::new(),
+            last_products: Vec::new(),
         }
     }
 
@@ -5590,6 +5759,9 @@ pub struct DecodeProgram<'l, 'a, Tr: Transport> {
     phases: Vec<[u8; PROGRAM_PHASE_BYTES]>,
     operators: Vec<DecodeOperator>,
     matrices: Vec<Option<MatrixShape>>,
+    /// The products at the end of the program that no barrier separates; empty
+    /// unless the last phase is a matrix-vector product.
+    last_products: Vec<MatvecArgs>,
 }
 
 impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
@@ -5619,6 +5791,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.phases.clear();
         self.operators.clear();
         self.matrices.clear();
+        self.last_products.clear();
     }
 
     /// Moves the phases of `other`, a program of the same launcher, to the end
@@ -5638,9 +5811,13 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
                 "{phases} phases, of which a program holds at most {PROGRAM_MAX_PHASES}"
             )));
         }
+        let other_is_empty = other.is_empty();
         self.phases.append(&mut other.phases);
         self.operators.append(&mut other.operators);
         self.matrices.append(&mut other.matrices);
+        if !other_is_empty {
+            self.last_products = core::mem::take(&mut other.last_products);
+        }
         Ok(())
     }
 
@@ -5683,6 +5860,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.phases.push(phase);
         self.operators.push(operator);
         self.matrices.push(matrix);
+        self.last_products.clear();
         Ok(())
     }
 
@@ -5703,7 +5881,9 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     }
 
     /// Appends the matrix-vector product of `weights`' format; see
-    /// [`DecodeLauncher::matvec`].
+    /// [`DecodeLauncher::matvec`]. The product is joined to the matrix-vector
+    /// products immediately before it if it is independent of them (see
+    /// [`DecodeLauncher::set_joined_products`]).
     ///
     /// # Errors
     /// As [`DecodeLauncher::matvec`], before launch; [`Error::Limit`] when
@@ -5725,7 +5905,29 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             rows,
             cols,
         };
-        self.push(weights.format.operator(), &args, Some(matrix))
+        let joined = self
+            .launcher
+            .joined_products()
+            .then(|| {
+                let workspace = self.launcher.matvec_workspace;
+                join_product(&self.last_products, args, workspace, self.launcher.n_shires)
+            })
+            .flatten();
+        let mut group = if joined.is_some() {
+            core::mem::take(&mut self.last_products)
+        } else {
+            Vec::new()
+        };
+        let args = joined.unwrap_or(args);
+        self.push(weights.format.operator(), &args, Some(matrix))?;
+        if joined.is_some() {
+            let preceding = self.phases.len() - 2;
+            let offset = offset_of!(MatvecArgs, joins_next);
+            self.phases[preceding][offset..offset + 4].copy_from_slice(&1_u32.to_ne_bytes());
+        }
+        group.push(args);
+        self.last_products = group;
+        Ok(())
     }
 
     /// Appends [`DECODE_OPERATOR_MATMUL`]; see [`DecodeLauncher::matmul`].
@@ -6704,6 +6906,8 @@ mod tests {
             workspace: BASE,
             whole_groups: 0,
             prefetch_lead_bytes: 0,
+            first_worker: 0,
+            joins_next: 0,
         };
         for operator in [
             DECODE_OPERATOR_MATVEC_F16,
@@ -7277,6 +7481,7 @@ mod tests {
             block_length: 4,
             block_count: 512,
             context: 4096,
+            open_blocks: 1,
         };
         // 1024 blocks: 64 lines of scores, and 128 lines of keys for each.
         assert_eq!(shape.selection_bytes(), 4096);
@@ -8204,6 +8409,93 @@ mod tests {
         assert_eq!(MatrixFormat::Q4_K.split_columns(17_920, 1536, 32), 256);
         assert_eq!(MatrixFormat::Q6_K.split_columns(17_920, 1536, 32), 256);
         assert_eq!(MatrixFormat::Q4_K.split_columns(16_384, 1536, 32), 1536);
+    }
+
+    /// The product of `rows x cols` f16 weights at `BASE`, divided as the
+    /// launcher divides it, with its input at `input` and output at `output`.
+    fn automatic_product(
+        rows: u32,
+        cols: u32,
+        input: u64,
+        output: u64,
+        workspace: DeviceRegion,
+    ) -> MatvecArgs {
+        let args = matvec_f16_args(32, BASE, input, None, output, rows, cols).unwrap();
+        let (whole_groups, columns) =
+            MatvecSplitPolicy::Auto.split(MatrixFormat::F16, rows, cols, 32);
+        let split = MatvecSplit {
+            whole_groups,
+            columns,
+            epoch: 1,
+            workspace,
+        };
+        split_matvec_args(args, split).unwrap()
+    }
+
+    #[test]
+    fn joined_products_occupy_consecutive_workers_and_workspaces() {
+        const OUTPUTS: u64 = BASE + (1 << 32);
+        const INPUT: u64 = BASE + (2 << 32);
+        let workspace = DeviceRegion {
+            addr: BASE + (3 << 32),
+            size: matvec_split_workspace_capacity(32),
+        };
+        let product = |rows, output| automatic_product(rows, 2048, INPUT, output, workspace);
+        // 768 whole row groups leave 256 of 1024 workers idle.
+        let first = product(12288, OUTPUTS);
+        assert_eq!(product_items(&first), (768, 0));
+        let second = product(64, OUTPUTS + 0x10_0000);
+        let (second_items, second_bytes) = product_items(&second);
+        assert!(second_items <= 256 && second_bytes > 0);
+        let second = join_product(&[first], second, workspace, 32).unwrap();
+        assert_eq!(second.first_worker, 768);
+        assert_eq!(second.workspace, workspace.addr);
+        // The workers continue from the last of the preceding product, beyond
+        // the end of the launch if necessary.
+        let third = product(12288, OUTPUTS + 0x20_0000);
+        let third = join_product(&[first, second], third, workspace, 32).unwrap();
+        assert_eq!(third.first_worker, 768 + second_items);
+        let fourth = product(64, OUTPUTS + 0x30_0000);
+        let fourth = join_product(&[first, second, third], fourth, workspace, 32).unwrap();
+        assert_eq!(fourth.first_worker, 768 + second_items - 256);
+        assert_eq!(fourth.workspace, workspace.addr + second_bytes);
+    }
+
+    #[test]
+    fn products_are_joined_only_if_independent_and_within_the_workspace() {
+        const OUTPUTS: u64 = BASE + (1 << 32);
+        const INPUT: u64 = BASE + (2 << 32);
+        let workspace = DeviceRegion {
+            addr: BASE + (3 << 32),
+            size: matvec_split_workspace_capacity(32),
+        };
+        let first = automatic_product(64, 2048, INPUT, OUTPUTS, workspace);
+        let joins = |second, workspace| join_product(&[first], second, workspace, 32).is_some();
+        let second = automatic_product(64, 2048, INPUT, OUTPUTS + 0x1000, workspace);
+        assert!(joins(second, workspace));
+        assert!(join_product(&[], second, workspace, 32).is_none());
+        // The second reads or overwrites what the first writes, or writes what
+        // the first reads.
+        let reads_output = automatic_product(64, 2048, OUTPUTS, OUTPUTS + 0x10000, workspace);
+        assert!(!joins(reads_output, workspace));
+        assert!(!joins(
+            automatic_product(64, 2048, INPUT, OUTPUTS, workspace),
+            workspace
+        ));
+        let writes_input = automatic_product(64, 2048, OUTPUTS + 0x10000, INPUT, workspace);
+        assert!(!joins(writes_input, workspace));
+        let adds_output = MatvecArgs {
+            addend: OUTPUTS,
+            ..second
+        };
+        assert!(!joins(adds_output, workspace));
+        // A workspace that holds the partial sums of either but not of both.
+        let (_, bytes) = product_items(&first);
+        let short = DeviceRegion {
+            size: 2 * bytes - 1,
+            ..workspace
+        };
+        assert!(!joins(second, short));
     }
 
     #[test]
@@ -9138,15 +9430,17 @@ mod tests {
     }
 
     #[test]
-    fn attention_batches_split_only_with_workers_to_spare() {
-        // 14 heads of 32 tokens leave half of 1024 workers idle.
-        assert_eq!(attention_batch_chunk_blocks(14, 512, 32, 32), 16);
-        assert_eq!(attention_batch_chunk_blocks(14, 512, 64, 32), 0);
+    fn attention_batches_split_into_at_most_four_items_per_worker() {
+        // 448 and 896 attentions on 1024 workers: 8 chunks (the least length
+        // governs) and 4 (the records govern).
+        assert_eq!(attention_batch_chunk_blocks(14, 512, 32, 32), 4);
+        assert_eq!(attention_batch_chunk_blocks(14, 512, 64, 32), 8);
+        // 448 attentions on 32 workers.
         assert_eq!(attention_batch_chunk_blocks(14, 512, 32, 1), 0);
         // Chunks of at least four blocks.
         assert_eq!(attention_batch_chunk_blocks(8, 128, 2, 32), 4);
         assert_eq!(attention_batch_chunk_blocks(8, 112, 2, 32), 0);
-        assert_eq!(attention_batch_chunk_blocks(8, 2048, 32, 32), 32);
+        assert_eq!(attention_batch_chunk_blocks(8, 2048, 32, 32), 8);
     }
 
     #[test]
@@ -9306,17 +9600,24 @@ mod tests {
                 let group = query_heads / kv_heads;
                 let capacity = n_shires * decode_attention_pairs_per_shire(group);
                 assert!(chunks == 1 || kv_heads * chunks <= capacity);
-                // One block fewer per chunk would exceed the capacity.
-                if chunk_blocks > 1 {
+                // One block fewer per chunk would exceed the capacity, unless
+                // the cost of combining the chunks determined the division.
+                let balanced_blocks = (f64::from(blocks) / 12.0).sqrt().round() as u32;
+                if chunk_blocks > balanced_blocks.max(1) {
                     let finer = decode_attention_chunks(positions, chunk_blocks - 1);
                     assert!(kv_heads * finer > capacity);
                 }
+                assert!(chunk_blocks == 0 || chunk_blocks >= balanced_blocks);
             }
         }
-        // Qwen2.5 1.5B on 32 shires: one block per chunk up to 80 chunks.
-        assert_eq!(decode_attention_chunk_blocks(12, 2, 1000, 32), 1);
+        // Qwen2.5 1.5B on 32 shires: one block per chunk up to 26 blocks.
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 416, 32), 1);
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 417, 32), 2);
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 1000, 32), 2);
         assert_eq!(decode_attention_chunk_blocks(12, 2, 16, 32), 0);
-        assert_eq!(decode_attention_chunk_blocks(12, 2, 4096, 32), 4);
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 4096, 32), 5);
+        // On fewer shires the number of workers determines the division.
+        assert_eq!(decode_attention_chunk_blocks(12, 2, 4096, 4), 26);
     }
 
     #[test]

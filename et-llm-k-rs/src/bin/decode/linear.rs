@@ -325,7 +325,8 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         && line_aligned(args.weights)
         && line_aligned(args.input)
         && line_aligned(args.output)
-        && (args.addend == 0 || line_aligned(args.addend));
+        && (args.addend == 0 || line_aligned(args.addend))
+        && (args.first_worker as usize) < worker.count;
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
@@ -343,12 +344,13 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
     };
     let groups = args.rows as usize / 16;
     let whole_groups = args.whole_groups as usize;
+    let first_worker = args.first_worker as usize;
     if splits > 1 && whole_groups > groups {
         return STATUS_BAD_ARGUMENTS;
     }
 
     if splits == 1 {
-        let mut groups_of_worker = worker.items(groups).peekable();
+        let mut groups_of_worker = worker.items_from(first_worker, groups).peekable();
         if groups_of_worker.peek().is_none() {
             return 0;
         }
@@ -369,7 +371,7 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
     // `whole_groups + j / splits`) over split `j % splits`.
     let items = whole_groups + (groups - whole_groups) * product.splits;
     let mut input_current = false;
-    for item in worker.items(items) {
+    for item in worker.items_from(first_worker, items) {
         if item < whole_groups {
             // SAFETY: as above; the output line of the group belongs to this
             // worker alone.
@@ -398,7 +400,7 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         }
     }
     let mut status = 0;
-    for item in worker.items(items) {
+    for item in worker.items_from(first_worker, items) {
         if item < whole_groups {
             continue;
         }

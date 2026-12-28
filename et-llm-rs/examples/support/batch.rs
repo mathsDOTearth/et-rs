@@ -645,6 +645,7 @@ fn delta_rule(
                 output: output.at(base) + offset(shape.output_elements()),
             },
             gate_stride_bytes: alpha.stride_bytes,
+            deferral: None,
             position: position + token,
         }
     })

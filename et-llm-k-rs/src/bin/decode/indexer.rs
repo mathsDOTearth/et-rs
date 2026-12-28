@@ -201,6 +201,7 @@ unsafe fn rotated_element(
 pub fn index_append(args: &IndexAppendArgs, worker: Worker) -> i64 {
     let valid = args.query_heads != 0
         && whole_lines(args.key_length)
+        && args.open_blocks != 0
         && valid_blocks(
             args.block_length,
             args.block_count,
@@ -247,7 +248,9 @@ pub fn index_append(args: &IndexAppendArgs, worker: Worker) -> i64 {
                 append_block_key(args, unit);
             } else {
                 let source = args.key as usize + unit * LINE;
-                let destination = args.open_keys as usize + row as usize * key_bytes + unit * LINE;
+                let destination = open_block_keys(args, args.position / args.block_length)
+                    + row as usize * key_bytes
+                    + unit * LINE;
                 cache_invalidate(source, LINE);
                 load_ps(0, source);
                 load_ps(1, source + HIGH_HALF);
@@ -260,6 +263,12 @@ pub fn index_append(args: &IndexAppendArgs, worker: Worker) -> i64 {
     0
 }
 
+/// Address of the open keys of block `block`.
+fn open_block_keys(args: &IndexAppendArgs, block: u32) -> usize {
+    let rows = (block % args.open_blocks) as usize * (args.block_length as usize - 1);
+    args.open_keys as usize + rows * args.key_length as usize * 4
+}
+
 /// Writes dimension `dimension` of the key of the block that the token
 /// completes.
 ///
@@ -270,7 +279,7 @@ unsafe fn append_block_key(args: &IndexAppendArgs, dimension: usize) {
     let block = args.position / args.block_length;
     let first_position = block * args.block_length;
     let mean = MeanRow {
-        open: args.open_keys as usize,
+        open: open_block_keys(args, block),
         open_rows: args.block_length as usize - 1,
         last: args.key as usize,
         length: args.key_length as usize,

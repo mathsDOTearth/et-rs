@@ -30,10 +30,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   one phase for all the tokens, as is attention. The selection of the positions
   of a sparse attention and the injection of an n-gram embedding run once per
   token. The logits are those of the last token. Verified in the emulator
-  through et-llama. On aifoundry3, with attention still computed once per token,
-  batches of 32 tokens raised the prompt rate of Qwen2.5 0.5B from 102.0 to
-  504.8 tokens/s, of Qwen3.5 0.8B from 77.3 to 438.9, and of Qwen 4 35B-A3B
-  from 14.5 to 92.4; batches of 128 raised that of Qwen 4 to 116.4.
+  and on aifoundry3 through et-llama, where batches of 128 tokens raise the
+  prompt rate of Qwen2.5 0.5B from 102.0 to 1333.3 tokens/s, of Qwen3.5 0.8B
+  from 77.3 to 680.7 (726.2 in batches of 64, at a higher clock), and of Qwen 4
+  35B-A3B from 14.5 to 126.4.
 - Attention of a batch of 1 to 128 consecutive tokens in one phase, each token
   over the positions up to its own (`DECODE_OPERATOR_ATTENTION_BATCH`,
   `AttentionBatchArgs`, `AttentionBatchBuffers`, `attention_batch` of
@@ -43,7 +43,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   the keys and values and reuses them for many tokens. The outputs equal those
   of `attention` with the same division of the positions, bit for bit.
   `attention_batch_tokens` gives the number of tokens that a workspace admits.
-  Verified in the emulator.
+  Verified in the emulator and on aifoundry3 (32 shires), where 32 tokens
+  from position 513 take 2.9 to 5.9 times fewer cycles per token than one phase
+  for each. `attention_batch_chunk_blocks` chooses the division of the
+  positions under `AttentionSplitPolicy::Auto`.
 - Products of a batch of 1 to 128 tokens with the matrices that their routing
   records select (`DECODE_OPERATOR_ROUTED_MATMUL`, `RoutedMatmulArgs`,
   `RoutedMatmulBuffers`, `routed_matmul` of `DecodeLauncher` and
@@ -62,6 +65,27 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   results equal those for the tokens one at a time, bit for bit, except those
   of the cooperative RMS normalisation, which a batch does not use. The `decode`
   example compares the two forms, and passes in the emulator and on aifoundry3.
+- Steps whose last tokens can be withdrawn, for speculative decoding:
+  `Decoder::with_capacity` with a `DecoderCapacity`, whose `trial_tokens` is the
+  greatest number of tokens of such a step. `Decoder::step_trial` computes the
+  logits after every token, and the next step may begin at any position within
+  the last one. The delta rule of the Gated DeltaNet layers then defers its
+  updates of the state matrices (`DeltaRuleDeferral`): their factors are
+  recorded, take effect in the outputs at once, and are applied to the matrices
+  by a later step, or by `Decoder::settle` before the state is copied.
+- The multi-token prediction layer of Qwen 4 (`PredictionWeights`,
+  `Decoder::with_prediction`, `Decoder::predict`), which proposes the token
+  after the next from the embedding of the next and the residual of the
+  decoder, or from the residual of its own last proposal (`PrecedingResidual`).
+- Joined matrix-vector products: `DecodeProgram::matvec` omits the barrier
+  before a product that neither reads nor writes what the preceding products of
+  the program write, nor writes what they read. The items of each product
+  begin at the worker after the last item of the preceding one, so that workers
+  that one product leaves idle serve the next. The outputs are unchanged, bit for
+  bit. `DecodeLauncher::set_joined_products` disables the joining. In the
+  per-phase cycle record the last product of a group accounts for the time to
+  its barrier. The group `joined` of the `decode` example compares the products
+  with and without the barrier; its cycles are to be measured on hardware.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.
@@ -69,13 +93,36 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   emulator of the SDK, and an argument that selects the matrix-matrix
   products and SwiGLU over several vectors (`matmul`), the products of a batch
   with the matrices of its routing records (`routed`), the operators over a
-  batch of tokens (`batch`) or the attentions of a batch (`attention`).
+  batch of tokens (`batch`), the attentions of a batch (`attention`) or the
+  deferred updates of the delta rule and the indexer (`deferred`). The arguments
+  `joined` and `divisions` select the groups described under those changes.
 
 ### Changed
 
+- `decode_attention_chunk_blocks`, which divides the attention of one token
+  under `AttentionSplitPolicy::Auto`, gives chunks of at least
+  `sqrt(blocks / 12)` blocks, rounded to the nearest integer: at least 2
+  from 27 blocks of 16 positions, where one block sufficed before if no worker
+  received a second item. The outputs differ in rounding from those of the
+  former division. On aifoundry3 (32 shires), over
+  1000 positions, chunks of two blocks take 0.87 and 0.88 of the cycles of
+  chunks of one in the shapes of the 0.5B- and 1.5B-parameter models. The group
+  `divisions` of the `decode` example measures the division of other shapes.
+- `MatvecArgs` has the fields `first_worker` and `joins_next`, and with it
+  `RoutedMatvecArgs` grows. The matrix-vector products require the `decode-rs`
+  of this version.
+- `Decoder` issues the projections of the block indexer directly after those of
+  the attention, and the first product of a shared expert directly after that of
+  the router, so that they can be joined.
 - `DeltaNetShape::ring_rows`: the number of rows of the ring of a Gated
   DeltaNet layer, previously `convolution_length`. A batch of `n` tokens
   requires at least `convolution_length + n - 1`.
+- `NgramShape::ring_rows` and `IndexerShape::open_blocks`: the rows of the ring
+  of the n-gram embedding and the blocks of open keys that the indexer retains,
+  previously the span of the convolution and one block. They are to be larger
+  where tokens can be withdrawn.
+- `DeltaRuleArgs` and `IndexAppendArgs` have fields for the deferred updates and
+  the open blocks. Both operators require the `decode-rs` of this version.
 - `DecoderActivations::batch_capacity`, and the parameter `batch_capacity` of
   `DecoderActivations::alloc`.
 - `swiglu_args` takes a number of vectors, and `SwigluArgs::vectors` replaces
@@ -86,6 +133,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `ScaledSiluArgs`, `ShortConvolutionArgs`, `DeltaRuleArgs` and `GateArgs`. They
   require the `decode-rs` of this version, which rejects a count of zero. The
   functions that construct them are unchanged, and give those of one token.
+- The normalisation and the sum of streams, the cooperative RMS normalisation,
+  SwiGLU, the output gates, the gate of the n-gram embedding and the router
+  evict, write back and request their lines with one strided cache operation per
+  vector and one wait, in place of a wait for each line, and prefetch the lines
+  that they read to L2, so that the misses overlap. The outputs are unchanged.
+  The cycles are to be measured on hardware.
 - The flags with which a Minion announces a partial result to another
   (attention divided over positions, products split over columns, and
   `attention-rs`) are raised by a global atomic swap in L3 instead of a store

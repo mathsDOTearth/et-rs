@@ -266,10 +266,67 @@ Complete; published 2026-12-28.
       22 % of those of Qwen3.5 and 7 % of those of Qwen 4. Consecutive items share
       their keys and values, which each worker invalidates once, so that they
       are read from L2 for all but the first tokens. Verified in the emulator
-      on one shire and on two; not yet measured on hardware. The division of
-      the positions is chosen by the number of workers left idle, and is to be
-      settled by the cycle counts of the `attention` cases of the `decode`
-      example.
+      on one shire and on two, and on aifoundry3 (85f4e88, 32 shires). Cycles
+      per token in thousands, with one phase per token and with one phase for
+      the batch in chunks of at least 4 blocks of 16 positions, as long as the
+      records of the workspace require:
+
+      | Query:key/value heads, width | Tokens, from position | One each | Batch |
+      |------------------------------|-----------------------|----------|-------|
+      | 14:2, 64                     | 32 from 513           | 44.9     | 7.7   |
+      | 14:2, 64                     | 128 from 513          | 48.3     | 5.6   |
+      | 14:2, 64                     | 32 from 1921          | 80.6     | 19.1  |
+      | 8:2, 256                     | 32 from 513           | 73.3     | 19.0  |
+      | 8:2, 256                     | 128 from 513          | 72.0     | 10.2  |
+      | 8:2, 256                     | 32 from 1921          | 179.1    | 39.6  |
+      | 16:2, 256                    | 32 from 513           | 78.7     | 26.9  |
+      | 16:2, 256                    | 128 from 513          | 73.7     | 24.7  |
+      | 16:2, 256                    | 32 from 1921          | 156.4    | 69.7  |
+
+      The first rule gave no worker a second item and took up to 1.6 times the
+      cycles of these divisions at long contexts (112.4 k in the last row).
+      The present rule admits up to 4 items per worker
+      (`attention_batch_chunk_blocks`); it selects the divisions of the table,
+      but has not itself been run on hardware. Before that change, prompts
+      were evaluated at these rates, the clock differing between runs:
+
+      | Model             | Batch | Tokens/s | Cycles per token | Before    |
+      |-------------------|-------|----------|------------------|-----------|
+      | Qwen2.5 0.5B Q8_0 | 64    | 984.7    | 0.79 M           | 1.53 M    |
+      | Qwen2.5 0.5B Q8_0 | 128   | 1333.3   | 0.85 M           | -         |
+      | Qwen3.5 0.8B Q8_0 | 64    | 726.2    | 1.43 M           | 1.73 M    |
+      | Qwen3.5 0.8B Q8_0 | 128   | 680.7    | 1.17 M           | -         |
+      | Qwen 4 Q4_K_M     | 64    | 93.8     | 8.32 M           | 8.71 M    |
+      | Qwen 4 Q4_K_M     | 128   | 126.4    | 7.61 M           | 8.03 M    |
+
+      The cycles include 15 steps of generation. Those of a product limited by
+      DRAM grow with the clock: the output projection of Qwen2.5 reads 108.8
+      bytes per cycle at about 577 MHz and 85.8 at about 778, 63 and 67 GB/s.
+- [ ] Speculative decoding (2026-12-28): `Decoder::step_trial` evaluates tokens
+      of which the last can be withdrawn, and `Decoder::predict` evaluates the
+      multi-token prediction layer of Qwen 4, which proposes them. Everything
+      that a token writes at its own position is written again after its
+      withdrawal. The state matrices of the delta rule are the exception: the
+      kernel therefore keeps the factors of the latest updates, applies them to
+      the outputs, and adds them to the matrices once the tokens are certain.
+      This also gives one pass over the matrices per token in place of two.
+      Verified in the emulator on one shire and on two (`deferred`); to be
+      measured on hardware.
+- [ ] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
+      reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
+      phases take 53 to 58 M. Part of the difference is due to products of
+      fewer row groups than workers: the QKV product of 12288 rows has 768, and
+      leaves 256 of the 1024 workers idle. Independent consecutive products
+      now run without a barrier between them, each beginning at the worker
+      after the last item of the preceding one. From the measured cycles of
+      the products concerned, a saving of about 2 M cycles per token (4 %) is
+      estimated; to be measured on hardware (`joined`).
+- [ ] Overlapping misses in the elementwise operators (2026-12-28): the
+      normalisation of the streams (81 phases of 25.2 k cycles per token of
+      Qwen 4) and the router (40 of 41 k) waited for memory once per line. They
+      now use one strided cache operation per vector and prefetch their lines
+      to L2, as do the sum of streams, SwiGLU and the gates. To be measured on
+      hardware.
 
 ### Properties to preserve
 

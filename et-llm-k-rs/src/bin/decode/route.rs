@@ -18,14 +18,16 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use et_kernel::cache::{cache_invalidate, cache_writeback};
+use et_kernel::cache::{CacheDest, cache_invalidate, cache_writeback};
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, fmul_ps, frcp_ps, fsub_ps, load_ps, store_ps,
 };
 use et_llm::abi::{ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS, RouteArgs, select_experts};
 
 use crate::elementwise::sigmoid_line;
-use crate::isa::{LineBuffer, broadcast_load_ps, reduce_lanes_ps};
+use crate::isa::{
+    CSR_PREFETCH_VA, LineBuffer, broadcast_load_ps, cache_operation_strided, reduce_lanes_ps,
+};
 use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, line_strides};
 
 /// Bit pattern of the f32 nearest `log2(e)`.
@@ -73,7 +75,10 @@ unsafe fn route_token(args: &RouteArgs, logits: usize, routing: usize) {
     // SAFETY: the launcher validated the logits for `elements` f32; the
     // preceding operator wrote them back, and none writes them now.
     let logit_bits = unsafe {
-        cache_invalidate(logits, elements.div_ceil(16) * LINE);
+        let lines = elements.div_ceil(16);
+        cache_invalidate(logits, lines * LINE);
+        // The misses overlap in place of following one another.
+        cache_operation_strided::<CSR_PREFETCH_VA>(CacheDest::L2, logits, LINE, lines);
         core::slice::from_raw_parts(logits as *const u32, experts)
     };
     let mut indices = [0_u32; ROUTING_SLOTS];

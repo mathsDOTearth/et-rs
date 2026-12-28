@@ -420,8 +420,8 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// `split_columns` columns (the last may be shorter). With `W = whole_groups`
 /// and `S` splits, item `i < W` is whole row group `i`, and item `i >= W`
 /// is row group `W + (i - W) / S` over split `(i - W) % S`; item `i` is
-/// computed by worker `i % (32 n_shires)`. With one split every row group
-/// is whole. The worker of a whole row group writes its output line
+/// computed by worker `(first_worker + i) % (32 n_shires)`. With one split
+/// every row group is whole. The worker of a whole row group writes its output line
 /// directly. Of a split row group, the worker of split `s > 0` *publishes*
 /// its 16 partial sums: it writes them to slot `s - 1` of split row group
 /// `g - W` in the workspace ([`matvec_partial_offset`]), writes the slot
@@ -494,16 +494,24 @@ pub struct MatvecArgs {
     /// line outside the item's weights but the first, which may begin
     /// before them.
     pub prefetch_lead_bytes: u32,
+    /// Worker of item 0, below `32 n_shires`: item `i` is computed by worker
+    /// `(first_worker + i) % (32 n_shires)`.
+    pub first_worker: u32,
+    /// Whether, in a program, no barrier separates this product from the
+    /// phase that follows, which must be a matrix-vector product as well
+    /// ([`program_phase_joinable`]): 0 or 1. Ignored outside a program. See
+    /// [`ProgramArgs`].
+    pub joins_next: u32,
 }
 
 /// Lines of each L2 prefetch of a matrix-vector product with a nonzero
 /// [`MatvecArgs::prefetch_lead_bytes`]: 1 KB, the largest PrefetchVA.
 pub const MATVEC_PREFETCH_LINES: u32 = 16;
 
-// SAFETY: repr(C), two u32, four u64, four u32, one u64 and two u32
+// SAFETY: repr(C), two u32, four u64, four u32, one u64 and four u32
 // fields, no padding.
 unsafe impl DeviceArgs for MatvecArgs {}
-const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 72);
+const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 80);
 
 /// The name of [`MatvecArgs`] before et-llm 0.6, when it served the f16
 /// product alone.
@@ -981,6 +989,25 @@ const _: () = assert!(core::mem::size_of::<ShortConvolutionArgs>() == 56);
 /// the state ([`delta_rule_state_index`]). The `value_heads n / 16` units
 /// are dealt to the workers in turn, in the order that visits every shire
 /// before a second Minion of any.
+///
+/// # Deferred updates
+/// With `records` nonzero the tokens are provisional: the state is not
+/// updated by them, and what their updates consist of, `d / |k|`, the
+/// unnormalised key and `gamma`, is recorded instead
+/// ([`delta_rule_record_bytes`]). The state then lags behind the sequence. It
+/// is that before the token at `position - pending`, and the updates of the
+/// `pending` tokens that precede `position` are read from their records and
+/// applied first, the leading `settled` of them to the state in memory and
+/// the others, as those of the tokens evaluated, to a copy of the unit in the
+/// workspace of the worker. A later evaluation may therefore resume after any
+/// of the provisional tokens, without a copy of the state. The records form a
+/// ring, that of the token at position `p` being row `p % record_rows`.
+///
+/// An evaluation of one token with one pending update that it settles, as in
+/// generation token by token, passes over the state once and not twice,
+/// since the products with the state are formed as the update is applied.
+/// With no tokens, the operator settles pending updates alone. The results
+/// are those of tokens that are not provisional, bit for bit.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaRuleArgs {
@@ -1022,18 +1049,33 @@ pub struct DeltaRuleArgs {
     /// Bytes of the state requested in L2 ahead of the loads of the first
     /// pass; zero for no prefetch.
     pub prefetch_lead_bytes: u32,
-    /// Tokens at consecutive positions; nonzero.
+    /// Tokens at consecutive positions; nonzero unless `settled` is.
     pub tokens: u32,
     /// Bytes from the decay inputs of one token to those of the next, and
     /// between its update-rate inputs; whole lines.
     pub gate_stride_bytes: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Rows of the ring of records, at least `pending + tokens`; zero without
+    /// records.
+    pub record_rows: u32,
+    /// Device address of the records, `record_rows`
+    /// [`delta_rule_record_bytes`] bytes; zero when every token updates the
+    /// state.
+    pub records: u64,
+    /// Device address of the workspace, [`delta_rule_workspace_bytes`] bytes;
+    /// zero without records.
+    pub workspace: u64,
+    /// Recorded updates, those of the tokens before `position`, that the state
+    /// lacks; at most `position`, and zero without records.
+    pub pending: u32,
+    /// Leading pending updates that are applied to the state in memory; at
+    /// most `pending`.
+    pub settled: u32,
 }
 
-// SAFETY: repr(C), two u32, seven u64 and ten u32 fields, no padding.
+// SAFETY: repr(C), two u32, seven u64, ten u32, two u64 and two u32 fields, no
+// padding.
 unsafe impl DeviceArgs for DeltaRuleArgs {}
-const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 104);
+const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 128);
 
 /// Arguments of [`DECODE_OPERATOR_GATE`]: for each of `vectors` vectors `x`
 /// of `value` and `z` of `gate`, consecutive and of `length` elements,
@@ -1202,7 +1244,7 @@ pub struct RoutedMatvecArgs {
 // SAFETY: repr(C), two u32, a 72-byte struct without padding, two u64 and
 // four u32 fields, no padding.
 unsafe impl DeviceArgs for RoutedMatvecArgs {}
-const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() == 112);
+const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() == 120);
 
 /// Matrices `S` composed by [`RoutedMatvecArgs`] from matrices of
 /// `matrix_rows x matrix_columns` into one of `rows x cols`; zero when the
@@ -1681,6 +1723,11 @@ pub const fn selection_block_length_allowed(block_length: u32) -> bool {
 ///   rotated at the position of the first token of the block, and stored in
 ///   the block keys at [`block_key_index`].
 ///
+/// The open keys have room for `open_blocks` blocks, block `b` occupying the
+/// rows of place `b % open_blocks`. With more than one, the tokens at the
+/// latest positions may be evaluated again, as after a rejected draft: the
+/// keys of a block remain until `open_blocks` further blocks have begun.
+///
 /// When more than `block_count` blocks are complete, each head of `query`
 /// is normalised, weighted by `query_norm`, rotated at `p` and stored in
 /// `rotated_query`; no later operator reads `rotated_query` otherwise, and
@@ -1705,8 +1752,8 @@ pub struct IndexAppendArgs {
     /// Device address of the rotation table, `context rotated_dimensions`
     /// f32 ([`rope_table_index`]).
     pub rope_table: u64,
-    /// Device address of the open keys, `(block_length - 1) key_length`
-    /// f32.
+    /// Device address of the open keys, `open_blocks (block_length - 1)
+    /// key_length` f32.
     pub open_keys: u64,
     /// Device address of the block keys, [`block_key_bytes`] bytes.
     pub block_keys: u64,
@@ -1732,11 +1779,15 @@ pub struct IndexAppendArgs {
     pub epsilon_bits: u32,
     /// Bit pattern of `1 / key_length`.
     pub inverse_length_bits: u32,
+    /// Blocks for which the open keys have room; nonzero.
+    pub open_blocks: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, eight u64 and ten u32 fields, no padding.
+// SAFETY: repr(C), two u32, eight u64 and twelve u32 fields, no padding.
 unsafe impl DeviceArgs for IndexAppendArgs {}
-const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() == 112);
+const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() == 120);
 
 /// Arguments of [`DECODE_OPERATOR_BLOCK_SCORES`]: the score of each
 /// complete block is `sum_h max(0, q_h . k)` over the heads `h` of the
@@ -2508,6 +2559,17 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// products of different shapes) are distinguished, and writes back the
 /// `program_phase_record_bytes(phases)` bytes of that record. Both records
 /// accumulate over launches until the host clears them.
+///
+/// # Joined products
+/// The barrier after a matrix-vector product with a nonzero
+/// [`MatvecArgs::joins_next`] is omitted: a worker that has completed its
+/// items of the product begins those of the next. The host joins only products
+/// of which none reads or writes what another writes, with disjoint
+/// workspaces, and assigns the first item of each to the worker after that of
+/// the last item of the preceding one, so that workers without an item of one
+/// product serve the next. The cycles recorded for a joined product are those
+/// of the items of worker 0; the last product of the group accounts for the
+/// remainder up to the barrier.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
@@ -2617,6 +2679,19 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
     )
 }
 
+/// Whether a phase of operator `operator` may be joined to its neighbour
+/// without a barrier (see [`ProgramArgs`]): the matrix-vector products of one
+/// matrix, which hold no barrier of their own.
+pub const fn program_phase_joinable(operator: u32) -> bool {
+    matches!(
+        operator,
+        DECODE_OPERATOR_MATVEC_F16
+            | DECODE_OPERATOR_MATVEC_Q8_0
+            | DECODE_OPERATOR_MATVEC_Q4_K
+            | DECODE_OPERATOR_MATVEC_Q6_K
+    )
+}
+
 /// Byte offset, within the record of a program, of the phase count of
 /// operator `operator`; its cycle total is the u64 that follows.
 pub const fn program_record_offset(operator: u32) -> u64 {
@@ -2664,6 +2739,39 @@ pub const fn delta_rule_state_bytes(value_heads: u32, head_length: u32) -> u64 {
     (head_length as u64 * head_length as u64)
         .saturating_mul(value_heads as u64)
         .saturating_mul(4)
+}
+
+/// Byte offset, within the record of one token in the ring of
+/// [`DeltaRuleArgs::records`], of the unnormalised keys: `key_heads` vectors of
+/// `head_length` f32. The record begins with the update vectors `d / |k|` of
+/// the value heads, `value_heads` vectors of as many f32.
+pub const fn delta_rule_record_key_offset(value_heads: u32, head_length: u32) -> u64 {
+    value_heads as u64 * head_length as u64 * 4
+}
+
+/// Byte offset, within the record of one token, of the decays: one line for
+/// each value head, which holds the decay in every element.
+pub const fn delta_rule_record_decay_offset(
+    key_heads: u32,
+    value_heads: u32,
+    head_length: u32,
+) -> u64 {
+    (value_heads as u64 + key_heads as u64) * head_length as u64 * 4
+}
+
+/// Bytes of the record of the update of one token in
+/// [`DeltaRuleArgs::records`], a whole number of lines. Saturates at
+/// `u64::MAX`.
+pub const fn delta_rule_record_bytes(key_heads: u32, value_heads: u32, head_length: u32) -> u64 {
+    (value_heads as u64 + key_heads as u64)
+        .saturating_mul(head_length as u64 * 4)
+        .saturating_add(value_heads as u64 * 64)
+}
+
+/// Bytes of the workspace of [`DeltaRuleArgs`] on `n_shires` shires: one unit
+/// of the state for each worker.
+pub const fn delta_rule_workspace_bytes(n_shires: u32, head_length: u32) -> u64 {
+    n_shires as u64 * MINIONS_PER_SHIRE as u64 * head_length as u64 * 64
 }
 
 /// Index of the 32-bit word, and the half within it (`false` for the low

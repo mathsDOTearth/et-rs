@@ -20,16 +20,22 @@
 
 use et_abi::MINIONS_PER_SHIRE;
 use et_kernel::cache::{CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback};
+use et_kernel::fence;
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, flog_ps, fmadd_ps, fmul_ps, frcp_ps, load_ps, store_ps,
 };
+use et_kernel::tensor::tensor_wait;
+use et_kernel::tensor_encoding::TensorEvent;
 use et_llm::abi::{
     DECODE_GATE_SIGMOID, DECODE_GATE_SILU, GateArgs, RmsNormArgs, ScaledSwigluArgs, SwigluArgs,
     rms_norm_partial_offset,
 };
 
 use crate::barrier::wait_shire;
-use crate::isa::{LineBuffer, broadcast_load_ps, copy_ps, reduce_lanes_ps};
+use crate::isa::{
+    CSR_EVICT_VA, CSR_FLUSH_VA, CSR_PREFETCH_VA, LineBuffer, broadcast_load_ps,
+    cache_operation_strided, copy_ps, reduce_lanes_ps,
+};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
     line_strides, whole_lines,
@@ -54,28 +60,81 @@ pub(crate) struct LineShare {
 }
 
 impl LineShare {
+    /// The first `lines` lines of a vector.
+    pub(crate) const fn whole(lines: usize) -> Self {
+        Self {
+            first: 0,
+            step: 1,
+            lines,
+        }
+    }
+
     /// Indices of the lines of the share.
     pub(crate) fn lines(self) -> impl Iterator<Item = usize> {
         (self.first..self.lines).step_by(self.step)
     }
 
-    /// Applies the cache operation `operation` to the lines of the share in
-    /// the vector at `base`: as one range when the share is contiguous, and
-    /// line by line otherwise.
+    /// Issues the cache operation of CSR `CSR` for the lines of the share in
+    /// each vector of `bases`, with one strided operation per 16 lines.
     ///
     /// # Safety
-    /// As `operation`, for every line of the share.
-    pub(crate) unsafe fn maintain(self, base: usize, operation: unsafe fn(usize, usize)) {
-        if self.step == 1 {
+    /// As [`cache_operation_strided`], for every line of the share.
+    #[inline(always)]
+    unsafe fn issue<const CSR: u16>(self, destination: CacheDest, bases: &[usize]) {
+        let lines = self.lines.saturating_sub(self.first).div_ceil(self.step);
+        for base in bases {
             // SAFETY: forwarded from the caller.
-            unsafe { operation(base + self.first * LINE, (self.lines - self.first) * LINE) };
-        } else {
-            for line in self.lines() {
-                // SAFETY: forwarded from the caller.
-                unsafe { operation(base + line * LINE, LINE) };
+            unsafe {
+                cache_operation_strided::<CSR>(
+                    destination,
+                    base + self.first * LINE,
+                    self.step * LINE,
+                    lines,
+                );
             }
         }
     }
+
+    /// Evicts the lines of the share in the vectors at `bases` to memory, as
+    /// `cache_invalidate`, and waits once for all of them.
+    ///
+    /// # Safety
+    /// As `et_kernel::cache::cache_invalidate`, for every line of the share.
+    pub(crate) unsafe fn invalidate(self, bases: &[usize]) {
+        fence();
+        // SAFETY: forwarded from the caller; the fence precedes.
+        unsafe { self.issue::<CSR_EVICT_VA>(CacheDest::Mem, bases) };
+        tensor_wait(TensorEvent::CacheOp);
+    }
+
+    /// Writes the lines of the share in the vectors at `bases` back to
+    /// memory, as `cache_writeback`, and waits once for all of them.
+    ///
+    /// # Safety
+    /// As `et_kernel::cache::cache_writeback`, for every line of the share.
+    pub(crate) unsafe fn write_back(self, bases: &[usize]) {
+        fence();
+        // SAFETY: forwarded from the caller; the fence precedes.
+        unsafe { self.issue::<CSR_FLUSH_VA>(CacheDest::Mem, bases) };
+        tensor_wait(TensorEvent::CacheOp);
+    }
+
+    /// Requests the lines of the share in the vectors at `bases` from L2, so
+    /// that their misses overlap. [`await_prefetch`] is to be called before
+    /// any of the lines is written.
+    ///
+    /// # Safety
+    /// The lines must lie in cacheable memory that the hart may read, and no
+    /// other hart may write them meanwhile.
+    pub(crate) unsafe fn prefetch(self, bases: &[usize]) {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.issue::<CSR_PREFETCH_VA>(CacheDest::L2, bases) };
+    }
+}
+
+/// Waits for the prefetches to L2 that this hart has issued with ID 0.
+pub(crate) fn await_prefetch() {
+    tensor_wait(TensorEvent::Prefetch0);
 }
 
 /// `DECODE_OPERATOR_RMS_NORM`.
@@ -162,11 +221,7 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
         return 0;
     }
     let share = if in_place {
-        LineShare {
-            first: 0,
-            step: 1,
-            lines,
-        }
+        LineShare::whole(lines)
     } else {
         LineShare {
             first: worker.index,
@@ -181,9 +236,9 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     // between the PS instructions uses no floating point.
     unsafe {
         cache_invalidate(input, bytes);
-        share.maintain(weight, cache_invalidate);
+        share.invalidate(&[weight]);
         normalise(args, input, weight, output, share, &mut line_buffer);
-        share.maintain(output, cache_writeback);
+        share.write_back(&[output]);
     }
     0
 }
@@ -244,7 +299,8 @@ unsafe fn rms_norm_cooperative(
     // SAFETY: per the caller; this worker alone writes its workspace line.
     // The code between the PS instructions uses no floating point.
     unsafe {
-        summed.maintain(input, cache_invalidate);
+        summed.invalidate(&[input]);
+        summed.prefetch(&[input]);
         broadcast_ps_bits(0, 0);
         broadcast_ps_bits(0, 1);
         for line in summed.lines() {
@@ -283,9 +339,9 @@ unsafe fn rms_norm_cooperative(
             fadd_ps::<0, 0, 2>();
         }
         reciprocal_root(args.epsilon_bits, args.inverse_length_bits, line_buffer);
-        share.maintain(weight, cache_invalidate);
+        share.invalidate(&[weight]);
         scale(input, weight, output, share);
-        share.maintain(output, cache_writeback);
+        share.write_back(&[output]);
     }
     0
 }
@@ -549,8 +605,8 @@ pub fn scaled_swiglu(args: &ScaledSwigluArgs, worker: Worker) -> i64 {
 unsafe fn gated_line(gate: usize, up: usize) {
     // SAFETY: per the caller.
     unsafe {
-        cache_invalidate(gate, LINE);
-        cache_invalidate(up, LINE);
+        LineShare::whole(1).invalidate(&[gate, up]);
+        LineShare::whole(1).prefetch(&[gate, up]);
         load_ps(0, gate);
         load_ps(1, gate + HIGH_HALF);
         load_ps(2, up);
@@ -664,10 +720,13 @@ unsafe fn gate_lines(args: &GateArgs, first: &GateLines, lines: usize) {
     // SAFETY: per the caller. The code between the PS instructions uses no
     // floating point.
     unsafe {
-        cache_invalidate(gate, bytes);
-        if args.weight == 0 {
-            cache_invalidate(value, bytes);
-        }
+        // With a normalisation the values have been read already.
+        let vectors = [gate, value];
+        let read = &vectors[..if args.weight == 0 { 2 } else { 1 }];
+        LineShare::whole(lines).invalidate(read);
+        LineShare::whole(lines).prefetch(read);
+        // The output may be one of the vectors.
+        await_prefetch();
         for line in 0..lines {
             let line_offset = line * LINE;
             load_ps(0, gate + line_offset);

@@ -23,6 +23,13 @@
 //! (`et_llm::abi::delta_rule_state_index`). A product of a group with a
 //! vector is then a sum of columns scaled by broadcast elements, whose 16
 //! results occupy two registers.
+//!
+//! An update of the state consists of the 16 elements of the update vector of
+//! the group, the decay and the key. It is applied either as it is formed or, in
+//! a later evaluation, from the record of a provisional token ([`Record`]). The
+//! pass that applies it reads one copy of the unit and
+//! writes the same or another, so that provisional updates leave the state in
+//! memory unchanged.
 
 use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::simd::{
@@ -31,6 +38,7 @@ use et_kernel::simd::{
 };
 use et_llm::abi::{
     DECODE_BLOCK, DeltaRuleArgs, ShortConvolutionArgs, convolution_ring_row_offset,
+    delta_rule_record_bytes, delta_rule_record_decay_offset, delta_rule_record_key_offset,
     delta_rule_state_index,
 };
 
@@ -186,7 +194,7 @@ pub fn delta_rule(args: &DeltaRuleArgs, worker: Worker) -> i64 {
         && args.key_heads != 0
         && args.value_heads != 0
         && args.value_heads.is_multiple_of(args.key_heads)
-        && args.tokens != 0
+        && valid_deferral(args)
         && line_strides(&[args.gate_stride_bytes])
         && [
             args.qkv,
@@ -204,24 +212,139 @@ pub fn delta_rule(args: &DeltaRuleArgs, worker: Worker) -> i64 {
     }
     let units = args.value_heads as usize * (args.head_length / DECODE_BLOCK) as usize;
     let mut line_buffer = LineBuffer::new();
+    let scratch = args.workspace as usize + worker.index * args.head_length as usize * LINE;
     for index in worker.spread_items(units) {
         // SAFETY: the launcher validated every buffer for the shape of
-        // `args`, with the state and the output disjoint from each other and
-        // from the inputs; the state rows and the output line of the unit
-        // belong to this worker alone.
-        unsafe { delta_rule_unit(args, index, &mut line_buffer) };
+        // `args`, with the state, the output, the records and the workspace
+        // disjoint from one another and from the inputs; the state rows, the
+        // output lines and the record lines of the unit, and its part of the
+        // workspace, belong to this worker alone.
+        unsafe { delta_rule_unit(args, index, scratch, &mut line_buffer) };
     }
     0
 }
 
-/// Evaluates unit `index` of the delta rule for every token in order: the
-/// scalars of its head, the products of its 16 state rows with the key and
-/// the query, the output, and the updated state.
+/// Whether the records, the workspace and the counts of the pending and of the
+/// evaluated tokens of `args` are consistent.
+fn valid_deferral(args: &DeltaRuleArgs) -> bool {
+    if args.records == 0 {
+        return args.tokens != 0 && args.pending == 0 && args.settled == 0;
+    }
+    line_aligned(args.records)
+        && line_aligned(args.workspace)
+        && args.settled <= args.pending
+        && args.pending <= args.position
+        && (args.tokens != 0 || args.settled != 0)
+        && args.record_rows >= args.pending
+        && args.record_rows - args.pending >= args.tokens
+}
+
+/// Addresses of the parts of the record of one token that one unit reads or
+/// writes.
+struct Record {
+    /// The 16 elements of the update vector of the rows of the unit.
+    update: usize,
+    /// The key of the head, `head_length` elements.
+    key: usize,
+    /// The line of the decay of the head.
+    decay: usize,
+    /// Whether the unit writes the decay of its head: the first of the head.
+    writes_decay: bool,
+    /// Whether the unit writes the key: the first of the first value head that
+    /// has it.
+    writes_key: bool,
+}
+
+impl Record {
+    /// The parts of unit `index` of `args` in the record of the token at
+    /// `position`.
+    fn new(args: &DeltaRuleArgs, index: usize, position: u32) -> Self {
+        let (key_heads, value_heads, head_length) =
+            (args.key_heads, args.value_heads, args.head_length);
+        let groups = (head_length / DECODE_BLOCK) as usize;
+        let value_head = index / groups;
+        let key_head = value_head % key_heads as usize;
+        let record = args.records as usize
+            + (position % args.record_rows) as usize
+                * delta_rule_record_bytes(key_heads, value_heads, head_length) as usize;
+        let keys = delta_rule_record_key_offset(value_heads, head_length) as usize;
+        let decays = delta_rule_record_decay_offset(key_heads, value_heads, head_length) as usize;
+        let first = index.is_multiple_of(groups);
+        Self {
+            update: record + index * LINE,
+            key: record + keys + key_head * head_length as usize * 4,
+            decay: record + decays + value_head * LINE,
+            writes_decay: first,
+            writes_key: first && value_head < key_heads as usize,
+        }
+    }
+
+    /// Loads the update vector to f18, f19 and the decay to f23, and makes the
+    /// key current in the caches of this hart.
+    ///
+    /// # Safety
+    /// The record must be valid for `head_length`, and written in an earlier
+    /// phase; f18, f19 and f23 may hold no live value.
+    #[inline(always)]
+    unsafe fn load(&self, head_length: u32) {
+        // SAFETY: per the caller.
+        unsafe {
+            cache_invalidate(self.update, LINE);
+            cache_invalidate(self.decay, LINE);
+            cache_invalidate(self.key, head_length as usize * 4);
+            load_ps(18, self.update);
+            load_ps(19, self.update + HIGH_HALF);
+            load_ps(23, self.decay);
+        }
+    }
+
+    /// Stores the update vector in f18, f19 and, where this unit is to write
+    /// them, the decay in f23 and the key at `key`.
+    ///
+    /// Registers: f25, f26 temporaries.
+    ///
+    /// # Safety
+    /// The record must be valid for `head_length` and its lines written by no
+    /// other hart; the key must be current in the caches of this hart; f25 and
+    /// f26 may hold no live value.
+    #[inline(always)]
+    unsafe fn store(&self, key: usize, head_length: u32) {
+        // SAFETY: per the caller.
+        unsafe {
+            store_ps(18, self.update);
+            store_ps(19, self.update + HIGH_HALF);
+            cache_writeback(self.update, LINE);
+            if self.writes_decay {
+                store_ps(23, self.decay);
+                store_ps(23, self.decay + HIGH_HALF);
+                cache_writeback(self.decay, LINE);
+            }
+            if self.writes_key {
+                let key_bytes = head_length as usize * 4;
+                for offset in (0..key_bytes).step_by(LINE) {
+                    load_ps(25, key + offset);
+                    load_ps(26, key + offset + HIGH_HALF);
+                    store_ps(25, self.key + offset);
+                    store_ps(26, self.key + offset + HIGH_HALF);
+                }
+                cache_writeback(self.key, key_bytes);
+            }
+        }
+    }
+}
+
+/// Evaluates unit `index` of the delta rule: applies its pending updates, and
+/// for every token in order forms the scalars of its head, the products of its
+/// 16 state rows with the key and the query, the output, and the updated state
+/// or its record.
 ///
-/// The products of the first token are formed by a pass over the state
-/// ([`state_products`]), those of each later token by the pass that writes
-/// the state it applies to ([`update_state`]). The latter are spilled whilst
-/// the scalars of the token, which use the same registers, are formed.
+/// The products of a token are formed by the pass that writes the state it
+/// applies to ([`update_state`]), and those of a first token without pending
+/// updates by a pass over the state ([`state_products`]). The former are
+/// spilled whilst the scalars of the token, which use the same registers, are
+/// formed.
+///
+/// `scratch` is the copy of the unit to which provisional updates are applied.
 ///
 /// Registers held across the stages: f20, f21 the reciprocal norms of the
 /// key and the query; f22 the unnormalised product of key and query; f23
@@ -230,62 +353,148 @@ pub fn delta_rule(args: &DeltaRuleArgs, worker: Worker) -> i64 {
 ///
 /// # Safety
 /// The buffers of `args` must be valid for its shape and `index` be a unit of
-/// it, whose state rows and output lines belong to this hart alone; no FP
-/// register may hold a live value.
-unsafe fn delta_rule_unit(args: &DeltaRuleArgs, index: usize, line_buffer: &mut LineBuffer) {
+/// it, whose state rows, output lines and record lines belong to this hart
+/// alone, as the `64 head_length` bytes at `scratch` where there are records;
+/// no FP register may hold a live value.
+unsafe fn delta_rule_unit(
+    args: &DeltaRuleArgs,
+    index: usize,
+    scratch: usize,
+    line_buffer: &mut LineBuffer,
+) {
     let state_bytes = args.head_length as usize * LINE;
     let tokens = args.tokens as usize;
+    let deferred = args.records != 0;
+    let first_position = args.position - args.pending;
     let mut unit = Unit::new(args, index, 0);
+    let state = unit.state;
     // SAFETY: per the caller. The code between the PS instructions uses no
     // floating point.
     unsafe {
-        unit.invalidate_inputs(args);
-        let mut prefetch = if args.position == 0 {
-            None
-        } else {
-            cache_invalidate(unit.state, state_bytes);
-            Some(RollingPrefetch::start(
-                unit.state,
-                unit.state + state_bytes,
+        if tokens != 0 {
+            unit.invalidate_inputs(args);
+        }
+        // The copy of the unit that holds its latest state; none before the
+        // first token of a sequence, whose state is zero.
+        let mut current = None;
+        let mut prefetch = RollingPrefetch::disabled();
+        if first_position != 0 {
+            cache_invalidate(state, state_bytes);
+            prefetch = RollingPrefetch::start(
+                state,
+                state + state_bytes,
                 args.prefetch_lead_bytes as usize,
-            ))
+            );
+            current = Some(state);
+        }
+
+        // Without tokens there is no use for a provisional state.
+        let applied = if tokens == 0 {
+            args.settled
+        } else {
+            args.pending
         };
+        for update in 0..applied {
+            let record = Record::new(args, index, first_position + update);
+            record.load(args.head_length);
+            let target = if update < args.settled {
+                state
+            } else {
+                scratch
+            };
+            let next = (update + 1 == args.pending && tokens != 0).then_some(&unit);
+            let copies = Copies {
+                source: current,
+                target,
+            };
+            update_state(args, record.key, &copies, next, &mut prefetch);
+            current = Some(target);
+            prefetch = RollingPrefetch::disabled();
+        }
+        if tokens == 0 {
+            cache_writeback(state, state_bytes);
+            return;
+        }
 
-        key_query_scalars(args, &unit, line_buffer);
-        gate_scalars(&unit);
-
-        // f0, f1 = S_0 k; f2, f3 = S_0 q, unnormalised.
-        zero_accumulators();
-        if let Some(prefetch) = &mut prefetch {
-            state_products(args, &unit, prefetch);
+        let mut products = [const { LineBuffer::new() }; 2];
+        if args.pending == 0 {
+            key_query_scalars(args, &unit, line_buffer);
+            gate_scalars(&unit);
+            // f0, f1 = S_0 k; f2, f3 = S_0 q, unnormalised.
+            zero_accumulators();
+            if current.is_some() {
+                state_products(args, &unit, &mut prefetch);
+                prefetch = RollingPrefetch::disabled();
+            }
+        } else {
+            scalars_beside_products(args, &unit, &mut products, line_buffer);
         }
 
         for token in 0..tokens {
             token_output(args, &unit);
-            let fresh = args.position == 0 && token == 0;
-            if token + 1 == tokens {
-                update_state(args, &unit, None, fresh);
+            if deferred {
+                Record::new(args, index, args.position + token as u32)
+                    .store(unit.key, args.head_length);
+            }
+            let last = token + 1 == tokens;
+            if last && deferred {
+                break;
+            }
+            let copies = Copies {
+                source: current,
+                target: if deferred { scratch } else { state },
+            };
+            current = Some(copies.target);
+            if last {
+                update_state(args, unit.key, &copies, None, &mut prefetch);
                 break;
             }
             let next = Unit::new(args, index, token + 1);
             next.invalidate_inputs(args);
-            update_state(args, &unit, Some(&next), fresh);
-            let mut products = [const { LineBuffer::new() }; 2];
-            let [key_products, query_products] = products.each_mut().map(|line| line.address());
-            store_ps(0, key_products);
-            store_ps(1, key_products + HIGH_HALF);
-            store_ps(2, query_products);
-            store_ps(3, query_products + HIGH_HALF);
-            key_query_scalars(args, &next, line_buffer);
-            gate_scalars(&next);
-            load_ps(0, key_products);
-            load_ps(1, key_products + HIGH_HALF);
-            load_ps(2, query_products);
-            load_ps(3, query_products + HIGH_HALF);
+            update_state(args, unit.key, &copies, Some(&next), &mut prefetch);
+            scalars_beside_products(args, &next, &mut products, line_buffer);
             unit = next;
         }
-        cache_writeback(unit.state, state_bytes);
+        if !deferred || args.settled != 0 {
+            cache_writeback(state, state_bytes);
+        }
     }
+}
+
+/// Forms the scalars of `unit` ([`key_query_scalars`], [`gate_scalars`]) whilst
+/// the products of the state in f0..f3 are held in `products`.
+///
+/// # Safety
+/// As for the two functions, f0..f3 excepted.
+#[inline(always)]
+unsafe fn scalars_beside_products(
+    args: &DeltaRuleArgs,
+    unit: &Unit,
+    products: &mut [LineBuffer; 2],
+    line_buffer: &mut LineBuffer,
+) {
+    let [key_products, query_products] = products.each_mut().map(|line| line.address());
+    // SAFETY: per the caller; the lines are private to this hart.
+    unsafe {
+        store_ps(0, key_products);
+        store_ps(1, key_products + HIGH_HALF);
+        store_ps(2, query_products);
+        store_ps(3, query_products + HIGH_HALF);
+        key_query_scalars(args, unit, line_buffer);
+        gate_scalars(unit);
+        load_ps(0, key_products);
+        load_ps(1, key_products + HIGH_HALF);
+        load_ps(2, query_products);
+        load_ps(3, query_products + HIGH_HALF);
+    }
+}
+
+/// The copies of the 16 state rows of a unit between which an update passes.
+struct Copies {
+    /// The rows before the update; `None` where they are zero.
+    source: Option<usize>,
+    /// The rows after it; may equal `source`.
+    target: usize,
 }
 
 /// Writes the 16 outputs of `unit` from the products of the state with the
@@ -335,37 +544,49 @@ unsafe fn token_output(args: &DeltaRuleArgs, unit: &Unit) {
     }
 }
 
-/// Writes the state `decay S_0 + (d rk) k^T` of `unit`, with `S_0` zero if
-/// `fresh`, and with a token `next` leaves the products of the state written
-/// with its key in f0, f1 and with its query in f2, f3, as
-/// [`state_products`] would: the columns are taken two at a time, with
-/// separate accumulators, in the same order.
+/// Writes the state `decay S_0 + (d rk) k^T` to the target of `copies`, with
+/// `S_0` its source and `k` the vector at `key`, and with a token `next` leaves
+/// the products of the state written with its key in f0, f1 and with its query
+/// in f2, f3, as [`state_products`] would: the columns are taken two at a time,
+/// with separate accumulators, in the same order.
 ///
 /// Registers: f0..f7 accumulators; f8, f9 elements of the key; f10..f13 the
 /// columns written; f14..f17 the columns read, then elements of the next key
 /// and query; f18, f19, f23 as [`delta_rule_unit`].
 ///
 /// # Safety
-/// The state rows must be current in this hart's caches unless `fresh`, and
-/// belong to this hart alone; the keys, and the query of `next`, must be
-/// current in its caches; f0..f17 may hold no live value.
+/// The source must be current in this hart's caches or in memory with no stale
+/// line in them, the target belong to this hart alone, and `prefetch` be of
+/// the state; the keys, and the query of `next`, must be current in the caches;
+/// f0..f17 may hold no live value.
 #[inline(always)]
-unsafe fn update_state(args: &DeltaRuleArgs, unit: &Unit, next: Option<&Unit>, fresh: bool) {
+unsafe fn update_state(
+    args: &DeltaRuleArgs,
+    key: usize,
+    copies: &Copies,
+    next: Option<&Unit>,
+    prefetch: &mut RollingPrefetch,
+) {
     // SAFETY: per the caller; `head_length` is a multiple of 16, so that the
     // columns are taken in whole pairs. The code between the PS instructions
     // uses no floating point.
     unsafe {
         zero_accumulators();
         for column in (0..args.head_length as usize).step_by(2) {
-            let even = unit.state + column * LINE;
+            let even = copies.target + column * LINE;
             let odd = even + LINE;
-            broadcast_load_ps::<8>(unit.key + column * 4);
-            broadcast_load_ps::<9>(unit.key + column * 4 + 4);
+            broadcast_load_ps::<8>(key + column * 4);
+            broadcast_load_ps::<9>(key + column * 4 + 4);
             fmul_ps::<10, 18, 8>();
             fmul_ps::<11, 19, 8>();
             fmul_ps::<12, 18, 9>();
             fmul_ps::<13, 19, 9>();
-            if !fresh {
+            if let Some(source) = copies.source {
+                let even = source + column * LINE;
+                let odd = even + LINE;
+                if column.is_multiple_of(PREFETCH_COLUMNS) {
+                    prefetch.advance(even);
+                }
                 load_ps(14, even);
                 load_ps(15, even + HIGH_HALF);
                 load_ps(16, odd);

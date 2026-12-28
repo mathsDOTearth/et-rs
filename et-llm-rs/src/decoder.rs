@@ -103,7 +103,10 @@
 //! from zero, each once; position zero begins a new sequence without a
 //! reset. A model of attentions alone may also return to an earlier position,
 //! which overwrites the caches from there; with a block indexer that position
-//! must be the first of a block.
+//! must be the first of a block. A decoder with room for trials
+//! ([`DecoderCapacity::trial_tokens`]) may moreover withdraw the latest tokens
+//! of its last step, whatever the model: the updates of the recurrent states are
+//! recorded, and applied by the next step to the tokens that remain.
 //!
 //! [`Decoder::step_batch`] evaluates several tokens at consecutive positions,
 //! as those of a prompt, of which it computes the logits of the last alone.
@@ -111,8 +114,26 @@
 //! the products with the matrices of the model become matrix-matrix products
 //! ([`DecodeLauncher::matmul`], and [`DecodeLauncher::routed_matmul`] for the
 //! experts of a mixture), which read each weight once for the batch.
-//! The other operators are issued for one token after another, in the order of
-//! their positions where they read or advance the state of the sequence.
+//! The other operators are issued as one phase for the batch, except those of
+//! the injections and of the block indexers, which are issued for one token
+//! after another in the order of their positions.
+//!
+//! [`Decoder::step_trial`] computes the logits of every token of a batch, by
+//! which tokens proposed in advance are accepted or withdrawn. A model with a
+//! multi-token prediction layer ([`Decoder::with_prediction`]) proposes them
+//! itself: [`Decoder::predict`] forms the residual of the layer from the
+//! embedding `e` of a token and the residual `r_s` that the model, or the layer,
+//! has left for the token before it,
+//!
+//! ```text
+//! RMS_NORM     e -> h                norm of the embedding
+//! RMS_NORM     r -> n                norm over all streams
+//! MATVEC       h -> y                projection of the embedding
+//! MATVEC       n_s -> x_s   (+ y)    projection of each stream
+//! ```
+//!
+//! and then runs the layer and the output projection as those of a model of one
+//! layer.
 //!
 //! [`Decoder::logits`] then applies the final normalisation and the output
 //! projection, leaving the logits in [`DecoderActivations::logits`].
@@ -154,6 +175,7 @@
 //! [`pack_q4_k_matrix`]: crate::decode::pack_q4_k_matrix
 //! [`pack_q6_k_matrix`]: crate::decode::pack_q6_k_matrix
 
+use core::cell::Cell;
 use core::ops::Range;
 
 use et_soc1::transport::Transport;
@@ -166,11 +188,12 @@ use crate::abi::{
 use crate::decode::{
     AttentionBatchBuffers, BatchOperator, BlockSelectBuffers, ConvolutionShape,
     DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram, DeltaRuleBuffers,
-    DeltaRuleShape, DeviceMatrix, GateActivation, GateNorm, HeadShape, IndexAppendBuffers,
-    IndexerShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution, NgramGateBuffers,
-    NgramInjectBuffers, OperatorQueue, PhaseTotal, PositionSelection, RopeAppendBuffers, RopeStyle,
-    RoutedCombination, RoutedMatmulBuffers, RouterShape, StreamAddend, StreamNormBuffers,
-    TokenVectors, attention_batch_tokens, check_whole_lines, limit,
+    DeltaRuleDeferral, DeltaRuleShape, DeviceMatrix, GateActivation, GateNorm, HeadShape,
+    IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution,
+    NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal, PositionSelection,
+    RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatmulBuffers, RouterShape,
+    StreamAddend, StreamNormBuffers, TokenVectors, attention_batch_tokens, check_whole_lines,
+    limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -391,12 +414,21 @@ pub struct NgramShape {
     pub kernel_length: u32,
     /// Tokens between the positions to which consecutive weights apply.
     pub dilation: u32,
+    /// Rows of the ring that holds the gated values of the latest tokens, at
+    /// least [`NgramConvolution::span`]. A decoder with a
+    /// [`trial_tokens`](DecoderCapacity::trial_tokens) of `n` requires `n - 1`
+    /// further rows, so that no token withdrawn has replaced the history of
+    /// those that remain.
+    pub ring_rows: u32,
 }
 
 impl NgramShape {
-    /// The convolution, over the smallest ring that holds its history.
+    /// The convolution, over a ring of [`ring_rows`](Self::ring_rows) rows.
     pub fn convolution(&self) -> NgramConvolution {
-        NgramConvolution::new(self.kernel_length, self.dilation)
+        NgramConvolution {
+            ring_rows: self.ring_rows,
+            ..NgramConvolution::new(self.kernel_length, self.dilation)
+        }
     }
 
     /// Bytes of the ring of one injection into a residual of
@@ -801,6 +833,64 @@ pub struct DecoderWeights {
     pub output: DeviceMatrix,
 }
 
+/// Device addresses of the weights of a multi-token prediction layer, which
+/// proposes the token after the next from the residual of the model
+/// ([`Decoder::with_prediction`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictionWeights {
+    /// Weight of the RMS normalisation of the token embedding,
+    /// `embedding_length` f32.
+    pub embedding_norm: u64,
+    /// Weight of the RMS normalisation of the preceding residual, whose mean
+    /// square extends over all streams: [`DecoderShape::residual_length`] f32.
+    pub residual_norm: u64,
+    /// Packed projection of the normalised embedding, of `embedding_length`
+    /// rows and columns.
+    pub embedding_projection: DeviceMatrix,
+    /// Packed projection of each stream of the normalised residual, of the
+    /// same dimensions. The sum of the two products is the residual of that
+    /// stream at the beginning of [`layer`](Self::layer).
+    pub residual_projection: DeviceMatrix,
+    /// The layer, with an attention of its own caches and without an
+    /// injection.
+    pub layer: DecoderLayer,
+    /// Input of the output projection, which is that of the model.
+    pub output_input: ResidualInput,
+}
+
+/// Activation buffers of the prediction layer, beside those of the model, which
+/// it shares except for the residual and the logits. Each has room for
+/// [`batch_capacity`](DecoderActivations::batch_capacity) tokens, except
+/// [`logits`](Self::logits).
+#[derive(Clone, Copy, Debug)]
+pub struct PredictionActivations {
+    /// The token embeddings, `embedding_length` f32 for each token, which the
+    /// caller writes before [`Decoder::predict`].
+    pub embedding: DeviceBuffer<f32>,
+    /// The residual of the layer, [`DecoderShape::residual_length`] f32 for
+    /// each token.
+    pub residual: DeviceBuffer<f32>,
+    /// The logits of the last token evaluated.
+    pub logits: DeviceBuffer<f32>,
+    /// The residual that precedes the first token of a sequence: zero.
+    zero_residual: DeviceBuffer<f32>,
+}
+
+/// The residuals from which [`Decoder::predict`] proposes: for each token, that
+/// of the token before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecedingResidual {
+    /// Zero, for the first token of a sequence alone.
+    Zero,
+    /// Those that the last step of the model left in
+    /// [`DecoderActivations::residual`], from that of the token of this index
+    /// within the step onwards.
+    Model(u32),
+    /// That which the last [`Decoder::predict`] left for the token of this
+    /// index within its batch, for one token.
+    Prediction(u32),
+}
+
 /// Activation buffers of the mixtures of experts, for each token of a batch.
 #[derive(Clone, Copy, Debug)]
 pub struct MixtureActivations {
@@ -869,6 +959,8 @@ pub struct NgramActivations {
 pub struct DecoderActivations {
     /// Tokens that [`Decoder::step_batch`] may evaluate together.
     pub batch_capacity: u32,
+    /// Tokens of which [`logits`](Self::logits) holds the logits.
+    pub logit_tokens: u32,
     /// The residual `x`, [`DecoderShape::residual_length`] f32, into every
     /// stream of which the caller writes the embedding.
     pub residual: DeviceBuffer<f32>,
@@ -896,7 +988,10 @@ pub struct DecoderActivations {
     /// Buffers of the injection of an n-gram embedding; `None` when the model
     /// has none.
     pub ngram: Option<NgramActivations>,
-    /// Logits, written by [`Decoder::logits`].
+    /// Logits, `vocabulary_size` f32 for each of
+    /// [`logit_tokens`](Self::logit_tokens) tokens, written by
+    /// [`Decoder::logits`] and by the steps: those of the last token of a step
+    /// come first, except after [`Decoder::step_trial`].
     pub logits: DeviceBuffer<f32>,
     /// Workspace of the attention operator.
     pub workspace: DeviceRegion,
@@ -904,6 +999,27 @@ pub struct DecoderActivations {
     /// token. Where it does not hold a whole batch, the attention is issued
     /// for as many tokens at a time as it holds.
     pub batch_workspace: Option<DeviceRegion>,
+}
+
+/// The numbers of tokens for which a [`Decoder`] has room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderCapacity {
+    /// Tokens that one step may evaluate, from 1 to [`MATMUL_MAX_TOKENS`].
+    pub batch_tokens: u32,
+    /// Tokens of a step that may afterwards be withdrawn
+    /// ([`Decoder::step_trial`]), at most
+    /// [`batch_tokens`](Self::batch_tokens); zero for none.
+    pub trial_tokens: u32,
+}
+
+impl DecoderCapacity {
+    /// Room for batches of `tokens` tokens, none of which can be withdrawn.
+    pub const fn batch(tokens: u32) -> Self {
+        Self {
+            batch_tokens: tokens,
+            trial_tokens: 0,
+        }
+    }
 }
 
 /// Bytes above which the scores of an attention over a batch are not
@@ -923,19 +1039,20 @@ fn batch_workspace_bytes(heads: &HeadShape, batch_capacity: u32) -> u64 {
 }
 
 impl DecoderActivations {
-    /// Allocates the buffers of `shape` for batches of up to `batch_capacity`
-    /// tokens on the device of `launcher`.
+    /// Allocates the buffers of `shape` for steps of `capacity` on the device
+    /// of `launcher`.
     ///
     /// # Errors
-    /// [`et_soc1::Error::Limit`] when `batch_capacity` is outside
+    /// [`et_soc1::Error::Limit`] when
+    /// [`batch_tokens`](DecoderCapacity::batch_tokens) is outside
     /// `1..=`[`MATMUL_MAX_TOKENS`]; allocation errors; launch and transport
     /// errors evicting the attention workspace.
     pub fn alloc<Tr: Transport>(
         launcher: &DecodeLauncher<'_, Tr>,
         shape: &DecoderShape,
-        batch_capacity: u32,
+        capacity: DecoderCapacity,
     ) -> Result<Self> {
-        let activations = Self::allocate(launcher.device(), shape, batch_capacity)?;
+        let activations = Self::allocate(launcher.device(), shape, capacity)?;
         // As for the workspaces of the launcher, no dirty line left by an
         // earlier process may be written back over the partial results of a
         // split attention.
@@ -951,8 +1068,10 @@ impl DecoderActivations {
     fn allocate<Tr: Transport>(
         dev: &Device<Tr>,
         shape: &DecoderShape,
-        batch_capacity: u32,
+        capacity: DecoderCapacity,
     ) -> Result<Self> {
+        let batch_capacity = capacity.batch_tokens;
+        let logit_tokens = capacity.trial_tokens.max(1);
         if batch_capacity == 0 || batch_capacity > MATMUL_MAX_TOKENS {
             return Err(limit(format!(
                 "a batch capacity of {batch_capacity} tokens is not from 1 to {MATMUL_MAX_TOKENS}"
@@ -1012,6 +1131,7 @@ impl DecoderActivations {
         }
         Ok(Self {
             batch_capacity,
+            logit_tokens,
             residual: dev.alloc_array(tokens * residual_length)?,
             normalised: dev.alloc_array(tokens * embedding_length)?,
             qkv: dev.alloc_array(tokens * qkv_length as usize)?,
@@ -1022,7 +1142,7 @@ impl DecoderActivations {
             mixture: mixture_activations,
             streams: stream_activations,
             ngram: ngram_activations,
-            logits: dev.alloc_array(shape.vocabulary_size as usize)?,
+            logits: dev.alloc_array(logit_tokens as usize * shape.vocabulary_size as usize)?,
             workspace,
             batch_workspace,
         })
@@ -1045,6 +1165,214 @@ pub struct Decoder<'a, Tr: Transport> {
     weights: DecoderWeights,
     activations: DecoderActivations,
     schedule: DecodeSchedule,
+    trials: Option<Trials>,
+    prediction: Option<Prediction>,
+}
+
+/// The records by which the updates of the states of the Gated DeltaNet layers
+/// are deferred until the tokens are known to remain.
+struct Trials {
+    /// Tokens of a step that may be withdrawn.
+    capacity: u32,
+    /// The rings of the records of each layer; zero for one without a state.
+    records: Vec<u64>,
+    /// The workspace of the deferred updates, shared by the layers.
+    workspace: u64,
+    /// The updates of the state of each layer.
+    updates: Vec<Cell<StateUpdates>>,
+}
+
+/// The tokens whose updates the state of a Gated DeltaNet layer holds, or its
+/// records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StateUpdates {
+    /// The state in memory is that of the tokens before this position.
+    settled: u32,
+    /// The records hold the updates from there to this position.
+    evaluated: u32,
+}
+
+/// How the state of a Gated DeltaNet layer is updated by a step.
+#[derive(Clone, Copy)]
+struct DeferredState {
+    /// The records and the workspace; `pending` and `settled` are the updates
+    /// before the first token of the step.
+    deferral: DeltaRuleDeferral,
+    /// Whether the updates of the step are deferred in their turn.
+    defers: bool,
+}
+
+impl Trials {
+    /// Allocates the records of the layers of `weights` for `capacity` tokens
+    /// to be withdrawn, and evicts them once.
+    fn alloc<Tr: Transport>(
+        launcher: &DecodeLauncher<'_, Tr>,
+        shape: &DecoderShape,
+        weights: &DecoderWeights,
+        capacity: u32,
+    ) -> Result<Self> {
+        let mut records = vec![0; weights.layers.len()];
+        let mut workspace = 0;
+        if let Some(delta_net) = &shape.delta_net {
+            let ring_bytes =
+                u64::from(Self::record_rows(capacity)) * delta_net.heads.record_bytes();
+            let evicted = |bytes| -> Result<u64> {
+                let region = launcher.device().alloc(bytes)?;
+                launcher.evict_workspace(region)?;
+                Ok(region.addr)
+            };
+            workspace = evicted(delta_net.heads.workspace_bytes(launcher.n_shires()))?;
+            for (records, layer) in records.iter_mut().zip(&weights.layers) {
+                if matches!(layer.mixer, TokenMixer::DeltaNet(_)) {
+                    *records = evicted(ring_bytes)?;
+                }
+            }
+        }
+        Ok(Self {
+            capacity,
+            updates: vec![Cell::default(); records.len()],
+            records,
+            workspace,
+        })
+    }
+
+    /// Rows of the ring of records: the updates pending from one step, and
+    /// those of the next.
+    const fn record_rows(capacity: u32) -> u32 {
+        2 * capacity
+    }
+
+    /// How a step of `tokens` tokens from `position` updates the state of layer
+    /// `index`.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when the state holds the update of a token at
+    /// or after `position`, or lacks one that is not recorded.
+    fn deferred_state(&self, index: usize, position: u32, tokens: u32) -> Result<DeferredState> {
+        let StateUpdates { settled, evaluated } = match position {
+            0 => StateUpdates::default(),
+            _ => self.updates[index].get(),
+        };
+        if position < settled || position > evaluated {
+            return Err(limit(format!(
+                "a step from position {position} where the last permits one from {settled} to \
+                 {evaluated}"
+            )));
+        }
+        let pending = position - settled;
+        Ok(DeferredState {
+            deferral: DeltaRuleDeferral {
+                records: self.records[index],
+                record_rows: Self::record_rows(self.capacity),
+                workspace: self.workspace,
+                pending,
+                settled: pending,
+            },
+            defers: tokens <= self.capacity,
+        })
+    }
+
+    /// Records that a step of `tokens` tokens from `position` has updated the
+    /// states of `layers`.
+    fn advance(&self, layers: Range<usize>, position: u32, tokens: u32) {
+        let evaluated = position + tokens;
+        let settled = if tokens <= self.capacity {
+            position
+        } else {
+            evaluated
+        };
+        for layer in &self.updates[layers] {
+            layer.set(StateUpdates { settled, evaluated });
+        }
+    }
+
+    /// Records that the states of all layers are those of the tokens before
+    /// `position`.
+    fn set_settled(&self, position: u32) {
+        for layer in &self.updates {
+            layer.set(StateUpdates {
+                settled: position,
+                evaluated: position,
+            });
+        }
+    }
+}
+
+/// The prediction layer of a decoder.
+struct Prediction {
+    weights: PredictionWeights,
+    /// The layer as a model of its own.
+    model: DecoderWeights,
+    activations: PredictionActivations,
+    /// The activation buffers of the model with the residual and the logits of
+    /// the prediction layer.
+    model_activations: DecoderActivations,
+}
+
+impl Prediction {
+    /// Allocates the buffers of the prediction layer `weights` on `dev`, for the
+    /// model `model` of `shape` with the buffers `shared`. The residual that
+    /// precedes a sequence remains to be written.
+    fn allocate<Tr: Transport>(
+        dev: &Device<Tr>,
+        shape: &DecoderShape,
+        model: &DecoderWeights,
+        shared: &DecoderActivations,
+        weights: PredictionWeights,
+    ) -> Result<Self> {
+        let tokens = shared.batch_capacity as usize;
+        let residual_length = shape.residual_length() as usize;
+        let activations = PredictionActivations {
+            embedding: dev.alloc_array(tokens * shape.embedding_length as usize)?,
+            residual: dev.alloc_array(tokens * residual_length)?,
+            logits: dev.alloc_array(shape.vocabulary_size as usize)?,
+            zero_residual: dev.alloc_array(residual_length)?,
+        };
+        Ok(Self {
+            weights,
+            model: DecoderWeights {
+                rope_table: model.rope_table,
+                layers: vec![weights.layer],
+                output_input: weights.output_input,
+                output: model.output,
+            },
+            activations,
+            model_activations: DecoderActivations {
+                residual: activations.residual,
+                logits: activations.logits,
+                logit_tokens: 1,
+                ..*shared
+            },
+        })
+    }
+}
+
+/// Checks that the rings and the open keys of a model of `shape` hold, when all
+/// of `tokens` tokens of a step are withdrawn, what the tokens before them
+/// left.
+fn check_trial(shape: &DecoderShape, tokens: u32) -> Result<()> {
+    let later_tokens = tokens.saturating_sub(1);
+    if let Some(ngram) = &shape.ngram {
+        let rows = ngram.convolution().span() + u64::from(later_tokens);
+        if u64::from(ngram.ring_rows) < rows {
+            return Err(limit(format!(
+                "ring_rows ({}) of the n-gram embedding must be at least {rows} for {tokens} \
+                 tokens to be withdrawn",
+                ngram.ring_rows
+            )));
+        }
+    }
+    if let Some(indexer) = &shape.indexer {
+        let blocks = 1 + later_tokens.div_ceil(indexer.block_length);
+        if indexer.open_blocks < blocks {
+            return Err(limit(format!(
+                "open_blocks ({}) of the block indexer must be at least {blocks} for {tokens} \
+                 tokens to be withdrawn",
+                indexer.open_blocks
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that `input`, that of the part of a model named `part`, reads a
@@ -1143,7 +1471,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         shape: DecoderShape,
         weights: DecoderWeights,
     ) -> Result<Self> {
-        Self::with_batch_capacity(launcher, shape, weights, 1)
+        Self::with_capacity(launcher, shape, weights, DecoderCapacity::batch(1))
     }
 
     /// As [`new`](Self::new), with activation buffers for batches of up to
@@ -1160,8 +1488,40 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         weights: DecoderWeights,
         batch_capacity: u32,
     ) -> Result<Self> {
+        let capacity = DecoderCapacity::batch(batch_capacity);
+        Self::with_capacity(launcher, shape, weights, capacity)
+    }
+
+    /// As [`new`](Self::new), for steps of `capacity`, whose
+    /// [`trial_tokens`](DecoderCapacity::trial_tokens) may be withdrawn
+    /// ([`step_trial`](Self::step_trial)).
+    ///
+    /// For these the decoder records which updates the states of the Gated
+    /// DeltaNet layers hold. The states must then be advanced by this decoder
+    /// alone; see [`settle`](Self::settle) and
+    /// [`set_settled`](Self::set_settled) for copies of them.
+    ///
+    /// # Errors
+    /// As [`with_batch_capacity`](Self::with_batch_capacity);
+    /// [`et_soc1::Error::Limit`] when `trial_tokens` exceeds `batch_tokens`, or
+    /// the ring of the n-gram embedding ([`NgramShape::ring_rows`]) or the open
+    /// blocks of the indexers ([`IndexerShape::open_blocks`]) are too few for
+    /// it.
+    pub fn with_capacity(
+        launcher: DecodeLauncher<'a, Tr>,
+        shape: DecoderShape,
+        weights: DecoderWeights,
+        capacity: DecoderCapacity,
+    ) -> Result<Self> {
         shape.validate()?;
-        check_ring_rows(&shape, batch_capacity)?;
+        check_ring_rows(&shape, capacity.batch_tokens)?;
+        if capacity.trial_tokens > capacity.batch_tokens {
+            return Err(limit(format!(
+                "{} tokens to be withdrawn exceed a batch of {}",
+                capacity.trial_tokens, capacity.batch_tokens
+            )));
+        }
+        check_trial(&shape, capacity.trial_tokens)?;
         if weights.layers.is_empty() {
             return Err(limit("a model without layers".to_owned()));
         }
@@ -1169,14 +1529,63 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             check_layer(&shape, index, layer)?;
         }
         check_input(&shape, "the output projection", &weights.output_input)?;
-        let activations = DecoderActivations::alloc(&launcher, &shape, batch_capacity)?;
+        let activations = DecoderActivations::alloc(&launcher, &shape, capacity)?;
+        let trials = match capacity.trial_tokens {
+            0 => None,
+            tokens => Some(Trials::alloc(&launcher, &shape, &weights, tokens)?),
+        };
         Ok(Self {
             launcher,
             shape,
             weights,
             activations,
             schedule: DecodeSchedule::default(),
+            trials,
+            prediction: None,
         })
+    }
+
+    /// The decoder with the prediction layer `weights`, whose activation
+    /// buffers are allocated ([`predict`](Self::predict)). The steps of the
+    /// model then leave the complete residual of every token in
+    /// [`DecoderActivations::residual`], for which those of a model of several
+    /// streams have one further phase when they compute no logits.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when the layer has an injection or a recurrent
+    /// state, or differs from the shape of the model as in
+    /// [`new`](Self::new); allocation and transport errors.
+    pub fn with_prediction(mut self, weights: PredictionWeights) -> Result<Self> {
+        let shape = &self.shape;
+        check_layer(shape, 0, &weights.layer)?;
+        check_input(shape, "the prediction layer", &weights.output_input)?;
+        if weights.layer.injection.is_some()
+            || !matches!(weights.layer.mixer, TokenMixer::Attention(_))
+        {
+            return Err(limit(
+                "a prediction layer with a recurrent state is not supported".to_owned(),
+            ));
+        }
+        let dev = self.launcher.device();
+        let prediction =
+            Prediction::allocate(dev, shape, &self.weights, &self.activations, weights)?;
+        let zeros = vec![0.0; shape.residual_length() as usize];
+        dev.write_buffer(&prediction.activations.zero_residual, &zeros)?;
+        self.prediction = Some(prediction);
+        Ok(self)
+    }
+
+    /// The activation buffers of the prediction layer; `None` without one.
+    pub fn prediction_activations(&self) -> Option<&PredictionActivations> {
+        self.prediction
+            .as_ref()
+            .map(|prediction| &prediction.activations)
+    }
+
+    /// Tokens of a step that may be withdrawn
+    /// ([`DecoderCapacity::trial_tokens`]).
+    pub fn trial_capacity(&self) -> u32 {
+        self.trials.as_ref().map_or(0, |trials| trials.capacity)
     }
 
     /// How [`step`](Self::step) issues the operators.
@@ -1264,7 +1673,9 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     }
 
     /// The program of the step at `position` ([`step`](Self::step) with
-    /// [`DecodeSchedule::Program`]), built but not run.
+    /// [`DecodeSchedule::Program`]), built but not run. A decoder with
+    /// [`trial_tokens`](DecoderCapacity::trial_tokens) does not learn that the
+    /// caller has run it, for which [`step`](Self::step) must be used instead.
     ///
     /// # Errors
     /// As [`layers`](Self::layers) and [`logits`](Self::logits), before
@@ -1273,28 +1684,28 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     pub fn program(&self, position: u32, logits: bool) -> Result<DecodeProgram<'_, 'a, Tr>> {
         let mut program = self.launcher.program();
         self.issuer()
-            .issue_step(&mut program, position, 1, logits)?;
+            .issue_step(&mut program, position, 1, last_logits(1, logits))?;
         Ok(program)
     }
 
     /// The programs of a batch of tokens, to be run in order: the layers, and
-    /// then the logits, each issued into the last program that has room for all
+    /// then the logits of the tokens in the range `logits`, each issued into the last program that has room for all
     /// of its phases.
     fn batch_programs(
         &self,
         position: u32,
         tokens: u32,
-        logits: bool,
+        logits: Range<u32>,
     ) -> Result<Vec<DecodeProgram<'_, 'a, Tr>>> {
         let issuer = self.issuer();
         let layers = self.weights.layers.len();
         let mut programs: Vec<DecodeProgram<'_, 'a, Tr>> = Vec::new();
-        for index in 0..layers + usize::from(logits) {
+        for index in 0..=layers {
             let mut part = self.launcher.program();
             if index < layers {
                 issuer.issue_layer(&mut part, index, position, tokens)?;
             } else {
-                issuer.issue_logits(&mut part, tokens - 1)?;
+                issuer.issue_output(&mut part, tokens, logits.clone())?;
             }
             match programs.last_mut() {
                 Some(last) if last.len() + part.len() <= PROGRAM_MAX_PHASES as usize => {
@@ -1316,13 +1727,61 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`DecodeSchedule::Program`], as
     /// [`DecodeProgram::run`](crate::decode::DecodeProgram::run).
     pub fn step(&self, position: u32, logits: bool) -> Result<()> {
+        self.run_step(position, 1, last_logits(1, logits))
+    }
+
+    /// Runs the step of `tokens` tokens from `position` with the logits of
+    /// those in the range `logits`, and records the updates of the states.
+    fn run_step(&self, position: u32, tokens: u32, logits: Range<u32>) -> Result<()> {
         match self.schedule {
             DecodeSchedule::Launches => {
-                let mut queue = &self.launcher;
-                self.issuer().issue_step(&mut queue, position, 1, logits)
+                self.issuer()
+                    .issue_step(&mut &self.launcher, position, tokens, logits)?;
             }
-            DecodeSchedule::Program => self.program(position, logits)?.run().map(drop),
+            DecodeSchedule::Program if tokens == 1 => {
+                self.program(position, !logits.is_empty())?.run()?;
+            }
+            DecodeSchedule::Program => {
+                let programs = self.batch_programs(position, tokens, logits)?;
+                self.run_unrecorded(&programs)?;
+            }
         }
+        if let Some(trials) = &self.trials {
+            trials.advance(0..self.weights.layers.len(), position, tokens);
+        }
+        Ok(())
+    }
+
+    /// Runs `programs`, whose phases are not those of a step, without the phase
+    /// record.
+    fn run_unrecorded(&self, programs: &[DecodeProgram<'_, 'a, Tr>]) -> Result<()> {
+        let phase_profile = self.launcher.phase_profile_enabled();
+        self.launcher.set_phase_profile(false);
+        let result = programs
+            .iter()
+            .try_for_each(|program| program.run().map(drop));
+        self.launcher.set_phase_profile(phase_profile);
+        result
+    }
+
+    /// Checks that a step of `tokens` tokens from `position` is within
+    /// `capacity` tokens and the context.
+    fn check_step(&self, position: u32, tokens: u32, capacity: u32) -> Result<()> {
+        if tokens == 0 || tokens > capacity {
+            return Err(limit(format!(
+                "a batch of {tokens} tokens is not from 1 to {capacity}"
+            )));
+        }
+        let context = self.shape.heads.context;
+        if position
+            .checked_add(tokens)
+            .is_none_or(|positions| positions > context)
+        {
+            return Err(limit(format!(
+                "{tokens} tokens from position {position} exceed a context of {context}"
+            )));
+        }
+        Ok(())
     }
 
     /// Runs every layer on the residuals of `tokens` tokens, the first of which
@@ -1350,38 +1809,126 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`PROGRAM_MAX_PHASES`], all before the first launch; otherwise as
     /// [`step`](Self::step).
     pub fn step_batch(&self, position: u32, tokens: u32, logits: bool) -> Result<()> {
-        let capacity = self.activations.batch_capacity;
-        if tokens == 0 || tokens > capacity {
-            return Err(limit(format!(
-                "a batch of {tokens} tokens is not from 1 to {capacity}"
-            )));
+        self.check_step(position, tokens, self.activations.batch_capacity)?;
+        self.run_step(position, tokens, last_logits(tokens, logits))
+    }
+
+    /// As [`step_batch`](Self::step_batch), with the logits of every token,
+    /// consecutively in [`DecoderActivations::logits`], for the trial of tokens
+    /// that have been proposed and may be rejected.
+    ///
+    /// After a step of at most [`trial_tokens`](DecoderCapacity::trial_tokens)
+    /// tokens, whether by this function or by another, the next step may begin
+    /// at any position from that of its first token to that after its last,
+    /// which withdraws the tokens from that position onwards. After a step of
+    /// more tokens the next must follow the last of them.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when `tokens` exceeds `trial_tokens`;
+    /// otherwise as [`step_batch`](Self::step_batch).
+    pub fn step_trial(&self, position: u32, tokens: u32) -> Result<()> {
+        self.check_step(position, tokens, self.trial_capacity())?;
+        self.run_step(position, tokens, 0..tokens)
+    }
+
+    /// Applies the updates of the tokens before `position` that are pending to
+    /// the states of the Gated DeltaNet layers, so that a copy of the states is
+    /// that of the sequence up to `position`. None of these tokens can then be
+    /// withdrawn. The states of a decoder without
+    /// [`trial_tokens`](DecoderCapacity::trial_tokens) are always complete.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when a step could not begin at `position`;
+    /// launch and transport errors.
+    pub fn settle(&self, position: u32) -> Result<()> {
+        let Some(trials) = &self.trials else {
+            return Ok(());
+        };
+        let mut program = self.launcher.program();
+        self.issuer().issue_settlement(&mut program, position)?;
+        if !program.is_empty() {
+            self.run_unrecorded(&[program])?;
         }
-        let context = self.shape.heads.context;
-        if position
+        trials.set_settled(position);
+        Ok(())
+    }
+
+    /// Records that the caller has written the states of the Gated DeltaNet
+    /// layers of the sequence up to `position`, from a copy made after
+    /// [`settle`](Self::settle) at that position.
+    pub fn set_settled(&self, position: u32) {
+        if let Some(trials) = &self.trials {
+            trials.set_settled(position);
+        }
+    }
+
+    /// Runs the prediction layer for `tokens` tokens from `position`, whose
+    /// embeddings the caller has written to
+    /// [`PredictionActivations::embedding`], each with the residual of the
+    /// token before it that `preceding` gives; and then, if `logits`, computes
+    /// the logits of the last token to [`PredictionActivations::logits`]. Those
+    /// of the token at position `p` propose the token at `p + 1`.
+    ///
+    /// The layer appends to the caches of its own, and must evaluate every
+    /// token of a sequence. It may return to an earlier position as the model
+    /// may after a step ([`step_trial`](Self::step_trial)), which overwrites
+    /// the caches from there. The phases are left out of the phase record.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] without a prediction layer, when `tokens` is
+    /// zero or exceeds [`DecoderActivations::batch_capacity`], a position is
+    /// not below the cache capacity, or `preceding` does not have a residual
+    /// for each token; launch and transport errors.
+    pub fn predict(
+        &self,
+        position: u32,
+        tokens: u32,
+        preceding: PrecedingResidual,
+        logits: bool,
+    ) -> Result<()> {
+        let prediction = self
+            .prediction
+            .as_ref()
+            .ok_or_else(|| limit("a decoder without a prediction layer".to_owned()))?;
+        let capacity = self.activations.batch_capacity;
+        self.check_step(position, tokens, capacity)?;
+        let residual_length = self.shape.residual_length();
+        let (buffer, first, count) = match preceding {
+            PrecedingResidual::Zero => (prediction.activations.zero_residual, 0, 1),
+            PrecedingResidual::Model(first) => (self.activations.residual, first, capacity),
+            PrecedingResidual::Prediction(token) => {
+                let count = token.saturating_add(1).min(capacity);
+                (prediction.activations.residual, token, count)
+            }
+        };
+        if first
             .checked_add(tokens)
-            .is_none_or(|positions| positions > context)
+            .is_none_or(|residuals| residuals > count)
         {
             return Err(limit(format!(
-                "{tokens} tokens from position {position} exceed a context of {context}"
+                "{tokens} tokens from the residual {first} of {count}"
             )));
         }
-        if tokens == 1 {
-            return self.step(position, logits);
-        }
+        let residuals = TokenVectors::packed(buffer.addr(), residual_length)?.from_token(first);
+        let issuer = OperatorIssuer {
+            shape: &self.shape,
+            weights: &prediction.model,
+            activations: &prediction.model_activations,
+            trials: None,
+            completes_residual: true,
+        };
+        let queue = &mut &self.launcher;
+        let logits = last_logits(tokens, logits);
         match self.schedule {
             DecodeSchedule::Launches => {
-                self.issuer()
-                    .issue_step(&mut &self.launcher, position, tokens, logits)
+                issuer.issue_prediction_input(queue, prediction, residuals, tokens)?;
+                issuer.issue_step(queue, position, tokens, logits)
             }
             DecodeSchedule::Program => {
-                let programs = self.batch_programs(position, tokens, logits)?;
-                let phase_profile = self.launcher.phase_profile_enabled();
-                self.launcher.set_phase_profile(false);
-                let result = programs
-                    .iter()
-                    .try_for_each(|program| program.run().map(drop));
-                self.launcher.set_phase_profile(phase_profile);
-                result
+                let mut program = self.launcher.program();
+                issuer.issue_prediction_input(&mut program, prediction, residuals, tokens)?;
+                issuer.issue_step(&mut program, position, tokens, logits)?;
+                self.run_unrecorded(&[program])
             }
         }
     }
@@ -1395,7 +1942,11 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// errors.
     pub fn layers(&self, position: u32) -> Result<()> {
         self.issuer()
-            .issue_step(&mut &self.launcher, position, 1, false)
+            .issue_step(&mut &self.launcher, position, 1, 0..0)?;
+        if let Some(trials) = &self.trials {
+            trials.advance(0..self.weights.layers.len(), position, 1);
+        }
+        Ok(())
     }
 
     /// Runs layer `index` on the residual stream for the token at
@@ -1411,7 +1962,11 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`layers`](Self::layers).
     pub fn layer(&self, index: usize, position: u32) -> Result<()> {
         self.issuer()
-            .issue_layer(&mut &self.launcher, index, position, 1)
+            .issue_layer(&mut &self.launcher, index, position, 1)?;
+        if let Some(trials) = &self.trials {
+            trials.advance(index..index + 1, position, 1);
+        }
+        Ok(())
     }
 
     /// Applies the final normalisation, or stream mixer, and the output
@@ -1423,7 +1978,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// As the argument builders of [`crate::decode`]; launch and transport
     /// errors.
     pub fn logits(&self) -> Result<()> {
-        self.issuer().issue_logits(&mut &self.launcher, 0)
+        self.issuer().issue_logits(&mut &self.launcher, 0..1, 0..1)
     }
 
     /// The issuer of the operators of this decoder.
@@ -1432,8 +1987,16 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             shape: &self.shape,
             weights: &self.weights,
             activations: &self.activations,
+            trials: self.trials.as_ref(),
+            completes_residual: self.prediction.is_some(),
         }
     }
+}
+
+/// The range of the last of `tokens` tokens if `logits` are to be computed, and
+/// otherwise an empty one.
+fn last_logits(tokens: u32, logits: bool) -> Range<u32> {
+    if logits { tokens - 1..tokens } else { 0..0 }
 }
 
 /// The normalisation by `weight` of the streams `residual` of the tokens of a
@@ -1567,25 +2130,183 @@ struct OperatorIssuer<'d> {
     shape: &'d DecoderShape,
     weights: &'d DecoderWeights,
     activations: &'d DecoderActivations,
+    /// The deferral of the updates of the states, if any.
+    trials: Option<&'d Trials>,
+    /// Whether every step adds the output of the last layer to the streams of
+    /// every token.
+    completes_residual: bool,
 }
 
 impl OperatorIssuer<'_> {
     /// Issues the operators of [`Decoder::step_batch`] to `queue`, which for
-    /// one token are those of [`Decoder::step`].
+    /// one token are those of [`Decoder::step`], with the logits of the tokens
+    /// in the range `logits`.
     fn issue_step<Q: OperatorQueue>(
         &self,
         queue: &mut Q,
         position: u32,
         tokens: u32,
-        logits: bool,
+        logits: Range<u32>,
     ) -> Result<()> {
         for index in 0..self.weights.layers.len() {
             self.issue_layer(queue, index, position, tokens)?;
         }
-        if logits {
-            self.issue_logits(queue, tokens - 1)?;
+        self.issue_output(queue, tokens, logits)
+    }
+
+    /// Issues the operators that follow the last layer in a step of `tokens`
+    /// tokens to `queue`: the logits of those in the range `logits`, and the
+    /// completion of the residual of all where it is required.
+    fn issue_output<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        tokens: u32,
+        logits: Range<u32>,
+    ) -> Result<()> {
+        let completed = if self.completes_residual {
+            0..tokens
+        } else {
+            logits.clone()
+        };
+        self.issue_logits(queue, completed, logits)
+    }
+
+    /// Issues the operators by which the prediction layer forms the residual of
+    /// `tokens` tokens from their embeddings and the residuals `preceding` to
+    /// `queue`.
+    fn issue_prediction_input<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        prediction: &Prediction,
+        preceding: TokenVectors,
+        tokens: u32,
+    ) -> Result<()> {
+        let shape = self.shape;
+        let length = shape.embedding_length;
+        let residual_length = shape.residual_length();
+        let epsilon = shape.rms_norm_epsilon;
+        let weights = &prediction.weights;
+        let square = (length, length);
+        let embedding = TokenVectors::packed(prediction.activations.embedding.addr(), length)?;
+        let residual = TokenVectors::packed(self.activations.residual.addr(), residual_length)?;
+        // In a model of one stream, the normalised residual takes the place of
+        // the embedding, and the projected embedding that of the residual,
+        // each after its last use.
+        let (normalised, projected) = match &self.activations.streams {
+            Some(streams) => (
+                TokenVectors::packed(streams.normalised.addr(), residual_length)?,
+                TokenVectors::packed(streams.part_output.addr(), length)?,
+            ),
+            None => (embedding, residual),
+        };
+        let norm = |input, weight, output, length| BatchOperator::RmsNorm {
+            input,
+            weight,
+            output,
+            length,
+            vectors: 1,
+            epsilon,
+        };
+
+        let input = self.normalised()?;
+        queue.batch(
+            &norm(embedding, weights.embedding_norm, input, length),
+            tokens,
+        )?;
+        let residual_norm = norm(
+            preceding,
+            weights.residual_norm,
+            normalised,
+            residual_length,
+        );
+        queue.batch(&residual_norm, tokens)?;
+        issue_product(
+            queue,
+            weights.embedding_projection,
+            input,
+            None,
+            projected,
+            square,
+            tokens,
+        )?;
+
+        // The products of all streams of one token, or of one stream of all
+        // tokens, whichever are fewer.
+        let n_streams = residual_length / length;
+        let stream_bytes = u64::from(length) * 4;
+        if tokens < n_streams {
+            for token in 0..tokens {
+                issue_product(
+                    queue,
+                    weights.residual_projection,
+                    TokenVectors::packed(normalised.from_token(token).address, length)?,
+                    Some(TokenVectors::shared(projected.from_token(token).address)),
+                    TokenVectors::packed(residual.from_token(token).address, length)?,
+                    square,
+                    n_streams,
+                )?;
+            }
+        } else {
+            for stream in 0..n_streams {
+                let offset = u64::from(stream) * stream_bytes;
+                issue_product(
+                    queue,
+                    weights.residual_projection,
+                    normalised.offset(offset),
+                    Some(projected),
+                    residual.offset(offset),
+                    square,
+                    tokens,
+                )?;
+            }
         }
         Ok(())
+    }
+
+    /// Issues to `queue` the application of the updates pending before
+    /// `position` to the state of every Gated DeltaNet layer.
+    fn issue_settlement<Q: OperatorQueue>(&self, queue: &mut Q, position: u32) -> Result<()> {
+        let (Some(trials), Some(shape)) = (self.trials, &self.shape.delta_net) else {
+            return Ok(());
+        };
+        for (index, layer) in self.weights.layers.iter().enumerate() {
+            if let TokenMixer::DeltaNet(layer) = &layer.mixer {
+                let state = trials.deferred_state(index, position, 0)?;
+                self.issue_settled_updates(queue, shape, layer, position, state.deferral)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Issues to `queue` the application of the updates of `deferral` to the
+    /// state of `layer`, without a token.
+    fn issue_settled_updates<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        shape: &DeltaNetShape,
+        layer: &DeltaNetLayer,
+        position: u32,
+        deferral: DeltaRuleDeferral,
+    ) -> Result<()> {
+        if deferral.pending == 0 {
+            return Ok(());
+        }
+        // The operator reads none of the vectors of a token, whose addresses
+        // are those of a batch from the first row of the ring.
+        let rows = TokenVectors::packed(layer.ring, shape.convolution().stride)?;
+        let settlement = delta_rule(
+            shape,
+            layer,
+            TokenVectors::packed(self.activations.qkv.addr(), shape.convolution().channels)?,
+            rows,
+            TokenVectors::packed(
+                self.activations.mixed.addr(),
+                shape.heads.output_elements() as u32,
+            )?,
+            position,
+            Some(deferral),
+        );
+        queue.batch(&settlement, 0)
     }
 
     /// The vectors of [`DecoderActivations::normalised`].
@@ -1602,13 +2323,16 @@ impl OperatorIssuer<'_> {
     ///
     /// With several streams, the output of the preceding part, if `follows`
     /// one, is first added to them; and the logits of the weights of the
-    /// output of this part are computed if it `adds` one.
+    /// output of this part are computed if it `adds` one. This addition and
+    /// the normalisation extend to the tokens in the range `read`, which
+    /// includes `tokens`.
     fn issue_input<Q: OperatorQueue>(
         &self,
         queue: &mut Q,
         input: &ResidualInput,
         follows: bool,
         adds: bool,
+        read: Range<u32>,
         tokens: Range<u32>,
     ) -> Result<()> {
         let shape = self.shape;
@@ -1619,6 +2343,7 @@ impl OperatorIssuer<'_> {
         let residual = TokenVectors::packed(self.activations.residual.addr(), residual_length)?;
         let output = self.normalised()?;
         let mixer = match input {
+            ResidualInput::Norm(_) if count == 0 => return Ok(()),
             ResidualInput::Norm(weight) => {
                 let normalisation = BatchOperator::RmsNorm {
                     input: residual.from_token(first),
@@ -1642,14 +2367,18 @@ impl OperatorIssuer<'_> {
         let gates = TokenVectors::packed(buffers.gates.addr(), residual_length)?;
         let scale = streams.mean_scale();
 
+        let read_count = read.end - read.start;
         let read = StreamRead {
             residual,
             weight: mixer.norm,
             output: normalised,
             follows,
-            first,
+            first: read.start,
         };
-        queue.batch(&read.operator(shape, buffers)?, count)?;
+        queue.batch(&read.operator(shape, buffers)?, read_count)?;
+        if count == 0 {
+            return Ok(());
+        }
         let down_rows = if adds {
             streams.down_rows()
         } else {
@@ -1822,7 +2551,14 @@ impl OperatorIssuer<'_> {
             self.issue_injection(queue, injection, pending, position, tokens)?;
             pending = false;
         }
-        self.issue_input(queue, &layer.mixer_input, pending, true, 0..tokens)?;
+        self.issue_input(
+            queue,
+            &layer.mixer_input,
+            pending,
+            true,
+            0..tokens,
+            0..tokens,
+        )?;
         let (output, mixed_length) = match &layer.mixer {
             TokenMixer::Attention(attention) => {
                 self.issue_attention(queue, attention, position, tokens)?;
@@ -1832,7 +2568,11 @@ impl OperatorIssuer<'_> {
                 let delta_shape = shape.delta_net.as_ref().ok_or_else(|| {
                     limit(format!("layer {index} is a Gated DeltaNet without a shape"))
                 })?;
-                self.issue_delta_net(queue, delta_shape, delta_net, position, tokens)?;
+                let state = self
+                    .trials
+                    .map(|trials| trials.deferred_state(index, position, tokens))
+                    .transpose()?;
+                self.issue_delta_net(queue, delta_shape, delta_net, state, position, tokens)?;
                 (delta_net.output, delta_shape.heads.output_elements() as u32)
             }
         };
@@ -1846,7 +2586,14 @@ impl OperatorIssuer<'_> {
             tokens,
         )?;
 
-        self.issue_input(queue, &layer.feed_forward_input, true, true, 0..tokens)?;
+        self.issue_input(
+            queue,
+            &layer.feed_forward_input,
+            true,
+            true,
+            0..tokens,
+            0..tokens,
+        )?;
         match layer.feed_forward {
             FeedForward::Dense {
                 gate_up: gate_up_weights,
@@ -1930,6 +2677,19 @@ impl OperatorIssuer<'_> {
             (shape.router_rows(), embedding_length),
             tokens,
         )?;
+        // Independent of the routing, and so next to the product of the
+        // router, to which a program joins it.
+        if let Some((expert, length)) = shared {
+            issue_product(
+                queue,
+                expert.gate_up,
+                normalised,
+                None,
+                shared_gate_up,
+                (2 * length, embedding_length),
+                tokens,
+            )?;
+        }
         let route = BatchOperator::Route {
             shape: shape.router(),
             logits,
@@ -1949,17 +2709,6 @@ impl OperatorIssuer<'_> {
             },
             tokens,
         )?;
-        if let Some((expert, length)) = shared {
-            issue_product(
-                queue,
-                expert.gate_up,
-                normalised,
-                None,
-                shared_gate_up,
-                (2 * length, embedding_length),
-                tokens,
-            )?;
-        }
         // Vectors of one length form one operator.
         let one_length = shape.shared_length == Some(expert_length);
         let vectors = shape.used + u32::from(one_length);
@@ -2042,6 +2791,12 @@ impl OperatorIssuer<'_> {
             qkv,
             tokens,
         )?;
+        // Next to the projections of the attention, to which a program joins
+        // them.
+        let index_keys = match &layer.indexer {
+            Some(indexer) => Some(self.issue_index_projections(queue, indexer, tokens)?),
+            None => None,
+        };
         let keys = qkv.offset(heads.query_elements() * 4);
         for (weight, projections, vectors) in [
             (layer.query_norm, qkv, heads.query_heads),
@@ -2073,10 +2828,6 @@ impl OperatorIssuer<'_> {
             position,
         };
         queue.batch(&append, tokens)?;
-        let index_keys = match &layer.indexer {
-            Some(indexer) => Some(self.issue_index_projections(queue, indexer, tokens)?),
-            None => None,
-        };
         // The positions that each token attends to, in one selection after
         // another.
         let mut selection = None;
@@ -2224,12 +2975,14 @@ impl OperatorIssuer<'_> {
 
     /// Issues the operators of the Gated DeltaNet `layer` to `queue`, from
     /// the normalised residuals of `tokens` tokens from `position` to
-    /// [`DecoderActivations::mixed`].
+    /// [`DecoderActivations::mixed`]. The updates of the state are deferred as
+    /// `state` gives, if at all.
     fn issue_delta_net<Q: OperatorQueue>(
         &self,
         queue: &mut Q,
         shape: &DeltaNetShape,
         layer: &DeltaNetLayer,
+        state: Option<DeferredState>,
         position: u32,
         tokens: u32,
     ) -> Result<()> {
@@ -2278,29 +3031,35 @@ impl OperatorIssuer<'_> {
             position,
         };
         queue.batch(&short_convolution, tokens)?;
+        // The updates that precede a step of too many tokens to defer.
+        let mut deferral = match state {
+            Some(state) if state.defers => Some(state.deferral),
+            Some(state) => {
+                self.issue_settled_updates(queue, shape, layer, position, state.deferral)?;
+                None
+            }
+            None => None,
+        };
         // The gates of the output, the decays and the update rates are read
         // from the ring, by the runs in which the projections are written.
         for (token, rows, count) in runs {
             let gate = rows.offset(heads.qkv_elements() * 4);
-            let alpha = gate.offset(heads.output_elements() * 4);
-            let beta = alpha.offset(u64::from(heads.value_heads) * 4);
             let mixed = mixed.from_token(token);
-            let delta_rule = BatchOperator::DeltaRule {
-                shape: *heads,
-                epsilon: shape.epsilon,
-                buffers: DeltaRuleBuffers {
-                    qkv: qkv.from_token(token).address,
-                    alpha: alpha.address,
-                    beta: beta.address,
-                    decay_rate: layer.decay_rate,
-                    decay_offset: layer.decay_offset,
-                    state: layer.state,
-                    output: mixed.address,
-                },
-                gate_stride_bytes: rows.stride_bytes,
-                position: position + token,
-            };
+            let delta_rule = delta_rule(
+                shape,
+                layer,
+                qkv.from_token(token),
+                rows,
+                mixed,
+                position + token,
+                deferral,
+            );
             queue.batch(&delta_rule, count)?;
+            // The updates of one run are pending in the next.
+            if let Some(deferral) = &mut deferral {
+                deferral.pending = count;
+                deferral.settled = 0;
+            }
             let output_gate = BatchOperator::Gate {
                 activation: shape.gate_activation,
                 norm: Some(GateNorm {
@@ -2318,20 +3077,74 @@ impl OperatorIssuer<'_> {
         Ok(())
     }
 
-    /// Issues the operators of [`Decoder::logits`] to `queue`, for token
-    /// `token` of the batch.
-    fn issue_logits<Q: OperatorQueue>(&self, queue: &mut Q, token: u32) -> Result<()> {
+    /// Issues the operators of [`Decoder::logits`] to `queue`, for the tokens
+    /// of the batch in the range `tokens`, whose logits are written
+    /// consecutively from the first. The output of the last layer is added to
+    /// the streams of the tokens in the range `read`, which includes `tokens`.
+    fn issue_logits<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        read: Range<u32>,
+        tokens: Range<u32>,
+    ) -> Result<()> {
         let shape = self.shape;
-        let tokens = token..token + 1;
-        self.issue_input(queue, &self.weights.output_input, true, false, tokens)?;
-        queue.matvec(
+        if read.is_empty() {
+            return Ok(());
+        }
+        let output_input = &self.weights.output_input;
+        self.issue_input(queue, output_input, true, false, read, tokens.clone())?;
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let count = tokens.end - tokens.start;
+        if count > self.activations.logit_tokens {
+            return Err(limit(format!(
+                "the logits of {count} tokens exceed the buffer of {}",
+                self.activations.logit_tokens
+            )));
+        }
+        issue_product(
+            queue,
             self.weights.output,
-            self.normalised()?.from_token(token).address,
+            self.normalised()?.from_token(tokens.start),
             None,
-            self.activations.logits.addr(),
-            shape.vocabulary_size,
-            shape.embedding_length,
+            TokenVectors::packed(self.activations.logits.addr(), shape.vocabulary_size)?,
+            (shape.vocabulary_size, shape.embedding_length),
+            count,
         )
+    }
+}
+
+/// The delta rule of `layer` for the tokens from `position`, whose convolved
+/// projections are `qkv` and whose rows of the ring are `rows`, with the
+/// retrievals written to `output`.
+fn delta_rule(
+    shape: &DeltaNetShape,
+    layer: &DeltaNetLayer,
+    qkv: TokenVectors,
+    rows: TokenVectors,
+    output: TokenVectors,
+    position: u32,
+    deferral: Option<DeltaRuleDeferral>,
+) -> BatchOperator {
+    let heads = &shape.heads;
+    let alpha = rows.offset((heads.qkv_elements() + heads.output_elements()) * 4);
+    let beta = alpha.offset(u64::from(heads.value_heads) * 4);
+    BatchOperator::DeltaRule {
+        shape: *heads,
+        epsilon: shape.epsilon,
+        buffers: DeltaRuleBuffers {
+            qkv: qkv.address,
+            alpha: alpha.address,
+            beta: beta.address,
+            decay_rate: layer.decay_rate,
+            decay_offset: layer.decay_offset,
+            state: layer.state,
+            output: output.address,
+        },
+        gate_stride_bytes: rows.stride_bytes,
+        position,
+        deferral,
     }
 }
 
@@ -2695,6 +3508,7 @@ mod tests {
                 input_length: 2048,
                 kernel_length: 4,
                 dilation: 3,
+                ring_rows: 10,
             }),
             ..qwen2_shape()
         }
@@ -2912,10 +3726,15 @@ mod tests {
         output: u64,
     }
 
+    /// The position and tokens of a delta rule, with the pending updates and
+    /// those settled if it defers its own.
+    type IssuedDeltaRule = (u32, u32, Option<(u32, u32)>);
+
     /// A queue that records the operators, and checks the arguments of most of
     /// them with their builders.
     struct Recorder {
         issued: Vec<Issued>,
+        delta_rules: Vec<IssuedDeltaRule>,
         /// Greatest number of tokens of a routed matrix-matrix product.
         routed_tokens: u32,
     }
@@ -2924,6 +3743,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 issued: Vec::new(),
+                delta_rules: Vec::new(),
                 routed_tokens: MATMUL_MAX_TOKENS,
             }
         }
@@ -2966,7 +3786,16 @@ mod tests {
                 }
                 BatchOperator::StreamSum { output, .. }
                 | BatchOperator::ShortConvolution { output, .. } => *output,
-                BatchOperator::DeltaRule { buffers, .. } => buffers.output,
+                BatchOperator::DeltaRule {
+                    buffers,
+                    position,
+                    deferral,
+                    ..
+                } => {
+                    let updates = deferral.map(|deferral| (deferral.pending, deferral.settled));
+                    self.delta_rules.push((*position, tokens, updates));
+                    buffers.output
+                }
             };
             self.push(operator.operator(), added, output)
         }
@@ -3185,14 +4014,17 @@ mod tests {
             output: matrix,
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
-        let activations = DecoderActivations::allocate(&device, shape, tokens).unwrap();
+        let activations =
+            DecoderActivations::allocate(&device, shape, DecoderCapacity::batch(tokens)).unwrap();
         let mut recorder = Recorder::default();
         OperatorIssuer {
             shape,
             weights: &weights,
             activations: &activations,
+            trials: None,
+            completes_residual: false,
         }
-        .issue_step(&mut recorder, POSITION, tokens, true)
+        .issue_step(&mut recorder, POSITION, tokens, last_logits(tokens, true))
         .unwrap();
         (recorder.issued, activations)
     }
@@ -3213,6 +4045,7 @@ mod tests {
                 block_length: 4,
                 block_count: 2,
                 context: full_shape.heads.context,
+                open_blocks: 1,
             }),
             ..full_shape
         };
@@ -3222,25 +4055,31 @@ mod tests {
         let buffers = activations.indexer.unwrap();
         let projections = buffers.projections.addr();
         let selection = buffers.selection.addr;
-        let indexer = [
+        let index_projections = [
             (DecodeOperator::MatvecF16, projections),
             (DecodeOperator::MatvecF16, projections + 128 * 4),
+        ];
+        let index_selection = [
             (DecodeOperator::IndexAppend, buffers.rotated_query.addr()),
             (DecodeOperator::BlockScores, buffers.scores.addr),
             (DecodeOperator::BlockSelect, selection),
         ];
 
-        // The operators of the model without indexers, with those of the
-        // indexer before each attention.
+        // The operators of the model without indexers, with the projections of
+        // the indexer after those of each attention, which the rotation
+        // follows, and its selection before the attention.
         let mut remaining = issued.iter();
         for expected in &full {
             let selected = expected.operator == DecodeOperator::Attention;
-            if selected {
-                for operator in indexer {
-                    let issued = remaining.next().unwrap();
-                    assert_eq!((issued.operator, issued.output), operator);
-                    assert_eq!(issued.addend, None);
-                }
+            let inserted = match expected.operator {
+                DecodeOperator::RopeAppend => &index_projections[..],
+                DecodeOperator::Attention => &index_selection[..],
+                _ => &[],
+            };
+            for &operator in inserted {
+                let issued = remaining.next().unwrap();
+                assert_eq!((issued.operator, issued.output), operator);
+                assert_eq!(issued.addend, None);
             }
             let issued = remaining.next().unwrap();
             assert_eq!(issued.operator, expected.operator);
@@ -3572,11 +4411,14 @@ mod tests {
             output: qkv,
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
-        let activations = DecoderActivations::allocate(&device, &shape, 5).unwrap();
+        let activations =
+            DecoderActivations::allocate(&device, &shape, DecoderCapacity::batch(5)).unwrap();
         let issuer = OperatorIssuer {
             shape: &shape,
             weights: &weights,
             activations: &activations,
+            trials: None,
+            completes_residual: false,
         };
         for (position, tokens, products) in [
             (0, 1, vec![(DecodeOperator::MatvecF16, 0)]),
@@ -3597,7 +4439,7 @@ mod tests {
         ] {
             let mut recorder = Recorder::default();
             issuer
-                .issue_delta_net(&mut recorder, &delta_net, &layer, position, tokens)
+                .issue_delta_net(&mut recorder, &delta_net, &layer, None, position, tokens)
                 .unwrap();
             let (first, others) = recorder.issued.split_at(products.len());
             let expected: Vec<_> = products
@@ -3624,5 +4466,343 @@ mod tests {
                 .collect();
             assert_eq!(issued, expected);
         }
+    }
+
+    /// Trials of three tokens for a model of `layers` layers, whose records are
+    /// not allocated.
+    fn trials(layers: usize) -> Trials {
+        Trials {
+            capacity: 3,
+            records: vec![0x6000_0000; layers],
+            workspace: 0x7000_0000,
+            updates: vec![Cell::default(); layers],
+        }
+    }
+
+    #[test]
+    fn a_step_may_withdraw_only_the_recorded_tokens() {
+        let trials = trials(2);
+        // The updates pending before a step of two tokens at the position.
+        let pending = |position| {
+            trials
+                .deferred_state(1, position, 2)
+                .ok()
+                .map(|state| (state.deferral.pending, state.deferral.settled))
+        };
+        assert_eq!(pending(0), Some((0, 0)));
+        assert_eq!(pending(1), None);
+        trials.advance(0..2, 0, 2);
+        assert_eq!(
+            [0, 1, 2, 3].map(pending),
+            [Some((0, 0)), Some((1, 1)), Some((2, 2)), None]
+        );
+        // One of the two tokens is withdrawn.
+        trials.advance(0..2, 1, 3);
+        assert_eq!(
+            [1, 2, 4, 5].map(pending),
+            [Some((0, 0)), Some((1, 1)), Some((3, 3)), None]
+        );
+        // A step of more tokens than can be recorded updates the state itself.
+        trials.advance(0..2, 4, 5);
+        assert_eq!([8, 9, 10].map(pending), [None, Some((0, 0)), None]);
+        // The start of a sequence requires nothing of the state.
+        assert_eq!(pending(0), Some((0, 0)));
+        trials.set_settled(6);
+        assert_eq!([5, 6, 7].map(pending), [None, Some((0, 0)), None]);
+        assert!(trials.deferred_state(0, 6, 3).unwrap().defers);
+        assert!(!trials.deferred_state(0, 6, 4).unwrap().defers);
+        // The layers advance separately.
+        trials.advance(0..1, 6, 1);
+        assert!(trials.deferred_state(0, 7, 1).is_ok());
+        assert_eq!(pending(7), None);
+    }
+
+    #[test]
+    fn trials_require_the_history_of_every_token() {
+        let shape = ngram_model_shape();
+        assert!(check_trial(&shape, 0).is_ok());
+        assert!(check_trial(&shape, 1).is_ok());
+        assert!(matches!(
+            check_trial(&shape, 2),
+            Err(Error::Limit(message)) if message.contains("at least 11")
+        ));
+        let mut longer = shape;
+        longer.ngram.as_mut().unwrap().ring_rows = 12;
+        assert!(check_trial(&longer, 3).is_ok());
+        assert!(check_trial(&longer, 4).is_err());
+    }
+
+    /// The updates of a step are deferred across the end of the ring of the
+    /// projections; a step of more tokens first settles those pending.
+    #[test]
+    fn a_delta_net_defers_its_updates() {
+        let mut shape = qwen35_shape();
+        shape.delta_net.as_mut().unwrap().ring_rows = 8;
+        let delta_net = shape.delta_net.unwrap();
+        let matrix = DeviceMatrix::q8_0(0x100_0000);
+        let layer = DeltaNetLayer {
+            qkv: matrix,
+            gate: matrix,
+            alpha: matrix,
+            beta: matrix,
+            convolution: 0x1000,
+            decay_rate: 0x1000,
+            decay_offset: 0x1000,
+            output_norm: 0x1000,
+            output: matrix,
+            ring: 0x4000_0000,
+            state: 0x5000_0000,
+        };
+        let weights = DecoderWeights {
+            rope_table: DeviceRegion {
+                addr: 0x1000,
+                size: 1 << 20,
+            },
+            layers: vec![
+                DecoderLayer {
+                    injection: None,
+                    mixer_input: ResidualInput::Norm(0x1000),
+                    mixer: TokenMixer::DeltaNet(layer),
+                    feed_forward_input: ResidualInput::Norm(0x1000),
+                    feed_forward: FeedForward::Dense {
+                        gate_up: matrix,
+                        down: matrix,
+                    },
+                };
+                2
+            ],
+            output_input: ResidualInput::Norm(0x1000),
+            output: matrix,
+        };
+        let device = Device::with_transport(AllocationTransport).unwrap();
+        let activations =
+            DecoderActivations::allocate(&device, &shape, DecoderCapacity::batch(5)).unwrap();
+        let trials = trials(2);
+        trials.advance(0..2, 5, 2);
+        let issuer = OperatorIssuer {
+            shape: &shape,
+            weights: &weights,
+            activations: &activations,
+            trials: Some(&trials),
+            completes_residual: false,
+        };
+        let delta_rules = |position, tokens| {
+            let mut recorder = Recorder::default();
+            let state = trials.deferred_state(0, position, tokens).unwrap();
+            issuer
+                .issue_delta_net(
+                    &mut recorder,
+                    &delta_net,
+                    &layer,
+                    Some(state),
+                    position,
+                    tokens,
+                )
+                .unwrap();
+            recorder.delta_rules
+        };
+        assert_eq!(delta_rules(6, 1), [(6, 1, Some((1, 1)))]);
+        // Two tokens before the end of the ring, whose updates are pending for
+        // the third.
+        assert_eq!(
+            delta_rules(6, 3),
+            [(6, 2, Some((1, 1))), (8, 1, Some((2, 0)))]
+        );
+        assert_eq!(
+            delta_rules(7, 5),
+            [(7, 0, Some((2, 2))), (7, 1, None), (8, 4, None)]
+        );
+        assert_eq!(delta_rules(5, 5)[0], (5, 3, None));
+
+        let settlement = |position| {
+            let mut recorder = Recorder::default();
+            issuer
+                .issue_settlement(&mut recorder, position)
+                .map(|()| recorder.delta_rules)
+        };
+        assert_eq!(settlement(7).unwrap(), [(7, 0, Some((2, 2))); 2]);
+        assert_eq!(settlement(5).unwrap(), []);
+        assert!(settlement(8).is_err());
+        assert!(settlement(4).is_err());
+    }
+
+    /// The residual of a prediction layer is the sum of two projections, of
+    /// which no operator overwrites what a later one reads; the layer and its
+    /// logits follow in the buffers of the prediction.
+    #[test]
+    fn a_prediction_begins_with_two_projections() {
+        const CAPACITY: u32 = 6;
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let streams = ResidualInput::Streams(StreamMixer {
+            norm: 0x10_0000,
+            down: matrix,
+            up: matrix,
+        });
+        for (shape, input) in [
+            (qwen2_shape(), ResidualInput::Norm(0x1000)),
+            (ngram_model_shape(), streams),
+        ] {
+            let layer = DecoderLayer {
+                injection: None,
+                mixer_input: input,
+                mixer: TokenMixer::Attention(AttentionLayer {
+                    query: matrix,
+                    key: matrix,
+                    value: matrix,
+                    output_gate: None,
+                    qkv_bias: None,
+                    query_norm: None,
+                    key_norm: None,
+                    output: matrix,
+                    key_cache: 0x10_0000_0000,
+                    value_cache: 0x20_0000_0000,
+                    indexer: None,
+                }),
+                feed_forward_input: input,
+                feed_forward: FeedForward::Dense {
+                    gate_up: matrix,
+                    down: matrix,
+                },
+            };
+            let model = DecoderWeights {
+                rope_table: DeviceRegion {
+                    addr: 0x1000,
+                    size: 1 << 20,
+                },
+                layers: vec![layer; 2],
+                output_input: input,
+                output: matrix,
+            };
+            let device = Device::with_transport(AllocationTransport).unwrap();
+            let capacity = DecoderCapacity {
+                batch_tokens: CAPACITY,
+                trial_tokens: 3,
+            };
+            let shared = DecoderActivations::allocate(&device, &shape, capacity).unwrap();
+            let weights = PredictionWeights {
+                embedding_norm: 0x1000,
+                residual_norm: 0x1000,
+                embedding_projection: matrix,
+                residual_projection: matrix,
+                layer,
+                output_input: input,
+            };
+            let prediction =
+                Prediction::allocate(&device, &shape, &model, &shared, weights).unwrap();
+            let issuer = OperatorIssuer {
+                shape: &shape,
+                weights: &prediction.model,
+                activations: &prediction.model_activations,
+                trials: None,
+                completes_residual: true,
+            };
+            let n_streams = shape.residual_length() / shape.embedding_length;
+            let preceding =
+                TokenVectors::packed(shared.residual.addr(), shape.residual_length()).unwrap();
+            for tokens in [1, 2, CAPACITY] {
+                let mut recorder = Recorder::default();
+                issuer
+                    .issue_prediction_input(&mut recorder, &prediction, preceding, tokens)
+                    .unwrap();
+                let issued = &recorder.issued;
+                assert_eq!(issued.len() as u32, 3 + tokens.min(n_streams));
+                assert_eq!(issued[0].operator, DecodeOperator::RmsNorm);
+                assert_eq!(issued[0].output, shared.normalised.addr());
+                assert_eq!(issued[1].operator, DecodeOperator::RmsNorm);
+                let projected = issued[2];
+                assert_eq!(projected.addend, None);
+                let residual = prediction.activations.residual.addr();
+                let vector_bytes = u64::from(shape.embedding_length) * 4;
+                for (index, product) in issued[3..].iter().enumerate() {
+                    let index = index as u64;
+                    let (addend, output) = if tokens < n_streams {
+                        (index, index * u64::from(n_streams))
+                    } else {
+                        (0, index)
+                    };
+                    assert_eq!(
+                        product.addend,
+                        Some(projected.output + addend * vector_bytes)
+                    );
+                    assert_eq!(product.output, residual + output * vector_bytes);
+                }
+                // The residuals of the model remain for a later prediction.
+                let model_residual = shared.residual.addr();
+                let end = model_residual + u64::from(CAPACITY * shape.residual_length()) * 4;
+                assert!(
+                    issued
+                        .iter()
+                        .all(|issued| !(model_residual..end).contains(&issued.output))
+                );
+
+                let mut recorder = Recorder::default();
+                issuer
+                    .issue_step(&mut recorder, POSITION, tokens, last_logits(tokens, true))
+                    .unwrap();
+                assert_eq!(
+                    recorder.issued.last().unwrap().output,
+                    prediction.activations.logits.addr()
+                );
+            }
+        }
+    }
+
+    /// A trial has the logits of every token in one product, and a step whose
+    /// residuals a prediction layer reads completes them without logits.
+    #[test]
+    fn a_step_computes_the_logits_requested() {
+        let shape = ngram_model_shape();
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let weights = DecoderWeights {
+            rope_table: DeviceRegion {
+                addr: 0x1000,
+                size: 1 << 20,
+            },
+            layers: Vec::new(),
+            output_input: ResidualInput::Streams(StreamMixer {
+                norm: 0x10_0000,
+                down: matrix,
+                up: matrix,
+            }),
+            output: matrix,
+        };
+        let device = Device::with_transport(AllocationTransport).unwrap();
+        let capacity = DecoderCapacity {
+            batch_tokens: 4,
+            trial_tokens: 3,
+        };
+        let activations = DecoderActivations::allocate(&device, &shape, capacity).unwrap();
+        let issue = |completes_residual, tokens, logits| {
+            let mut recorder = Recorder::default();
+            OperatorIssuer {
+                shape: &shape,
+                weights: &weights,
+                activations: &activations,
+                trials: None,
+                completes_residual,
+            }
+            .issue_step(&mut recorder, 0, tokens, logits)
+            .map(|()| recorder.issued)
+        };
+        let logits = activations.logits.addr();
+        for completes_residual in [false, true] {
+            let trial = issue(completes_residual, 3, 0..3).unwrap();
+            assert_eq!(trial.len(), 6);
+            assert_eq!(trial[5].operator, DecodeOperator::Matmul);
+            assert_eq!(trial[5].output, logits);
+            let last = issue(completes_residual, 4, 3..4).unwrap();
+            assert_eq!(last.len(), 6);
+            assert_eq!(last[5].operator, DecodeOperator::MatvecF16);
+            assert_eq!(last[5].output, logits);
+        }
+        assert!(issue(false, 4, 0..4).is_err());
+        assert!(issue(false, 4, 0..0).unwrap().is_empty());
+        let completion = issue(true, 4, 0..0).unwrap();
+        assert_eq!(completion.len(), 1);
+        assert_eq!(completion[0].operator, DecodeOperator::StreamNorm);
+        assert_eq!(
+            completion[0].addend,
+            Some(activations.streams.unwrap().part_output.addr())
+        );
     }
 }

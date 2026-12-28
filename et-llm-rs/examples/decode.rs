@@ -152,15 +152,19 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens]]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
 //! vectors are run; with `routed`, only the products of a batch with the
 //! matrices of its routing records; with `batch`, only the operators over a
-//! batch of tokens; with `attention`, only the attentions of a batch. For the
-//! latter three the small shapes are run for `tokens` tokens alone if that
-//! number is given.
+//! batch of tokens; with `attention`, only the attentions of a batch; with
+//! `divisions`, only the timing of attention in chunks of several lengths; with
+//! `joined`, only the products that a program runs without a barrier between
+//! them; with
+//! `deferred`, only the evaluations of tokens that are withdrawn. For
+//! `routed`, `batch` and `attention` the small shapes are run for `tokens`
+//! tokens alone if that number is given.
 //!
 //! Run in the software emulator of the SDK (small shapes on few shires; cycle
 //! counts are not those of the hardware):
@@ -202,6 +206,10 @@ use attention_stages::{STALL_CYCLES, polling_mode, print_stages, recorded_epoch}
 #[path = "support/batch.rs"]
 mod batch;
 use batch::{TOKEN_COUNTS, batch_cases};
+
+#[path = "support/deferred.rs"]
+mod deferred;
+use deferred::deferred_cases;
 
 #[path = "support/matmul.rs"]
 mod matmul;
@@ -422,7 +430,7 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments.next().expect(
         "usage: decode <decode-rs> [n_shires] \
-             [matmul | routed [tokens] | batch [tokens] | attention [tokens]]",
+             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred]",
     );
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
@@ -484,10 +492,25 @@ fn main() -> Result<()> {
             }
             return summary(&outcomes);
         }
+        Some("divisions") => {
+            let mut outcomes = Vec::new();
+            attention_divisions(&bench, &mut outcomes)?;
+            return summary(&outcomes);
+        }
+        Some("joined") => {
+            let mut outcomes = Vec::new();
+            joined_product_cases(&bench, &mut outcomes)?;
+            return summary(&outcomes);
+        }
+        Some("deferred") => {
+            let mut outcomes = Vec::new();
+            deferred_cases(&bench, &mut outcomes)?;
+            return summary(&outcomes);
+        }
         Some(other) => {
             panic!(
-                "unknown group of cases {other:?}: matmul, routed, batch or attention may be \
-                 selected"
+                "unknown group of cases {other:?}: matmul, routed, batch, attention, divisions, \
+                 joined or deferred may be selected"
             )
         }
     }
@@ -870,6 +893,7 @@ fn main() -> Result<()> {
     for shape in delta_rule_shapes {
         outcomes.push(delta_rule_case(&bench, shape, 6)?);
     }
+    deferred_cases(&bench, &mut outcomes)?;
     for (activation, normalised, length, vectors, placement) in [
         (GateActivation::Silu, true, 128, 16, GateOutput::Value),
         (GateActivation::Sigmoid, true, 128, 32, GateOutput::Separate),
@@ -1772,6 +1796,133 @@ fn matvec_case(
     Ok(check.report(&format!(
         "{split}, {}",
         bench.timing(&result, Some(matrix_bytes))
+    )))
+}
+
+/// Programs of products of one input, run with a barrier after each and with
+/// the products joined: the products that precede one another in the layers of
+/// Qwen 4, three products of which each is split, and products of more items
+/// than workers.
+fn joined_product_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
+    use MatrixFormat::{F16, Q4_K, Q8_0};
+    for (name, cols, products) in [
+        (
+            "Gated DeltaNet projections",
+            2048,
+            &[(Q8_0, 12288), (F16, 64)][..],
+        ),
+        (
+            "attention and indexer projections",
+            2048,
+            &[(Q8_0, 9216), (F16, 640)],
+        ),
+        (
+            "router and shared expert",
+            2048,
+            &[(F16, 272), (Q8_0, 1024)],
+        ),
+        (
+            "three split products",
+            512,
+            &[(F16, 48), (Q4_K, 160), (F16, 16)],
+        ),
+        (
+            "more items than workers",
+            512,
+            &[(F16, 17920), (Q8_0, 1024)],
+        ),
+    ] {
+        outcomes.push(joined_product_case(bench, name, cols, products)?);
+    }
+    Ok(())
+}
+
+/// Launches of each arrangement in [`joined_product_case`].
+const JOINED_RUNS: usize = 5;
+
+/// The products of the matrices `products`, of the given format and rows, and
+/// one vector of `cols` elements as one program, separate and joined. The
+/// outputs of the separate products are compared with a reference and those of
+/// the joined ones with them, bit for bit; the median cycles of both
+/// arrangements are reported.
+fn joined_product_case(
+    bench: &Bench,
+    name: &str,
+    cols: u32,
+    products: &[(MatrixFormat, u32)],
+) -> Result<bool> {
+    bench
+        .launcher
+        .set_matvec_split_policy(MatvecSplitPolicy::Auto);
+    let operands = products
+        .iter()
+        .map(|&(format, rows)| matvec_operands(bench, format, rows, cols))
+        .collect::<Result<Vec<_>>>()?;
+    let input_host = &operands[0].input_host;
+    let input = bench.dev.upload(input_host)?;
+    for (operand, &(format, rows)) in operands.iter().zip(products) {
+        bench
+            .launcher
+            .evict(operand.packed, format.matrix_bytes(rows, cols))?;
+    }
+    let mut check = Check::new(name);
+    let mut separate_bits: Vec<Vec<f32>> = Vec::new();
+    let mut medians = Vec::new();
+    for joined in [false, true] {
+        bench.launcher.set_joined_products(joined);
+        let mut cycles = Vec::new();
+        for _ in 0..if cfg!(feature = "emu") {
+            1
+        } else {
+            JOINED_RUNS
+        } {
+            let mut program = bench.launcher.program();
+            let mut outputs = Vec::new();
+            for (operand, &(format, rows)) in operands.iter().zip(products) {
+                let output = bench.nan_buffer(rows as usize)?;
+                let weights = DeviceMatrix {
+                    address: operand.packed,
+                    format,
+                };
+                program.matvec(weights, input.addr(), None, output.addr(), rows, cols)?;
+                outputs.push(output);
+            }
+            cycles.push(program.run()?.timing.execute_dur);
+            for (index, output) in outputs.iter().enumerate() {
+                let device = bench.dev.download(output)?;
+                if let Some(expected) = separate_bits.get(index) {
+                    for (row, (&expected, &value)) in expected.iter().zip(&device).enumerate() {
+                        let context = || format!("joined {joined}, product {index}, row {row}");
+                        check.exact(context, expected, value);
+                    }
+                    continue;
+                }
+                let operand = &operands[index];
+                let reference = weighted_reference(
+                    &operand.exact_weights,
+                    &operand.magnitudes,
+                    input_host,
+                    None,
+                    operand.bound,
+                );
+                for (row, (&(expected, tolerance), &value)) in
+                    reference.iter().zip(&device).enumerate()
+                {
+                    let context = || format!("product {index}, row {row}");
+                    check.near(context, expected, value, tolerance);
+                }
+                separate_bits.push(device);
+            }
+        }
+        cycles.sort_unstable();
+        medians.push(cycles[cycles.len() / 2]);
+    }
+    bench.launcher.set_joined_products(true);
+    Ok(check.report(&format!(
+        "{} cycles separate, {} joined ({:.2})",
+        medians[0],
+        medians[1],
+        medians[1] as f64 / medians[0] as f64
     )))
 }
 
@@ -4722,6 +4873,7 @@ fn sparse_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()>
             block_length,
             block_count: 2,
             context: 64,
+            open_blocks: 1,
         };
         outcomes.push(index_append_case(
             bench,
@@ -4729,6 +4881,7 @@ fn sparse_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()>
             style,
             rotated_dimensions,
             tokens,
+            0,
         )?);
     }
 
@@ -4751,6 +4904,7 @@ fn sparse_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()>
             block_length,
             block_count,
             context,
+            open_blocks: 1,
         };
         outcomes.extend(block_selection_case(
             bench,
@@ -4760,7 +4914,11 @@ fn sparse_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()>
         )?);
     }
 
+    joined_product_cases(bench, outcomes)?;
     selected_attention_cases(bench, outcomes)?;
+    if cfg!(not(feature = "emu")) {
+        attention_divisions(bench, outcomes)?;
+    }
 
     for (block_length, tokens) in [(4, 75), (2, 45), (16, 70)] {
         outcomes.push(sparse_attention_program_case(bench, block_length, tokens)?);
@@ -5003,15 +5161,20 @@ impl IndexerBuffers {
     }
 }
 
-/// Appends a sequence of `tokens` tokens, and the first block of a second one,
-/// to an indexer, checking the rotated query of each token and the block keys
+/// Appends a sequence of `tokens` tokens, and without withdrawn tokens the
+/// first block of a second one, to an indexer, checking the rotated query of each token and the block keys
 /// of each block.
+///
+/// Before each token, `withdrawn` others are appended from its position on, as
+/// far as the context reaches, which the reference does not receive: the first
+/// token of the sequence at any of these positions replaces them.
 fn index_append_case(
     bench: &Bench,
     shape: &IndexerShape,
     style: RopeStyle,
     rotated_dimensions: u32,
     tokens: u32,
+    withdrawn: u32,
 ) -> Result<bool> {
     let mut generator = XorShift(0x5851_F42D_4C95_7F2D ^ u64::from(shape.key_length));
     let mut reference = IndexerReference::new(&mut generator, *shape, style, rotated_dimensions);
@@ -5020,24 +5183,42 @@ fn index_append_case(
     let unwritten = vec![f32::NAN; query_elements];
 
     let mut check = Check::new(format!(
-        "index append {} x {}, blocks of {}",
-        shape.query_heads, shape.key_length, shape.block_length
+        "index append {} x {}, blocks of {}{}",
+        shape.query_heads,
+        shape.key_length,
+        shape.block_length,
+        if withdrawn == 0 { "" } else { ", withdrawals" }
     ));
-    let mut cycles = Vec::new();
-    for position in (0..tokens).chain(0..shape.block_length) {
-        let key = generator.vector(shape.key_length as usize, 2.0);
-        let query = generator.vector(query_elements, 2.0);
-        bench.dev.write_buffer(&buffers.key, &key)?;
-        bench.dev.write_buffer(&buffers.query, &query)?;
+    let append = |position, key: &[f32], query: &[f32]| {
+        bench.dev.write_buffer(&buffers.key, key)?;
+        bench.dev.write_buffer(&buffers.query, query)?;
         bench.dev.write_buffer(&buffers.rotated_query, &unwritten)?;
-        let result = bench.launcher.index_append(
+        bench.launcher.index_append(
             shape,
             style,
             rotated_dimensions,
             &buffers.append,
             INDEXER_EPSILON,
             position,
-        )?;
+        )
+    };
+    let mut cycles = Vec::new();
+    // The tokens withdrawn from a second sequence would replace blocks of the
+    // first that the reference retains.
+    let restarted = if withdrawn == 0 {
+        shape.block_length
+    } else {
+        0
+    };
+    for position in (0..tokens).chain(0..restarted) {
+        for position in (position..shape.context).take(withdrawn as usize) {
+            let key = generator.vector(shape.key_length as usize, 2.0);
+            let query = generator.vector(query_elements, 2.0);
+            append(position, &key, &query)?;
+        }
+        let key = generator.vector(shape.key_length as usize, 2.0);
+        let query = generator.vector(query_elements, 2.0);
+        let result = append(position, &key, &query)?;
         cycles.push(result.timing.execute_dur);
 
         let expected = reference
@@ -5053,7 +5234,15 @@ fn index_append_case(
             }
         }
         if (position + 1).is_multiple_of(shape.block_length) {
-            let device = bench.dev.download(&buffers.block_keys)?;
+            let mut device = bench.dev.download(&buffers.block_keys)?;
+            if withdrawn != 0 {
+                // Those of blocks not yet complete are of withdrawn tokens.
+                for (value, &(expected, _)) in device.iter_mut().zip(&reference.block_keys) {
+                    if expected.is_nan() {
+                        *value = f32::NAN;
+                    }
+                }
+            }
             reference.check_block_keys(&mut check, &format!("position {position}, "), &device);
         }
     }
@@ -5212,6 +5401,78 @@ fn block_selection_case(
     Ok([scores_passed, selection_passed])
 }
 
+/// Attention with its positions divided into chunks of several lengths, for
+/// the policy of [`decode_attention_chunk_blocks`]: the median cycle count of
+/// each division over [`DIVISION_RUNS`] launches, whose outputs are checked.
+fn attention_divisions(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
+    use AttentionSplitPolicy::{Auto, ChunkBlocks};
+    use KvCacheFormat::{F16, F32};
+    /// Launches of each division.
+    const DIVISION_RUNS: usize = if cfg!(feature = "emu") { 1 } else { 5 };
+    /// Greatest number of positions; the emulator, which has no timing, checks
+    /// the outputs of the shorter shapes alone.
+    const GREATEST_POSITIONS: u32 = if cfg!(feature = "emu") { 500 } else { 2000 };
+    for (query_heads, kv_heads, head_dim, positions, cache_format) in [
+        (14, 2, 64, 250, F16),
+        (14, 2, 64, 500, F16),
+        (14, 2, 64, 1000, F16),
+        (12, 2, 128, 500, F16),
+        (12, 2, 128, 1000, F16),
+        (32, 8, 128, 250, F16),
+        (32, 8, 128, 500, F16),
+        (32, 8, 128, 500, F32),
+        (32, 8, 128, 2000, F16),
+        (16, 2, 256, 250, F16),
+        (16, 2, 256, 500, F16),
+        (16, 2, 256, 2000, F16),
+    ]
+    .into_iter()
+    .filter(|&(_, _, _, positions, _)| positions <= GREATEST_POSITIONS)
+    {
+        let shape = HeadShape {
+            query_heads,
+            kv_heads,
+            head_dim,
+            context: 2048,
+            cache_format,
+        };
+        let operands = AttentionOperands::new(bench, &shape, positions)?;
+        let chosen =
+            decode_attention_chunk_blocks(query_heads, kv_heads, positions, bench.n_shires);
+        let name = format!(
+            "attention {query_heads}:{kv_heads} d {head_dim}, {positions} positions, {cache_format:?}"
+        );
+        let mut medians = Vec::new();
+        for chunk_blocks in [1, 2, 3, 4, 6, 8] {
+            bench
+                .launcher
+                .set_attention_split_policy(ChunkBlocks(chunk_blocks));
+            let mut cycles = Vec::with_capacity(DIVISION_RUNS);
+            let mut passed = true;
+            for _ in 0..DIVISION_RUNS {
+                let output = bench.nan_buffer(shape.query_elements() as usize)?;
+                let result = operands.attend(bench, &shape, positions, output.addr())?;
+                let device = bench.dev.download(&output)?;
+                passed &= operands.check(&name, &shape, &device).failures == 0;
+                cycles.push(result.timing.execute_dur);
+            }
+            outcomes.push(passed);
+            let mark = if chunk_blocks == chosen { "*" } else { "" };
+            let verdict = if passed { "" } else { " FAIL" };
+            medians.push(format!(
+                "{chunk_blocks}{mark}: {}{verdict}",
+                median(&mut cycles)
+            ));
+        }
+        println!(
+            "  {name}, cycles by blocks per chunk (* automatic): {}",
+            medians.join(", ")
+        );
+    }
+    bench.launcher.set_attention_split_policy(Auto);
+    Ok(())
+}
+
 /// Attention over selected positions.
 fn selected_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
     use AttentionSplitPolicy::{Auto, ChunkBlocks, Unsplit};
@@ -5314,6 +5575,7 @@ fn sparse_attention_program_case(bench: &Bench, block_length: u32, tokens: u32) 
         block_length,
         block_count: 2,
         context: heads.context,
+        open_blocks: 1,
     };
     let scale = 1.0 / (heads.head_dim as f32).sqrt();
     let mut generator = XorShift(0x8538_ECB5_BD45_6EA3 ^ u64::from(block_length));

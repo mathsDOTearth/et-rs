@@ -28,6 +28,15 @@ pub(crate) struct RollingPrefetch {
 }
 
 impl RollingPrefetch {
+    /// A prefetch that requests nothing.
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            next: 0,
+            end: 0,
+            lead: 0,
+        }
+    }
+
     /// The prefetch of `[start, end)` with lead `lead` bytes, zero for
     /// none, after the prefetches of the first lead.
     ///
@@ -37,11 +46,7 @@ impl RollingPrefetch {
     #[inline(always)]
     pub(crate) unsafe fn start(start: usize, end: usize, lead: usize) -> Self {
         let mut prefetch = if lead == 0 {
-            Self {
-                next: 0,
-                end: 0,
-                lead: 0,
-            }
+            Self::disabled()
         } else {
             Self {
                 next: start & !(LINE - 1),

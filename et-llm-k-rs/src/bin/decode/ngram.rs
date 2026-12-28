@@ -132,9 +132,8 @@ unsafe fn gate_and_normalise(
     // output and its workspace line, and Minion 0 alone the gate. The code
     // between the PS instructions uses no floating point.
     unsafe {
-        for vector in [key, value, query, key_norm] {
-            share.maintain(vector, cache_invalidate);
-        }
+        share.invalidate(&[key, value, query, key_norm, convolution_norm]);
+        share.prefetch(&[key, value, query, key_norm, convolution_norm]);
         for register in 14..20 {
             broadcast_ps_bits(0, register);
         }
@@ -204,7 +203,6 @@ unsafe fn gate_and_normalise(
         inverse_square_root();
         copy_ps::<15, 5>();
 
-        share.maintain(convolution_norm, cache_invalidate);
         for line in share.lines() {
             let line_offset = line * LINE;
             load_ps(10, value + line_offset);
@@ -220,7 +218,7 @@ unsafe fn gate_and_normalise(
             store_ps(10, output + line_offset);
             store_ps(11, output + line_offset + HIGH_HALF);
         }
-        share.maintain(output, cache_writeback);
+        share.write_back(&[output]);
         if worker.minion == 0 {
             let gate = args.gates as usize + ngram_gate_offset(stream) as usize;
             store_ps(14, gate);

@@ -150,6 +150,13 @@ impl Worker {
         (self.index..items).step_by(self.count)
     }
 
+    /// Indices below `items` of the items dealt to this worker when item 0 is
+    /// dealt to worker `first_worker`, which must be below `count`.
+    pub fn items_from(&self, first_worker: usize, items: usize) -> impl Iterator<Item = usize> {
+        let first = (self.index + self.count - first_worker) % self.count;
+        (first..items).step_by(self.count)
+    }
+
     /// Indices below `items` of the items dealt to this worker in the order
     /// that visits every shire before a second Minion of any, which spreads
     /// few items over the L2 caches of many shires.

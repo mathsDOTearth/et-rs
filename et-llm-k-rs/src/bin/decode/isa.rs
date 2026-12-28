@@ -40,7 +40,7 @@
 //! The prefetch neither blocks the hart nor alters the data; a prefetch of
 //! uncacheable or unreadable memory sets bit 7 of the tensor error status.
 
-use et_kernel::cache_encoding::{CACHE_OP_X31, CacheDest, cache_op_value};
+use et_kernel::cache_encoding::{CACHE_OP_ADDR_FIELD, CACHE_OP_X31, CacheDest, cache_op_value};
 
 /// Inline assembly that declares every FP register clobbered, as
 /// `et_kernel`'s (unexported) macro of the same name does: values held in
@@ -320,7 +320,58 @@ pub unsafe fn reduce_lanes_ps<
     }
 }
 
-/// Lines of the largest PrefetchVA.
+/// CSR of EvictVA.
+pub const CSR_EVICT_VA: u16 = 0x89F;
+/// CSR of FlushVA.
+pub const CSR_FLUSH_VA: u16 = 0x8BF;
+/// CSR of PrefetchVA.
+pub const CSR_PREFETCH_VA: u16 = 0x81F;
+
+/// Issues the cache operation of CSR `CSR` ([`CSR_EVICT_VA`],
+/// [`CSR_FLUSH_VA`] or [`CSR_PREFETCH_VA`]) with destination `destination`
+/// for the `lines` lines at `address`, `address + stride`, .., in operations
+/// of up to 16 lines with ID 0, and does not wait for their completion:
+/// `TensorEvent::CacheOp` for the first two, `TensorEvent::Prefetch0` for a
+/// prefetch to L2 or L3.
+///
+/// # Safety
+/// `address` and `stride` must be multiples of 64, and the lines must lie in
+/// cacheable memory that the hart may read. An eviction or a write-back must
+/// be preceded by a fence that orders the hart's stores to the lines, and
+/// must satisfy the conditions of `et_kernel::cache::cache_invalidate` or
+/// `cache_writeback`; until the operation completes, the lines may not be
+/// accessed after either, nor written after a prefetch.
+#[inline(always)]
+pub unsafe fn cache_operation_strided<const CSR: u16>(
+    destination: CacheDest,
+    address: usize,
+    stride: usize,
+    lines: usize,
+) {
+    let mut next = address;
+    let mut remaining = lines;
+    while remaining != 0 {
+        let batch = remaining.min(PREFETCH_MAX_LINES);
+        // SAFETY: per the caller. The hardware reads x31 at the CSR write;
+        // the asm is not `nomem`, so the compiler moves no memory access
+        // across it.
+        unsafe {
+            core::arch::asm!(
+                "mv t6, {stride}",
+                "csrw {csr}, {value}",
+                csr = const CSR,
+                stride = in(reg) stride as u64 & CACHE_OP_ADDR_FIELD,
+                value = in(reg) cache_op_value(destination, next as u64, batch as u64 - 1),
+                out("x31") _,
+                options(nostack, preserves_flags),
+            );
+        }
+        next += batch * stride;
+        remaining -= batch;
+    }
+}
+
+/// Lines of the largest cache operation.
 pub const PREFETCH_MAX_LINES: usize = 16;
 
 /// Issues one PrefetchVA (CSR 0x81F) of `lines` lines, 1 to
