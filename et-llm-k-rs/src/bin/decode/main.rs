@@ -144,11 +144,28 @@ impl Worker {
     pub fn items(&self, items: usize) -> impl Iterator<Item = usize> {
         (self.index..items).step_by(self.count)
     }
+
+    /// Indices below `items` of the items dealt to this worker in the order
+    /// that visits every shire before a second Minion of any, which spreads
+    /// few items over the L2 caches of many shires.
+    pub fn spread_items(&self, items: usize) -> impl Iterator<Item = usize> {
+        let n_shires = self.count / MINIONS_PER_SHIRE as usize;
+        let first = self.minion as usize * n_shires + self.shire as usize;
+        (first..items).step_by(self.count)
+    }
 }
 
 /// Whether `address` is a nonzero multiple of a cache line.
 pub fn line_aligned(address: u64) -> bool {
     address != 0 && address.is_multiple_of(LINE as u64)
+}
+
+/// Whether every one of `strides`, in bytes, is a multiple of a cache line,
+/// so that the vectors of every token are aligned as those of the first.
+pub fn line_strides(strides: &[u32]) -> bool {
+    strides
+        .iter()
+        .all(|stride| stride.is_multiple_of(LINE as u32))
 }
 
 /// Whether `value` is a nonzero multiple of `DECODE_BLOCK`.

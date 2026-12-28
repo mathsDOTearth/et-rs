@@ -675,9 +675,13 @@ pub const fn matmul_partial_offset(
 /// Several vectors (the heads of a query or key projection, normalised
 /// before the rotary embedding) are divided whole: vector `v` is computed by
 /// worker `v % (32 n_shires)`, which reads all of it before writing any of
-/// it, so that `output` may equal `input` without restriction. The
-/// reciprocal square root is formed from FLOG.PS and FEXP.PS, refined by
-/// one Newton step, since FSQRT.PS and FDIV.PS trap to emulation.
+/// it, so that `output` may equal `input` without restriction.
+///
+/// With several tokens, the vectors of token `t` begin `t` strides after those
+/// of the first, and `v` counts the vectors of all the tokens in order: even
+/// one vector for each token is divided whole. The reciprocal square root is
+/// formed from FLOG.PS and FEXP.PS, refined by one Newton step, since FSQRT.PS
+/// and FDIV.PS trap to emulation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmsNormArgs {
@@ -701,16 +705,27 @@ pub struct RmsNormArgs {
     /// and now rejected).
     pub vectors: u32,
     /// Device address of the workspace of the cooperative normalisation of
-    /// one vector, at least [`rms_norm_workspace_bytes`]`(n_shires)`
-    /// bytes, line-aligned and disjoint from the vectors; zero for the
-    /// normalisation without it. Ignored for several vectors and in place.
+    /// one vector of one token, at least
+    /// [`rms_norm_workspace_bytes`]`(n_shires)` bytes, line-aligned and
+    /// disjoint from the vectors; zero for the normalisation without it.
+    /// Ignored for several vectors and in place.
     pub workspace: u64,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the first input vector of one token to that of the next;
+    /// whole lines.
+    pub input_stride_bytes: u32,
+    /// Bytes from the first output vector of one token to that of the next;
+    /// whole lines.
+    pub output_stride_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, three u64, four u32 and one u64 fields, no
-// padding.
+// SAFETY: repr(C), two u32, three u64, four u32, one u64 and four u32 fields,
+// no padding.
 unsafe impl DeviceArgs for RmsNormArgs {}
-const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
+const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 72);
 
 /// FLB counter of each shire at which the Minions of a cooperative
 /// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]), of a
@@ -743,7 +758,7 @@ pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
     (shire as u64 * MINIONS_PER_SHIRE as u64 + minion as u64) * 64
 }
 
-/// Arguments of [`DECODE_OPERATOR_ROPE_APPEND`] for one token at
+/// Arguments of [`DECODE_OPERATOR_ROPE_APPEND`] for `tokens` tokens from
 /// `position`.
 ///
 /// `qkv` holds the query (`query_heads head_dim`), key (`kv_heads
@@ -767,7 +782,10 @@ pub const fn rms_norm_partial_offset(shire: u32, minion: u32) -> u64 {
 /// turn: each query head; each key cache line of each key head (one
 /// dimension in f32, two in f16); and each line of each value row in f32,
 /// or in f16 each line of the row when `head_dim` is a multiple of 32 and
-/// otherwise the whole row; in that order. The units write disjoint lines.
+/// otherwise the whole row; in that order. The units write disjoint lines:
+/// with several tokens, one unit writes a key cache line for all the tokens
+/// whose positions share it, and likewise a value row that does not occupy
+/// whole lines.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeAppendArgs {
@@ -786,7 +804,7 @@ pub struct RopeAppendArgs {
     pub key_cache: u64,
     /// Device address of this layer's value cache, of the same size.
     pub value_cache: u64,
-    /// Position of the token; less than `context`.
+    /// Position of the first token; less than `context`.
     pub position: u32,
     /// Capacity of the caches in positions; a nonzero multiple of
     /// [`DECODE_BLOCK`].
@@ -804,11 +822,17 @@ pub struct RopeAppendArgs {
     pub style: u32,
     /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
     pub cache_format: u32,
+    /// Tokens at consecutive positions from `position`; nonzero, the last
+    /// below `context`.
+    pub tokens: u32,
+    /// Bytes from the projections of one token to that of the next; whole
+    /// lines.
+    pub qkv_stride_bytes: u32,
 }
 
-// SAFETY: repr(C), two u32, four u64 and eight u32 fields, no padding.
+// SAFETY: repr(C), two u32, four u64 and ten u32 fields, no padding.
 unsafe impl DeviceArgs for RopeAppendArgs {}
-const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() == 72);
+const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() == 80);
 
 /// Arguments of [`DECODE_OPERATOR_SWIGLU`]:
 /// `output[i] = silu(gate[i]) up[i]` for each of `vectors` vectors, with
@@ -866,7 +890,11 @@ const _: () = assert!(core::mem::size_of::<SwigluArgs>() == 32);
 /// token: the transpose of the GGUF tensor, which holds the `kernel_length`
 /// weights of each channel consecutively.
 ///
-/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
+/// # Tokens
+/// The rows of all the `tokens` tokens precede the operator, so that the
+/// ring holds at least `kernel_length + tokens - 1` rows. Line `l` of the
+/// output, counted over the tokens in order, is computed by worker
+/// `l % (32 n_shires)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortConvolutionArgs {
@@ -878,7 +906,7 @@ pub struct ShortConvolutionArgs {
     pub projections: u64,
     /// Device address of the weights, `kernel_length channels` f32.
     pub weights: u64,
-    /// Device address of the output, `channels` f32.
+    /// Device address of the output, `channels` f32 for each token in turn.
     pub output: u64,
     /// Channels; a nonzero multiple of [`DECODE_BLOCK`].
     pub channels: u32,
@@ -889,9 +917,9 @@ pub struct ShortConvolutionArgs {
     pub kernel_length: u32,
     /// Rows of the ring; at least `kernel_length + tokens - 1`.
     pub ring_rows: u32,
-    /// Position of the token within its sequence.
+    /// Position of the first token within its sequence.
     pub position: u32,
-    /// Tokens evaluated; one is the only value supported.
+    /// Tokens at consecutive positions; nonzero.
     pub tokens: u32,
 }
 
@@ -924,6 +952,12 @@ const _: () = assert!(core::mem::size_of::<ShortConvolutionArgs>() == 56);
 /// `S_0`, and a second pass writes the updated state. The normalisations
 /// enter as scalar factors, so that `q` and `k` are not copied.
 ///
+/// With several tokens, the pass that writes the state of one token also
+/// forms its products with the query and key of the next, so that the state
+/// passes once through the worker for each token and is read from memory and
+/// written back once for all. The operations and their order are those of
+/// the tokens evaluated one at a time, and so are the results.
+///
 /// # Work items
 /// The unit of work is 16 consecutive rows of the state of one value head,
 /// which yield one line of the output and occupy `64 n` contiguous bytes of
@@ -938,7 +972,8 @@ pub struct DeltaRuleArgs {
     /// Participating shires.
     pub n_shires: u32,
     /// Device address of the queries and keys of the key heads, then the
-    /// values of the value heads: `(2 key_heads + value_heads) n` f32.
+    /// values of the value heads: `(2 key_heads + value_heads) n` f32 for
+    /// each token in turn.
     pub qkv: u64,
     /// Device address of the decay inputs, `value_heads` f32.
     pub alpha: u64,
@@ -952,7 +987,8 @@ pub struct DeltaRuleArgs {
     pub decay_offset: u64,
     /// Device address of the state, [`delta_rule_state_bytes`] bytes.
     pub state: u64,
-    /// Device address of the output, `value_heads n` f32.
+    /// Device address of the output, `value_heads n` f32 for each token in
+    /// turn.
     pub output: u64,
     /// Elements of each head; a nonzero multiple of [`DECODE_BLOCK`].
     pub head_length: u32,
@@ -960,7 +996,7 @@ pub struct DeltaRuleArgs {
     pub key_heads: u32,
     /// Heads of the values and states; a nonzero multiple of `key_heads`.
     pub value_heads: u32,
-    /// Position of the token within its sequence.
+    /// Position of the first token within its sequence.
     pub position: u32,
     /// Bit pattern of the f32 epsilon; positive.
     pub epsilon_bits: u32,
@@ -969,13 +1005,18 @@ pub struct DeltaRuleArgs {
     /// Bytes of the state requested in L2 ahead of the loads of the first
     /// pass; zero for no prefetch.
     pub prefetch_lead_bytes: u32,
-    /// Tokens evaluated; one is the only value supported.
+    /// Tokens at consecutive positions; nonzero.
     pub tokens: u32,
+    /// Bytes from the decay inputs of one token to those of the next, and
+    /// between its update-rate inputs; whole lines.
+    pub gate_stride_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, seven u64 and eight u32 fields, no padding.
+// SAFETY: repr(C), two u32, seven u64 and ten u32 fields, no padding.
 unsafe impl DeviceArgs for DeltaRuleArgs {}
-const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 96);
+const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 104);
 
 /// Arguments of [`DECODE_OPERATOR_GATE`]: for each of `vectors` vectors `x`
 /// of `value` and `z` of `gate`, consecutive and of `length` elements,
@@ -988,7 +1029,8 @@ const _: () = assert!(core::mem::size_of::<DeltaRuleArgs>() == 96);
 ///
 /// Without a weight, line `l` of the output is computed by worker
 /// `l % (32 n_shires)`; with one, vector `i` is computed by worker
-/// `i % (32 n_shires)`. `output` may equal `value` or `gate`.
+/// `i % (32 n_shires)`, both counted over the vectors of all the tokens in
+/// order. `output` may equal `value` or `gate`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateArgs {
@@ -1016,13 +1058,21 @@ pub struct GateArgs {
     pub inverse_length_bits: u32,
     /// [`DECODE_GATE_SILU`] or [`DECODE_GATE_SIGMOID`].
     pub activation: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the values of one token to that of the next; whole lines.
+    pub value_stride_bytes: u32,
+    /// Bytes from the gates of one token to that of the next; whole lines.
+    pub gate_stride_bytes: u32,
+    /// Bytes from the output of one token to that of the next; whole lines.
+    pub output_stride_bytes: u32,
     /// Zero.
     pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, four u64 and six u32 fields, no padding.
+// SAFETY: repr(C), two u32, four u64 and ten u32 fields, no padding.
 unsafe impl DeviceArgs for GateArgs {}
-const _: () = assert!(core::mem::size_of::<GateArgs>() == 64);
+const _: () = assert!(core::mem::size_of::<GateArgs>() == 80);
 
 /// Slots of the routing record of [`RouteArgs`]: the largest number of
 /// experts selected for a token, the shared expert included.
@@ -1053,9 +1103,10 @@ const _: () = assert!(ROUTING_BYTES == 2 * ROUTING_SCALES_OFFSET);
 /// expert, `sigmoid(logits[experts])` in slot `used`. The remaining elements
 /// of both lines are zero.
 ///
-/// Worker 0 alone computes. The logits are the output of a matrix-vector
-/// product whose rows are the experts, followed by the gate of the shared
-/// expert when there is one.
+/// One worker computes the record of a token, that of token `t` being Minion
+/// `(t / n_shires) % 32` of shire `t % n_shires`. The logits are the output of
+/// a matrix-vector product whose rows are the experts, followed by the gate of
+/// the shared expert when there is one.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteArgs {
@@ -1065,7 +1116,8 @@ pub struct RouteArgs {
     pub n_shires: u32,
     /// Device address of the logits, `experts + shared_gate` f32.
     pub logits: u64,
-    /// Device address of the routing record, [`ROUTING_BYTES`] bytes.
+    /// Device address of the routing records, [`ROUTING_BYTES`] bytes for
+    /// each token in turn.
     pub routing: u64,
     /// Experts of the mixture; nonzero.
     pub experts: u32,
@@ -1075,13 +1127,17 @@ pub struct RouteArgs {
     /// One when the logit of a shared expert's gate follows those of the
     /// experts, otherwise zero.
     pub shared_gate: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the logits of one token to that of the next; whole lines.
+    pub logits_stride_bytes: u32,
     /// Zero.
     pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, two u64 and four u32 fields, no padding.
+// SAFETY: repr(C), two u32, two u64 and six u32 fields, no padding.
 unsafe impl DeviceArgs for RouteArgs {}
-const _: () = assert!(core::mem::size_of::<RouteArgs>() == 40);
+const _: () = assert!(core::mem::size_of::<RouteArgs>() == 48);
 
 /// Arguments of [`DECODE_OPERATOR_ROUTED_MATVEC`]: the matrix-vector product
 /// `product`, whose matrix is composed of matrices selected by a routing
@@ -1168,8 +1224,9 @@ pub const fn routed_matvec_slots(
 /// length` and `(2 v + 1) length`, and `output_v` those of the output from
 /// `v length`.
 ///
-/// Line `l` of the output is computed by worker `l % (32 n_shires)`. The
-/// output overlaps neither `gate_up` nor the scales.
+/// Line `l` of the output, counted over the vectors of all the tokens in
+/// order, is computed by worker `l % (32 n_shires)`. The output overlaps
+/// neither `gate_up` nor the scales.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScaledSwigluArgs {
@@ -1189,11 +1246,20 @@ pub struct ScaledSwigluArgs {
     pub length: u32,
     /// Vectors; nonzero.
     pub vectors: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the projections of one token to that of the next; whole
+    /// lines.
+    pub gate_up_stride_bytes: u32,
+    /// Bytes from the output of one token to that of the next; whole lines.
+    pub output_stride_bytes: u32,
+    /// Bytes from the scales of one token to that of the next; whole lines.
+    pub scales_stride_bytes: u32,
 }
 
-// SAFETY: repr(C), two u32, three u64 and two u32 fields, no padding.
+// SAFETY: repr(C), two u32, three u64 and six u32 fields, no padding.
 unsafe impl DeviceArgs for ScaledSwigluArgs {}
-const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() == 40);
+const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() == 56);
 
 /// Arguments of [`DECODE_OPERATOR_STREAM_NORM`]: for each stream `s` of the
 /// `n_streams` consecutive vectors `x_s` of `length` elements at `residual`,
@@ -1206,6 +1272,10 @@ const _: () = assert!(core::mem::size_of::<ScaledSwigluArgs>() == 40);
 ///
 /// with `z` the `n_streams` elements at `addend_logits`. The sums `x_s` are
 /// written back to `residual`; without an addend the residual is only read.
+///
+/// The streams of the tokens follow one another, in the residual and in the
+/// output alike, and `s` counts those of all the tokens; the weights of a
+/// stream are the same for every token.
 ///
 /// Stream `s` is evaluated by the 32 Minions of shire `s % n_shires`; Minion
 /// `m` updates lines `m, m + 32, ..` of the stream, sums their squares into
@@ -1246,18 +1316,23 @@ pub struct StreamNormArgs {
     pub inverse_length_bits: u32,
     /// Bit pattern of the f32 `addend_scale`.
     pub addend_scale_bits: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the addend of one token to that of the next; whole lines.
+    pub addend_stride_bytes: u32,
+    /// Bytes from the logits of one token to that of the next; whole lines.
+    pub logits_stride_bytes: u32,
 }
 
-// SAFETY: repr(C), two u32, six u64 and six u32 fields, no padding.
+// SAFETY: repr(C), two u32, six u64 and eight u32 fields, no padding.
 unsafe impl DeviceArgs for StreamNormArgs {}
-const _: () = assert!(core::mem::size_of::<StreamNormArgs>() == 80);
+const _: () = assert!(core::mem::size_of::<StreamNormArgs>() == 88);
 
 /// Arguments of [`DECODE_OPERATOR_SCALED_SILU`]:
 /// `output[i] = silu(scale input[i])`.
 ///
-/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
+/// Line `l` of the output, counted over the tokens in order, is computed by
+/// worker `l % (32 n_shires)`.
 /// `output` may equal `input`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1274,11 +1349,19 @@ pub struct ScaledSiluArgs {
     pub length: u32,
     /// Bit pattern of the f32 `scale`.
     pub scale_bits: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
+    /// Bytes from the input of one token to that of the next; whole lines.
+    pub input_stride_bytes: u32,
+    /// Bytes from the output of one token to that of the next; whole lines.
+    pub output_stride_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, two u64 and two u32 fields, no padding.
+// SAFETY: repr(C), two u32, two u64 and six u32 fields, no padding.
 unsafe impl DeviceArgs for ScaledSiluArgs {}
-const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() == 32);
+const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() == 48);
 
 /// Arguments of [`DECODE_OPERATOR_STREAM_SUM`]: for the `n_streams`
 /// consecutive vectors `x_s` of `streams` and `z_s` of `gates`, of `length`
@@ -1288,8 +1371,10 @@ const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() == 32);
 /// output[i] = scale sum_s x_s[i] sigmoid(z_s[i])
 /// ```
 ///
-/// Line `l` of the output is computed by worker `l % (32 n_shires)`, in
-/// ascending order of the streams. The output overlaps neither input.
+/// The streams, the gates and the output of the tokens follow one another.
+/// Line `l` of the output, counted over the tokens in order, is computed by
+/// worker `l % (32 n_shires)`, in ascending order of the streams. The output
+/// overlaps neither input.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSumArgs {
@@ -1310,8 +1395,8 @@ pub struct StreamSumArgs {
     pub n_streams: u32,
     /// Bit pattern of the f32 `scale`.
     pub scale_bits: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Tokens evaluated; nonzero.
+    pub tokens: u32,
 }
 
 // SAFETY: repr(C), two u32, three u64 and four u32 fields, no padding.

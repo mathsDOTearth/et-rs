@@ -173,6 +173,11 @@ use crate::abi::{
 };
 use crate::attention::next_launch_epoch;
 
+mod batch;
+
+use batch::BatchArgs;
+pub use batch::BatchOperator;
+
 // ---------------------------------------------------------------------------
 // f16
 // ---------------------------------------------------------------------------
@@ -1318,8 +1323,8 @@ impl TokenVectors {
 
     /// The memory from the first to the last vector, of `length` f32 each,
     /// having checked that no two vectors share a line.
-    fn extent(self, name: &'static str, tokens: u32, length: u32) -> Result<Extent> {
-        let vector_bytes = u64::from(length) * 4;
+    fn extent(self, name: &'static str, tokens: u32, length: u64) -> Result<Extent> {
+        let vector_bytes = length.saturating_mul(4);
         let stride = u64::from(self.stride_bytes);
         if !stride.is_multiple_of(u64::from(DECODE_BLOCK) * 4) || stride < vector_bytes {
             return Err(limit(format!(
@@ -1327,7 +1332,7 @@ impl TokenVectors {
                  {vector_bytes} bytes of a vector"
             )));
         }
-        let bytes = u64::from(tokens - 1) * stride + vector_bytes;
+        let bytes = (u64::from(tokens - 1) * stride).saturating_add(vector_bytes);
         Extent::new(name, self.address, bytes).check()
     }
 }
@@ -1368,8 +1373,8 @@ pub fn matmul_args(
         weights.format.matrix_bytes(rows, cols),
     )
     .check()?;
-    let output_extent = output.extent("output", tokens, rows)?;
-    output_extent.check_disjoint(input.extent("input", tokens, cols)?)?;
+    let output_extent = output.extent("output", tokens, u64::from(rows))?;
+    output_extent.check_disjoint(input.extent("input", tokens, u64::from(cols))?)?;
     output_extent.check_disjoint(weights_extent)?;
     if let Some(addend) = addend {
         if addend.stride_bytes == 0 {
@@ -1378,7 +1383,7 @@ pub fn matmul_args(
                 .check_disjoint(output_extent)?;
         } else if addend != output {
             addend
-                .extent("addend", tokens, rows)?
+                .extent("addend", tokens, u64::from(rows))?
                 .check_disjoint(output_extent)?;
         }
     }
@@ -1926,6 +1931,8 @@ pub fn route_args(
         experts: shape.experts,
         used: shape.used,
         shared_gate: u32::from(shape.shared_gate),
+        tokens: 1,
+        logits_stride_bytes: 0,
         reserved: 0,
     })
 }
@@ -1995,14 +2002,18 @@ pub fn rms_norm_vectors_args(
         inverse_length_bits: (1.0 / length as f32).to_bits(),
         vectors,
         workspace: 0,
+        tokens: 1,
+        input_stride_bytes: 0,
+        output_stride_bytes: 0,
+        reserved: 0,
     })
 }
 
 /// `args` (from [`rms_norm_args`]) normalised cooperatively, with the
 /// partial sums of squares exchanged through `workspace` (see
 /// [`RmsNormArgs`]): each worker reads a few lines of the input in place of
-/// all of them. Several vectors, or a normalisation in place, are left
-/// without a workspace, which the operator would ignore.
+/// all of them. Several vectors, whether of one token or of several, or a
+/// normalisation in place are left without a workspace, which the operator would ignore.
 ///
 /// # Errors
 /// [`Error::Limit`] when `args.operator` is not
@@ -2019,7 +2030,7 @@ pub fn cooperative_rms_norm_args(
             args.operator
         )));
     }
-    if args.vectors != 1 || args.output == args.input {
+    if args.vectors != 1 || args.tokens != 1 || args.output == args.input {
         return Ok(RmsNormArgs {
             workspace: 0,
             ..args
@@ -2130,6 +2141,8 @@ pub fn rope_append_args(
         kv_heads: shape.kv_heads,
         style: style.code(),
         cache_format: shape.cache_format.code(),
+        tokens: 1,
+        qkv_stride_bytes: 0,
     })
 }
 
@@ -2210,6 +2223,10 @@ pub fn scaled_swiglu_args(
         scales,
         length,
         vectors,
+        tokens: 1,
+        gate_up_stride_bytes: 0,
+        output_stride_bytes: 0,
+        scales_stride_bytes: 0,
     })
 }
 
@@ -2349,7 +2366,9 @@ pub fn stream_norm_args(
         epsilon_bits: epsilon.to_bits(),
         inverse_length_bits: (1.0 / length as f32).to_bits(),
         addend_scale_bits: addend.scale.to_bits(),
-        reserved: 0,
+        tokens: 1,
+        addend_stride_bytes: 0,
+        logits_stride_bytes: 0,
     })
 }
 
@@ -2381,6 +2400,10 @@ pub fn scaled_silu_args(
         output,
         length,
         scale_bits: scale.to_bits(),
+        tokens: 1,
+        input_stride_bytes: 0,
+        output_stride_bytes: 0,
+        reserved: 0,
     })
 }
 
@@ -2421,7 +2444,7 @@ pub fn stream_sum_args(
         length,
         n_streams,
         scale_bits: scale.to_bits(),
-        reserved: 0,
+        tokens: 1,
     })
 }
 
@@ -3137,6 +3160,8 @@ pub fn delta_rule_args(
         scale_bits: (1.0 / (shape.head_length as f32).sqrt()).to_bits(),
         prefetch_lead_bytes: 0,
         tokens: 1,
+        gate_stride_bytes: 0,
+        reserved: 0,
     })
 }
 
@@ -3233,6 +3258,10 @@ pub fn gate_args(
         epsilon_bits: epsilon.to_bits(),
         inverse_length_bits: (1.0 / length as f32).to_bits(),
         activation: activation.code(),
+        tokens: 1,
+        value_stride_bytes: 0,
+        gate_stride_bytes: 0,
+        output_stride_bytes: 0,
         reserved: 0,
     })
 }
@@ -4461,6 +4490,31 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.launch(DecodeOperator::RmsNorm, &self.rms_norm_launch_args(args)?)
     }
 
+    /// `operator` for `tokens` tokens in one launch.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when `tokens` is outside `1..=`[`MATMUL_MAX_TOKENS`]
+    /// or the arguments are invalid (see [`BatchOperator`]); launch and
+    /// transport errors.
+    pub fn batch(&self, operator: &BatchOperator, tokens: u32) -> Result<LaunchResult> {
+        let args = self.batch_launch_args(operator, tokens)?;
+        self.launch_bytes(operator.operator(), args.as_bytes().to_vec())
+    }
+
+    /// The arguments of `operator` for `tokens` tokens, with the workspace and
+    /// the prefetch lead of the launcher.
+    fn batch_launch_args(&self, operator: &BatchOperator, tokens: u32) -> Result<BatchArgs> {
+        Ok(
+            match operator.args(self.n_shires, self.rms_norm_workspace, tokens)? {
+                BatchArgs::RmsNorm(args) => BatchArgs::RmsNorm(self.rms_norm_launch_args(args)?),
+                BatchArgs::DeltaRule(args) => {
+                    BatchArgs::DeltaRule(self.delta_rule_launch_args(args))
+                }
+                args => args,
+            },
+        )
+    }
+
     /// Whether single vectors normalised out of place, by
     /// [`rms_norm`](Self::rms_norm) or in a program, are normalised
     /// cooperatively ([`cooperative_rms_norm_args`]); true unless changed by
@@ -5051,12 +5105,20 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         args: &A,
         matrix: Option<MatrixShape>,
     ) -> Result<()> {
+        self.push_bytes(operator, args.as_bytes(), matrix)
+    }
+
+    fn push_bytes(
+        &mut self,
+        operator: DecodeOperator,
+        bytes: &[u8],
+        matrix: Option<MatrixShape>,
+    ) -> Result<()> {
         if self.phases.len() >= PROGRAM_MAX_PHASES as usize {
             return Err(limit(format!(
                 "a program holds at most {PROGRAM_MAX_PHASES} phases"
             )));
         }
-        let bytes = args.as_bytes();
         debug_assert!(program_phase_allowed(operator.code()));
         debug_assert!(bytes.len() <= PROGRAM_PHASE_BYTES);
         let mut phase = [0_u8; PROGRAM_PHASE_BYTES];
@@ -5199,6 +5261,15 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         )?;
         let args = self.launcher.rms_norm_launch_args(args)?;
         self.push(DecodeOperator::RmsNorm, &args, None)
+    }
+
+    /// Appends `operator` for `tokens` tokens as one phase.
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::batch`]; [`Error::Limit`] when the program is full.
+    pub fn batch(&mut self, operator: &BatchOperator, tokens: u32) -> Result<()> {
+        let args = self.launcher.batch_launch_args(operator, tokens)?;
+        self.push_bytes(operator.operator(), args.as_bytes(), None)
     }
 
     /// Appends [`DECODE_OPERATOR_ROPE_APPEND`]; see [`rope_append_args`].
@@ -5554,15 +5625,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
 /// [`DecodeLauncher`]) or as the phases of a [`DecodeProgram`], so that
 /// [`crate::decoder::Decoder`] describes the step once.
 pub(crate) trait OperatorQueue {
-    fn rms_norm(
-        &mut self,
-        input: u64,
-        weight: u64,
-        output: u64,
-        length: u32,
-        vectors: u32,
-        epsilon: f32,
-    ) -> Result<()>;
+    fn batch(&mut self, operator: &BatchOperator, tokens: u32) -> Result<()>;
 
     fn matvec(
         &mut self,
@@ -5584,18 +5647,7 @@ pub(crate) trait OperatorQueue {
         tokens: u32,
     ) -> Result<()>;
 
-    fn rope_append(
-        &mut self,
-        shape: &HeadShape,
-        style: RopeStyle,
-        rotated_dimensions: u32,
-        buffers: &RopeAppendBuffers,
-        position: u32,
-    ) -> Result<()>;
-
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()>;
-
-    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()>;
 
     fn routed_matvec(
         &mut self,
@@ -5603,26 +5655,6 @@ pub(crate) trait OperatorQueue {
         slots: u32,
         combination: RoutedCombination,
         buffers: &RoutedMatvecBuffers,
-    ) -> Result<()>;
-
-    fn stream_norm(
-        &mut self,
-        buffers: &StreamNormBuffers,
-        length: u32,
-        n_streams: u32,
-        epsilon: f32,
-    ) -> Result<()>;
-
-    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()>;
-
-    fn stream_sum(
-        &mut self,
-        streams: u64,
-        gates: u64,
-        output: u64,
-        length: u32,
-        n_streams: u32,
-        scale: f32,
     ) -> Result<()>;
 
     fn ngram_gate(
@@ -5666,15 +5698,6 @@ pub(crate) trait OperatorQueue {
         position: u32,
     ) -> Result<()>;
 
-    fn scaled_swiglu(
-        &mut self,
-        gate_up: u64,
-        output: u64,
-        scales: u64,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()>;
-
     fn attention(
         &mut self,
         shape: &HeadShape,
@@ -5682,46 +5705,11 @@ pub(crate) trait OperatorQueue {
         scale: f32,
         buffers: &DecodeAttentionBuffers,
     ) -> Result<()>;
-
-    fn short_convolution(
-        &mut self,
-        shape: &ConvolutionShape,
-        projections: u64,
-        weights: u64,
-        output: u64,
-        position: u32,
-    ) -> Result<()>;
-
-    fn delta_rule(
-        &mut self,
-        shape: &DeltaRuleShape,
-        epsilon: f32,
-        buffers: &DeltaRuleBuffers,
-        position: u32,
-    ) -> Result<()>;
-
-    fn gate(
-        &mut self,
-        activation: GateActivation,
-        norm: Option<GateNorm>,
-        buffers: &GateBuffers,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()>;
 }
 
 impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
-    fn rms_norm(
-        &mut self,
-        input: u64,
-        weight: u64,
-        output: u64,
-        length: u32,
-        vectors: u32,
-        epsilon: f32,
-    ) -> Result<()> {
-        DecodeLauncher::rms_norm_vectors(*self, input, weight, output, length, vectors, epsilon)
-            .map(drop)
+    fn batch(&mut self, operator: &BatchOperator, tokens: u32) -> Result<()> {
+        DecodeLauncher::batch(*self, operator, tokens).map(drop)
     }
 
     fn matvec(
@@ -5748,24 +5736,8 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         DecodeLauncher::matmul(*self, weights, input, addend, output, shape, tokens).map(drop)
     }
 
-    fn rope_append(
-        &mut self,
-        shape: &HeadShape,
-        style: RopeStyle,
-        rotated_dimensions: u32,
-        buffers: &RopeAppendBuffers,
-        position: u32,
-    ) -> Result<()> {
-        DecodeLauncher::rope_append(*self, shape, style, rotated_dimensions, buffers, position)
-            .map(drop)
-    }
-
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {
         DecodeLauncher::swiglu_vectors(*self, gate_up, output, length, vectors).map(drop)
-    }
-
-    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
-        DecodeLauncher::route(*self, shape, logits, routing).map(drop)
     }
 
     fn routed_matvec(
@@ -5776,33 +5748,6 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeLauncher::routed_matvec(*self, weights, slots, combination, buffers).map(drop)
-    }
-
-    fn stream_norm(
-        &mut self,
-        buffers: &StreamNormBuffers,
-        length: u32,
-        n_streams: u32,
-        epsilon: f32,
-    ) -> Result<()> {
-        DecodeLauncher::stream_norm(*self, buffers, length, n_streams, epsilon).map(drop)
-    }
-
-    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
-        DecodeLauncher::scaled_silu(*self, input, output, length, scale).map(drop)
-    }
-
-    fn stream_sum(
-        &mut self,
-        streams: u64,
-        gates: u64,
-        output: u64,
-        length: u32,
-        n_streams: u32,
-        scale: f32,
-    ) -> Result<()> {
-        DecodeLauncher::stream_sum(*self, streams, gates, output, length, n_streams, scale)
-            .map(drop)
     }
 
     fn ngram_gate(
@@ -5866,17 +5811,6 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         DecodeLauncher::block_select(*self, shape, buffers, position).map(drop)
     }
 
-    fn scaled_swiglu(
-        &mut self,
-        gate_up: u64,
-        output: u64,
-        scales: u64,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()> {
-        DecodeLauncher::scaled_swiglu(*self, gate_up, output, scales, length, vectors).map(drop)
-    }
-
     fn attention(
         &mut self,
         shape: &HeadShape,
@@ -5886,52 +5820,11 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
     ) -> Result<()> {
         DecodeLauncher::attention(*self, shape, positions, scale, buffers).map(drop)
     }
-
-    fn short_convolution(
-        &mut self,
-        shape: &ConvolutionShape,
-        projections: u64,
-        weights: u64,
-        output: u64,
-        position: u32,
-    ) -> Result<()> {
-        DecodeLauncher::short_convolution(*self, shape, projections, weights, output, position)
-            .map(drop)
-    }
-
-    fn delta_rule(
-        &mut self,
-        shape: &DeltaRuleShape,
-        epsilon: f32,
-        buffers: &DeltaRuleBuffers,
-        position: u32,
-    ) -> Result<()> {
-        DecodeLauncher::delta_rule(*self, shape, epsilon, buffers, position).map(drop)
-    }
-
-    fn gate(
-        &mut self,
-        activation: GateActivation,
-        norm: Option<GateNorm>,
-        buffers: &GateBuffers,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()> {
-        DecodeLauncher::gate(*self, activation, norm, buffers, length, vectors).map(drop)
-    }
 }
 
 impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
-    fn rms_norm(
-        &mut self,
-        input: u64,
-        weight: u64,
-        output: u64,
-        length: u32,
-        vectors: u32,
-        epsilon: f32,
-    ) -> Result<()> {
-        DecodeProgram::rms_norm_vectors(self, input, weight, output, length, vectors, epsilon)
+    fn batch(&mut self, operator: &BatchOperator, tokens: u32) -> Result<()> {
+        DecodeProgram::batch(self, operator, tokens)
     }
 
     fn matvec(
@@ -5958,23 +5851,8 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         DecodeProgram::matmul(self, weights, input, addend, output, shape, tokens)
     }
 
-    fn rope_append(
-        &mut self,
-        shape: &HeadShape,
-        style: RopeStyle,
-        rotated_dimensions: u32,
-        buffers: &RopeAppendBuffers,
-        position: u32,
-    ) -> Result<()> {
-        DecodeProgram::rope_append(self, shape, style, rotated_dimensions, buffers, position)
-    }
-
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {
         DecodeProgram::swiglu_vectors(self, gate_up, output, length, vectors)
-    }
-
-    fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
-        DecodeProgram::route(self, shape, logits, routing)
     }
 
     fn routed_matvec(
@@ -5985,32 +5863,6 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeProgram::routed_matvec(self, weights, slots, combination, buffers)
-    }
-
-    fn stream_norm(
-        &mut self,
-        buffers: &StreamNormBuffers,
-        length: u32,
-        n_streams: u32,
-        epsilon: f32,
-    ) -> Result<()> {
-        DecodeProgram::stream_norm(self, buffers, length, n_streams, epsilon)
-    }
-
-    fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
-        DecodeProgram::scaled_silu(self, input, output, length, scale)
-    }
-
-    fn stream_sum(
-        &mut self,
-        streams: u64,
-        gates: u64,
-        output: u64,
-        length: u32,
-        n_streams: u32,
-        scale: f32,
-    ) -> Result<()> {
-        DecodeProgram::stream_sum(self, streams, gates, output, length, n_streams, scale)
     }
 
     fn ngram_gate(
@@ -6072,17 +5924,6 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         DecodeProgram::block_select(self, shape, buffers, position)
     }
 
-    fn scaled_swiglu(
-        &mut self,
-        gate_up: u64,
-        output: u64,
-        scales: u64,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()> {
-        DecodeProgram::scaled_swiglu(self, gate_up, output, scales, length, vectors)
-    }
-
     fn attention(
         &mut self,
         shape: &HeadShape,
@@ -6091,38 +5932,6 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         buffers: &DecodeAttentionBuffers,
     ) -> Result<()> {
         DecodeProgram::attention(self, shape, positions, scale, buffers)
-    }
-
-    fn short_convolution(
-        &mut self,
-        shape: &ConvolutionShape,
-        projections: u64,
-        weights: u64,
-        output: u64,
-        position: u32,
-    ) -> Result<()> {
-        DecodeProgram::short_convolution(self, shape, projections, weights, output, position)
-    }
-
-    fn delta_rule(
-        &mut self,
-        shape: &DeltaRuleShape,
-        epsilon: f32,
-        buffers: &DeltaRuleBuffers,
-        position: u32,
-    ) -> Result<()> {
-        DecodeProgram::delta_rule(self, shape, epsilon, buffers, position)
-    }
-
-    fn gate(
-        &mut self,
-        activation: GateActivation,
-        norm: Option<GateNorm>,
-        buffers: &GateBuffers,
-        length: u32,
-        vectors: u32,
-    ) -> Result<()> {
-        DecodeProgram::gate(self, activation, norm, buffers, length, vectors)
     }
 }
 

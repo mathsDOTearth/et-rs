@@ -12,8 +12,8 @@
 //! ```
 //!
 //! The exponents are at most zero and the sum lies in `[1, 16]`, so nothing
-//! overflows. Worker 0 computes the operator alone: 256 logits occupy 16
-//! lines, and the passes over them take less time than the division of the
+//! overflows. One worker computes the record of a token: 256 logits occupy
+//! 16 lines, and the passes over them take less time than the division of the
 //! work among workers and the combination of its parts would.
 
 use core::ptr::{read_volatile, write_volatile};
@@ -22,31 +22,52 @@ use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::simd::{
     broadcast_ps_bits, fadd_ps, fexp_ps, fmul_ps, frcp_ps, fsub_ps, load_ps, store_ps,
 };
-use et_llm::abi::{ROUTING_SCALES_OFFSET, ROUTING_SLOTS, RouteArgs, select_experts};
+use et_llm::abi::{ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS, RouteArgs, select_experts};
 
 use crate::elementwise::sigmoid_line;
 use crate::isa::{LineBuffer, broadcast_load_ps, reduce_lanes_ps};
-use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned};
+use crate::{HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, line_strides};
 
 /// Bit pattern of the f32 nearest `log2(e)`.
 const LOG2_E_BITS: u32 = core::f32::consts::LOG2_E.to_bits();
 
-/// `DECODE_OPERATOR_ROUTE`: worker 0 writes the routing record.
+/// `DECODE_OPERATOR_ROUTE`: the routing records of the tokens, dealt to the
+/// workers in the order of [`Worker::spread_items`].
 pub fn route(args: &RouteArgs, worker: Worker) -> i64 {
-    let used = args.used as usize;
     let valid = line_aligned(args.logits)
         && line_aligned(args.routing)
         && args.used != 0
         && args.used <= args.experts
         && args.shared_gate <= 1
-        && args.used <= ROUTING_SLOTS as u32 - args.shared_gate;
+        && args.used <= ROUTING_SLOTS as u32 - args.shared_gate
+        && args.tokens != 0
+        && line_strides(&[args.logits_stride_bytes]);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
-    if worker.index != 0 {
-        return 0;
+    for token in worker.spread_items(args.tokens as usize) {
+        let logits = args.logits as usize + token * args.logits_stride_bytes as usize;
+        let routing = args.routing as usize + token * ROUTING_BYTES as usize;
+        // SAFETY: the launcher validated the logits and the routing records
+        // for every token; the record belongs to this worker alone, and no FP
+        // register holds a live value.
+        unsafe { route_token(args, logits, routing) };
     }
-    let logits = args.logits as usize;
+    0
+}
+
+/// Writes the routing record at `routing` from the logits at `logits`.
+///
+/// Registers: f0, f1 the weights; f2..f6 constants and temporaries; f4, f5,
+/// f8, f9 also as [`sigmoid_line`].
+///
+/// # Safety
+/// The logits must be valid for the experts and the shared gate of `args`
+/// and the record for `ROUTING_BYTES`, written by this hart alone; `args`
+/// must satisfy the conditions of [`route`]; no FP register may hold a live
+/// value.
+unsafe fn route_token(args: &RouteArgs, logits: usize, routing: usize) {
+    let used = args.used as usize;
     let experts = args.experts as usize;
     let elements = experts + args.shared_gate as usize;
     // SAFETY: the launcher validated the logits for `elements` f32; the
@@ -98,7 +119,6 @@ pub fn route(args: &RouteArgs, worker: Worker) -> i64 {
         fmul_ps::<0, 0, 5>();
         fmul_ps::<1, 1, 5>();
 
-        let routing = args.routing as usize;
         let scales = routing + ROUTING_SCALES_OFFSET as usize;
         for (slot, &index) in indices.iter().enumerate() {
             write_volatile((routing + 4 * slot) as *mut u32, index);
@@ -113,7 +133,6 @@ pub fn route(args: &RouteArgs, worker: Worker) -> i64 {
             let shared_scale = read_volatile(line as *const u32);
             write_volatile((scales + 4 * used) as *mut u32, shared_scale);
         }
-        cache_writeback(routing, 2 * LINE);
+        cache_writeback(routing, ROUTING_BYTES as usize);
     }
-    0
 }

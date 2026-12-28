@@ -231,8 +231,14 @@ Complete; published 2026-12-28.
       tokens/s, of Qwen3.5 0.8B from 76.2 to 287.0, and of Qwen 4 from 14.4 to
       42.8. The roadmap of et-llama has the shares of the operators that
       remain once per token.
-- [ ] Prefill attention with `seq_q < seq_kv` under causal masking, and the
-      other operators over a batch.
+- [x] The delta rule and the smaller operators over a batch in one phase each
+      (`BatchOperator`, 2026-12-28): one device-wide barrier for all the tokens,
+      and the work of all of them divided between the workers. Bit-identical in
+      the emulator to the operators for one token at a time, on one shire and on
+      two; the decoder uses them. Not yet measured on hardware.
+- [ ] The products of routed experts over a batch, grouped by expert: 31 % of
+      the phase cycles of Qwen 4 at batches of 32 tokens.
+- [ ] Attention over a batch, including `seq_q < seq_kv` under causal masking.
 
 ### Properties to preserve
 

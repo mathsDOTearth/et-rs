@@ -128,6 +128,10 @@
 //!   vectors, and two as one program; then their cycle counts per token on
 //!   shapes of a 0.8B-parameter and an 8B-parameter model at several prefetch
 //!   leads, against the matrix-vector product;
+//! - the operators over a batch of 1 to 128 tokens in one phase, whose outputs,
+//!   caches and states must equal, bit for bit, those of a phase for each
+//!   token, with the cycle counts per token of both on the shapes of a
+//!   0.8B-parameter and a 35B-parameter model;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -136,11 +140,12 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | batch [tokens]]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
-//! vectors are run.
+//! vectors are run; with `batch`, only the operators over a batch of tokens,
+//! the small shapes for `tokens` tokens if that number is given.
 //!
 //! Run in the software emulator of the SDK (small shapes on few shires; cycle
 //! counts are not those of the hardware):
@@ -174,6 +179,10 @@ use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKer
 #[path = "support/attention_stages.rs"]
 mod attention_stages;
 use attention_stages::{STALL_CYCLES, polling_mode, print_stages, recorded_epoch};
+
+#[path = "support/batch.rs"]
+mod batch;
+use batch::{TOKEN_COUNTS, batch_cases};
 
 #[path = "support/matmul.rs"]
 mod matmul;
@@ -390,7 +399,7 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments
         .next()
-        .expect("usage: decode <decode-rs> [n_shires] [matmul]");
+        .expect("usage: decode <decode-rs> [n_shires] [matmul | batch [tokens]]");
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
     let dev = open_device()?;
@@ -415,7 +424,19 @@ fn main() -> Result<()> {
             matmul_cases(&bench, &mut outcomes, cfg!(not(feature = "emu")))?;
             return summary(&outcomes);
         }
-        Some(other) => panic!("unknown group of cases {other:?}: only matmul may be selected"),
+        Some("batch") => {
+            let mut outcomes = Vec::new();
+            let models = cfg!(not(feature = "emu"));
+            match arguments.next() {
+                Some(text) => {
+                    let tokens = text.parse().expect("tokens must be a u32");
+                    batch_cases(&bench, &mut outcomes, &[tokens], models)?;
+                }
+                None => batch_cases(&bench, &mut outcomes, &TOKEN_COUNTS, models)?,
+            }
+            return summary(&outcomes);
+        }
+        Some(other) => panic!("unknown group of cases {other:?}: matmul or batch may be selected"),
     }
 
     let mut outcomes = vec![convert_probe(&bench)?];
@@ -1210,6 +1231,7 @@ fn main() -> Result<()> {
     sparse_attention_cases(&bench, &mut outcomes)?;
 
     matmul_cases(&bench, &mut outcomes, true)?;
+    batch_cases(&bench, &mut outcomes, &TOKEN_COUNTS, true)?;
 
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);

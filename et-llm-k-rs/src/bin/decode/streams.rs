@@ -17,17 +17,19 @@ use crate::elementwise::{LineShare, reciprocal_root, scale, sigmoid_line};
 use crate::isa::{LineBuffer, broadcast_load_ps};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
-    whole_lines,
+    line_strides, whole_lines,
 };
 
-/// `DECODE_OPERATOR_STREAM_NORM`: stream `s` is evaluated by the Minions of
-/// shire `s % n_shires`, which divide its lines as in the cooperative
+/// `DECODE_OPERATOR_STREAM_NORM`: stream `s`, counted over the streams of all
+/// the tokens, is evaluated by the Minions of shire `s % n_shires`, which divide its lines as in the cooperative
 /// normalisation of one vector (`et_llm::abi::StreamNormArgs`). A shire that
 /// holds several streams evaluates them in ascending order.
 pub fn stream_norm(args: &StreamNormArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length)
         && args.n_streams != 0
         && args.n_shires != 0
+        && args.tokens != 0
+        && line_strides(&[args.addend_stride_bytes, args.logits_stride_bytes])
         && line_aligned(args.residual)
         && line_aligned(args.weight)
         && line_aligned(args.output)
@@ -40,7 +42,8 @@ pub fn stream_norm(args: &StreamNormArgs, worker: Worker) -> i64 {
         return STATUS_BAD_ARGUMENTS;
     }
     let mut line_buffer = LineBuffer::new();
-    for stream in (worker.shire as usize..args.n_streams as usize).step_by(args.n_shires as usize) {
+    let streams = args.tokens as usize * args.n_streams as usize;
+    for stream in (worker.shire as usize..streams).step_by(args.n_shires as usize) {
         // The workspace holds the partial sums of one stream: none may be
         // replaced until every Minion of the shire has read those of the
         // preceding stream.
@@ -50,7 +53,7 @@ pub fn stream_norm(args: &StreamNormArgs, worker: Worker) -> i64 {
             return STATUS_BARRIER_TIMEOUT;
         }
         // SAFETY: the launcher validated the buffers for `n_streams` streams
-        // and the workspace for `n_shires` shires, all disjoint; every Minion
+        // of every token and the workspace for `n_shires` shires, all disjoint; every Minion
         // of this shire evaluates the same streams in the same order, no
         // other shire accesses them, and the barrier above separates the uses
         // of the workspace.
@@ -61,7 +64,8 @@ pub fn stream_norm(args: &StreamNormArgs, worker: Worker) -> i64 {
     0
 }
 
-/// The share of Minion `worker.minion` in the evaluation of stream `stream`.
+/// The share of Minion `worker.minion` in the evaluation of stream `stream`
+/// of those of all the tokens.
 /// Returns `false` if the shire-local barrier timed out.
 ///
 /// The Minion updates its lines of the stream, writes them back, and sums
@@ -87,13 +91,18 @@ unsafe fn update_and_normalise(
     line_buffer: &mut LineBuffer,
 ) -> bool {
     let shire_minions = MINIONS_PER_SHIRE as usize;
-    let offset = stream * args.length as usize * 4;
-    let (residual, weight, output, addend) = (
-        args.residual as usize + offset,
-        args.weight as usize + offset,
-        args.output as usize + offset,
-        args.addend as usize,
+    let stream_bytes = args.length as usize * 4;
+    let (token, token_stream) = (
+        stream / args.n_streams as usize,
+        stream % args.n_streams as usize,
     );
+    let (residual, weight, output) = (
+        args.residual as usize + stream * stream_bytes,
+        args.weight as usize + token_stream * stream_bytes,
+        args.output as usize + stream * stream_bytes,
+    );
+    let adds = args.addend != 0;
+    let addend = args.addend as usize + token * args.addend_stride_bytes as usize;
     let share = LineShare {
         first: worker.minion as usize,
         step: shire_minions,
@@ -106,9 +115,11 @@ unsafe fn update_and_normalise(
     // PS instructions uses no floating point.
     unsafe {
         share.maintain(residual, cache_invalidate);
-        if addend != 0 {
+        if adds {
             share.maintain(addend, cache_invalidate);
-            let logit = args.addend_logits as usize + 4 * stream;
+            let logit = args.addend_logits as usize
+                + token * args.logits_stride_bytes as usize
+                + 4 * token_stream;
             cache_invalidate(logit & !(LINE - 1), LINE);
             broadcast_load_ps::<0>(logit);
             broadcast_ps_bits(args.addend_scale_bits, 2);
@@ -123,7 +134,7 @@ unsafe fn update_and_normalise(
             let address = residual + line * LINE;
             load_ps(2, address);
             load_ps(3, address + HIGH_HALF);
-            if addend != 0 {
+            if adds {
                 load_ps(10, addend + line * LINE);
                 load_ps(11, addend + line * LINE + HIGH_HALF);
                 fmadd_ps::<2, 10, 14, 2>();
@@ -151,27 +162,33 @@ unsafe fn update_and_normalise(
         share.maintain(weight, cache_invalidate);
         scale(residual, weight, output, share);
         share.maintain(output, cache_writeback);
-        if addend != 0 {
+        if adds {
             share.maintain(residual, cache_writeback);
         }
     }
     true
 }
 
-/// `DECODE_OPERATOR_SCALED_SILU`: one output line at a time, dealt to the
-/// workers in turn.
+/// `DECODE_OPERATOR_SCALED_SILU`: one output line at a time over all the
+/// tokens, dealt to the workers in turn.
 ///
 /// Registers: f0, f1 the scaled input; f4, f5, f8, f9 as [`sigmoid_line`];
 /// f6 the scale.
 pub fn scaled_silu(args: &ScaledSiluArgs, worker: Worker) -> i64 {
-    let valid = whole_lines(args.length) && line_aligned(args.input) && line_aligned(args.output);
+    let valid = whole_lines(args.length)
+        && args.tokens != 0
+        && line_aligned(args.input)
+        && line_aligned(args.output)
+        && line_strides(&[args.input_stride_bytes, args.output_stride_bytes]);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
-    for line in worker.items(args.length as usize / 16) {
-        let input = args.input as usize + line * LINE;
-        let output = args.output as usize + line * LINE;
-        // SAFETY: the launcher validated the buffers for `length` elements,
+    let lines = args.length as usize / 16;
+    for item in worker.items(args.tokens as usize * lines) {
+        let (token, line) = (item / lines, item % lines);
+        let input = args.input as usize + token * args.input_stride_bytes as usize + line * LINE;
+        let output = args.output as usize + token * args.output_stride_bytes as usize + line * LINE;
+        // SAFETY: the launcher validated the buffers for every token,
         // the output being the input or disjoint from it; no other worker
         // accesses either line.
         unsafe {
@@ -192,14 +209,15 @@ pub fn scaled_silu(args: &ScaledSiluArgs, worker: Worker) -> i64 {
     0
 }
 
-/// `DECODE_OPERATOR_STREAM_SUM`: one output line at a time, dealt to the
-/// workers in turn.
+/// `DECODE_OPERATOR_STREAM_SUM`: one output line at a time over all the
+/// tokens, dealt to the workers in turn.
 ///
 /// Registers: f0, f1 gates; f2, f3 stream; f4, f5, f8, f9 as
 /// [`sigmoid_line`]; f6 the scale; f10, f11 the sum.
 pub fn stream_sum(args: &StreamSumArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length)
         && args.n_streams != 0
+        && args.tokens != 0
         && line_aligned(args.streams)
         && line_aligned(args.gates)
         && line_aligned(args.output);
@@ -207,15 +225,18 @@ pub fn stream_sum(args: &StreamSumArgs, worker: Worker) -> i64 {
         return STATUS_BAD_ARGUMENTS;
     }
     let stream_bytes = args.length as usize * 4;
-    for line in worker.items(args.length as usize / 16) {
-        let output = args.output as usize + line * LINE;
+    let lines = args.length as usize / 16;
+    let n_streams = args.n_streams as usize;
+    for item in worker.items(args.tokens as usize * lines) {
+        let (token, line) = (item / lines, item % lines);
+        let output = args.output as usize + item * LINE;
         // SAFETY: the launcher validated the inputs for `n_streams` streams
-        // and the output for one, disjoint from them; the output line belongs
+        // of every token and the output for one, disjoint from them; the output line belongs
         // to this worker alone.
         unsafe {
             broadcast_ps_bits(0, 10);
             broadcast_ps_bits(0, 11);
-            for stream in 0..args.n_streams as usize {
+            for stream in token * n_streams..(token + 1) * n_streams {
                 let offset = stream * stream_bytes + line * LINE;
                 let values = args.streams as usize + offset;
                 let gates = args.gates as usize + offset;

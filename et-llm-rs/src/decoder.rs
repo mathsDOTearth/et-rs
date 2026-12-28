@@ -163,8 +163,8 @@ use crate::abi::{
     DECODE_BLOCK, MATMUL_MAX_TOKENS, PROGRAM_MAX_PHASES, ROUTING_BYTES, ROUTING_SCALES_OFFSET,
 };
 use crate::decode::{
-    BlockSelectBuffers, ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DecodeOperator,
-    DecodeProgram, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers,
+    BatchOperator, BlockSelectBuffers, ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher,
+    DecodeOperator, DecodeProgram, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation,
     GateNorm, HeadShape, IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape,
     NgramConvolution, NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal,
     PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
@@ -1301,8 +1301,9 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`NgramInjection`] likewise to [`NgramActivations::embedding`].
     ///
     /// The result is that of as many calls of [`step`](Self::step), up to the
-    /// rounding of the products, which sum their terms in another order. One
-    /// token is evaluated by [`step`](Self::step) itself.
+    /// rounding of the products and of the RMS normalisations, which sum their
+    /// terms in another order. One token is evaluated by [`step`](Self::step)
+    /// itself.
     ///
     /// With [`DecodeSchedule::Program`] the batch is one program or, where it
     /// has more than [`PROGRAM_MAX_PHASES`] phases, several. Their phases are
@@ -1403,22 +1404,48 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     }
 }
 
-/// The output of the latest part of a layer for token `token` of a batch, with
-/// the logits of its weights, as the next normalisation of the streams adds
-/// it.
-fn pending_addend(
-    shape: &StreamShape,
-    buffers: &StreamActivations,
-    embedding_length: u32,
-    token: u32,
-) -> Result<StreamAddend> {
-    let bottleneck = TokenVectors::packed(buffers.bottleneck.addr(), shape.down_rows())?;
-    let vectors = TokenVectors::packed(buffers.part_output.addr(), embedding_length)?;
-    Ok(StreamAddend {
-        vector: vectors.from_token(token).address,
-        logits: bottleneck.from_token(token).address + u64::from(shape.rank) * 4,
-        scale: shape.mean_scale(),
-    })
+/// The normalisation by `weight` of the streams `residual` of the tokens of a
+/// batch to `output`, both of consecutive vectors of all the streams and
+/// beginning with token `first`. The output of the latest part of a layer, if
+/// the normalisation `follows` one, is first added with the logits of its
+/// weights.
+#[derive(Clone, Copy)]
+struct StreamRead {
+    residual: TokenVectors,
+    weight: u64,
+    output: TokenVectors,
+    follows: bool,
+    first: u32,
+}
+
+impl StreamRead {
+    fn operator(self, shape: &DecoderShape, buffers: &StreamActivations) -> Result<BatchOperator> {
+        let streams = shape
+            .streams
+            .as_ref()
+            .ok_or_else(|| limit("residual streams in a model without their shape".to_owned()))?;
+        let length = shape.embedding_length;
+        let bottleneck = TokenVectors::packed(buffers.bottleneck.addr(), streams.down_rows())?;
+        let vectors = TokenVectors::packed(buffers.part_output.addr(), length)?;
+        let logits = bottleneck.offset(u64::from(streams.rank) * 4);
+        Ok(BatchOperator::StreamNorm {
+            buffers: StreamNormBuffers {
+                residual: self.residual.from_token(self.first).address,
+                weight: self.weight,
+                output: self.output.from_token(self.first).address,
+                addend: self.follows.then(|| StreamAddend {
+                    vector: vectors.from_token(self.first).address,
+                    logits: logits.from_token(self.first).address,
+                    scale: streams.mean_scale(),
+                }),
+            },
+            addend_stride_bytes: vectors.stride_bytes,
+            logits_stride_bytes: logits.stride_bytes,
+            length,
+            n_streams: streams.count,
+            epsilon: shape.rms_norm_epsilon,
+        })
+    }
 }
 
 /// Issues the product of the `(rows, cols)` matrix `weights` with the vector
@@ -1525,7 +1552,6 @@ impl OperatorIssuer<'_> {
     ) -> Result<()> {
         let shape = self.shape;
         let length = shape.embedding_length;
-        let epsilon = shape.rms_norm_epsilon;
         let first = tokens.start;
         let count = tokens.end - first;
         let residual_length = shape.residual_length();
@@ -1533,14 +1559,15 @@ impl OperatorIssuer<'_> {
         let output = self.normalised()?;
         let mixer = match input {
             ResidualInput::Norm(weight) => {
-                return queue.rms_norm(
-                    residual.from_token(first).address,
-                    *weight,
-                    output.from_token(first).address,
+                let normalisation = BatchOperator::RmsNorm {
+                    input: residual.from_token(first),
+                    weight: *weight,
+                    output: output.from_token(first),
                     length,
-                    count,
-                    epsilon,
-                );
+                    vectors: 1,
+                    epsilon: shape.rms_norm_epsilon,
+                };
+                return queue.batch(&normalisation, count);
             }
             ResidualInput::Streams(mixer) => mixer,
         };
@@ -1554,21 +1581,14 @@ impl OperatorIssuer<'_> {
         let gates = TokenVectors::packed(buffers.gates.addr(), residual_length)?;
         let scale = streams.mean_scale();
 
-        for token in tokens.clone() {
-            queue.stream_norm(
-                &StreamNormBuffers {
-                    residual: residual.from_token(token).address,
-                    weight: mixer.norm,
-                    output: normalised.from_token(token).address,
-                    addend: follows
-                        .then(|| pending_addend(streams, buffers, length, token))
-                        .transpose()?,
-                },
-                length,
-                streams.count,
-                epsilon,
-            )?;
-        }
+        let read = StreamRead {
+            residual,
+            weight: mixer.norm,
+            output: normalised,
+            follows,
+            first,
+        };
+        queue.batch(&read.operator(shape, buffers)?, count)?;
         let down_rows = if adds {
             streams.down_rows()
         } else {
@@ -1583,10 +1603,13 @@ impl OperatorIssuer<'_> {
             (down_rows, residual_length),
             count,
         )?;
-        for token in tokens.clone() {
-            let vector = bottleneck.from_token(token).address;
-            queue.scaled_silu(vector, vector, streams.rank, scale)?;
-        }
+        let activation = BatchOperator::ScaledSilu {
+            input: bottleneck.from_token(first),
+            output: bottleneck.from_token(first),
+            length: streams.rank,
+            scale,
+        };
+        queue.batch(&activation, count)?;
         issue_product(
             queue,
             mixer.up,
@@ -1596,17 +1619,15 @@ impl OperatorIssuer<'_> {
             (residual_length, streams.rank),
             count,
         )?;
-        for token in tokens {
-            queue.stream_sum(
-                normalised.from_token(token).address,
-                gates.from_token(token).address,
-                output.from_token(token).address,
-                length,
-                streams.count,
-                scale,
-            )?;
-        }
-        Ok(())
+        let sum = BatchOperator::StreamSum {
+            streams: normalised.from_token(first).address,
+            gates: gates.from_token(first).address,
+            output: output.from_token(first).address,
+            length,
+            n_streams: streams.count,
+            scale,
+        };
+        queue.batch(&sum, count)
     }
 
     /// Issues the operators of `injection` to `queue`, for `tokens` tokens from
@@ -1642,21 +1663,14 @@ impl OperatorIssuer<'_> {
             TokenVectors::packed(ngram_buffers.projections.addr(), residual_length + length)?;
         let convolution = ngram.convolution();
 
-        for token in 0..tokens {
-            queue.stream_norm(
-                &StreamNormBuffers {
-                    residual: residual.from_token(token).address,
-                    weight: injection.query_norm,
-                    output: queries.from_token(token).address,
-                    addend: follows
-                        .then(|| pending_addend(streams, buffers, length, token))
-                        .transpose()?,
-                },
-                length,
-                streams.count,
-                epsilon,
-            )?;
-        }
+        let read = StreamRead {
+            residual,
+            weight: injection.query_norm,
+            output: queries,
+            follows,
+            first: 0,
+        };
+        queue.batch(&read.operator(shape, buffers)?, tokens)?;
         issue_projections(
             queue,
             &[(injection.key, residual_length), (injection.value, length)],
@@ -1855,15 +1869,19 @@ impl OperatorIssuer<'_> {
             (shape.router_rows(), embedding_length),
             tokens,
         )?;
+        let route = BatchOperator::Route {
+            shape: shape.router(),
+            logits,
+            routing: routing.address,
+        };
+        queue.batch(&route, tokens)?;
         for token in 0..tokens {
-            let routing = routing.from_token(token).address;
-            queue.route(&shape.router(), logits.from_token(token).address, routing)?;
             queue.routed_matvec(
                 &shape.gate_up_array(layer.gate_up, embedding_length),
                 shape.used,
                 RoutedCombination::Concatenate,
                 &RoutedMatvecBuffers {
-                    routing,
+                    routing: routing.from_token(token).address,
                     input: normalised.from_token(token).address,
                     addend: None,
                     output: gate_up.from_token(token).address,
@@ -1884,24 +1902,23 @@ impl OperatorIssuer<'_> {
         // Vectors of one length form one operator.
         let one_length = shape.shared_length == Some(expert_length);
         let vectors = shape.used + u32::from(one_length);
-        for token in 0..tokens {
-            let scales = scales.from_token(token).address;
-            queue.scaled_swiglu(
-                gate_up.from_token(token).address,
-                gated.from_token(token).address,
-                scales,
-                expert_length,
-                vectors,
-            )?;
-            if let Some(length) = shape.shared_length.filter(|_| !one_length) {
-                queue.scaled_swiglu(
-                    shared_gate_up.from_token(token).address,
-                    shared_gated.from_token(token).address,
-                    scales + u64::from(shape.used) * 4,
-                    length,
-                    1,
-                )?;
-            }
+        let activation = BatchOperator::ScaledSwiglu {
+            gate_up,
+            output: gated,
+            scales,
+            length: expert_length,
+            vectors,
+        };
+        queue.batch(&activation, tokens)?;
+        if let Some(length) = shape.shared_length.filter(|_| !one_length) {
+            let activation = BatchOperator::ScaledSwiglu {
+                gate_up: shared_gate_up,
+                output: shared_gated,
+                scales: scales.offset(u64::from(shape.used) * 4),
+                length,
+                vectors: 1,
+            };
+            queue.batch(&activation, tokens)?;
         }
         if let Some((expert, length)) = shared {
             issue_product(
@@ -1965,42 +1982,37 @@ impl OperatorIssuer<'_> {
             qkv,
             tokens,
         )?;
-        for token in 0..tokens {
-            let qkv = qkv.from_token(token).address;
-            if let Some(query_norm) = layer.query_norm {
-                queue.rms_norm(
-                    qkv,
-                    query_norm,
-                    qkv,
-                    heads.head_dim,
-                    heads.query_heads,
-                    shape.rms_norm_epsilon,
-                )?;
+        let keys = qkv.offset(heads.query_elements() * 4);
+        for (weight, projections, vectors) in [
+            (layer.query_norm, qkv, heads.query_heads),
+            (layer.key_norm, keys, heads.kv_heads),
+        ] {
+            if let Some(weight) = weight {
+                let normalisation = BatchOperator::RmsNorm {
+                    input: projections,
+                    weight,
+                    output: projections,
+                    length: heads.head_dim,
+                    vectors,
+                    epsilon: shape.rms_norm_epsilon,
+                };
+                queue.batch(&normalisation, tokens)?;
             }
-            if let Some(key_norm) = layer.key_norm {
-                let keys = qkv + heads.query_elements() * 4;
-                queue.rms_norm(
-                    keys,
-                    key_norm,
-                    keys,
-                    heads.head_dim,
-                    heads.kv_heads,
-                    shape.rms_norm_epsilon,
-                )?;
-            }
-            queue.rope_append(
-                heads,
-                shape.rope_style,
-                shape.rotated_dimensions,
-                &RopeAppendBuffers {
-                    qkv,
-                    rope_table: self.weights.rope_table,
-                    key_cache: layer.key_cache,
-                    value_cache: layer.value_cache,
-                },
-                position + token,
-            )?;
         }
+        let append = BatchOperator::RopeAppend {
+            shape: *heads,
+            style: shape.rope_style,
+            rotated_dimensions: shape.rotated_dimensions,
+            buffers: RopeAppendBuffers {
+                qkv: qkv.address,
+                rope_table: self.weights.rope_table,
+                key_cache: layer.key_cache,
+                value_cache: layer.value_cache,
+            },
+            qkv_stride_bytes: qkv.stride_bytes,
+            position,
+        };
+        queue.batch(&append, tokens)?;
         let index_keys = match &layer.indexer {
             Some(indexer) => Some(self.issue_index_projections(queue, indexer, tokens)?),
             None => None,
@@ -2009,8 +2021,6 @@ impl OperatorIssuer<'_> {
         // attention reads those up to its own position.
         for token in 0..tokens {
             let position = position + token;
-            let qkv = qkv.from_token(token).address;
-            let mixed = mixed.from_token(token).address;
             let selection = match layer.indexer.as_ref().zip(index_keys) {
                 Some((indexer, keys)) => {
                     let key = keys.from_token(token).address;
@@ -2023,27 +2033,26 @@ impl OperatorIssuer<'_> {
                 position + 1,
                 shape.attention_scale,
                 &DecodeAttentionBuffers {
-                    query: qkv,
+                    query: qkv.from_token(token).address,
                     key_cache: layer.key_cache,
                     value_cache: layer.value_cache,
-                    output: mixed,
+                    output: mixed.from_token(token).address,
                     workspace: activations.workspace,
                     selection,
                 },
             )?;
-            if layer.output_gate.is_some() {
-                queue.gate(
-                    GateActivation::Sigmoid,
-                    None,
-                    &GateBuffers {
-                        value: mixed,
-                        gate: qkv + heads.qkv_elements() * 4,
-                        output: mixed,
-                    },
-                    heads.head_dim,
-                    heads.query_heads,
-                )?;
-            }
+        }
+        if layer.output_gate.is_some() {
+            let gate = BatchOperator::Gate {
+                activation: GateActivation::Sigmoid,
+                norm: None,
+                value: mixed,
+                gate: qkv.offset(heads.qkv_elements() * 4),
+                output: mixed,
+                length: heads.head_dim,
+                vectors: heads.query_heads,
+            };
+            queue.batch(&gate, tokens)?;
         }
         Ok(())
     }
@@ -2157,58 +2166,69 @@ impl OperatorIssuer<'_> {
             (layer.beta, heads.value_heads),
         ];
         let rows = TokenVectors::packed(layer.ring, convolution.stride)?;
+        let mut runs = Vec::new();
         let mut token = 0;
         while token < tokens {
             let row = (position + token) % convolution.ring_rows;
             let count = (convolution.ring_rows - row).min(tokens - token);
+            runs.push((token, rows.from_token(row), count));
+            token += count;
+        }
+        for &(token, rows, count) in &runs {
             issue_projections(
                 queue,
                 &matrices,
                 normalised.from_token(token),
                 self.shape.embedding_length,
                 None,
-                rows.from_token(row),
+                rows,
                 count,
             )?;
-            token += count;
         }
-        for token in 0..tokens {
-            let position = position + token;
-            let qkv = qkv.from_token(token).address;
-            let mixed = mixed.from_token(token).address;
-            let row = layer.ring + convolution.row_offset(position);
-            let gate = row + heads.qkv_elements() * 4;
-            let alpha = gate + heads.output_elements() * 4;
-            let beta = alpha + u64::from(heads.value_heads) * 4;
-            queue.short_convolution(&convolution, layer.ring, layer.convolution, qkv, position)?;
-            queue.delta_rule(
-                heads,
-                shape.epsilon,
-                &DeltaRuleBuffers {
-                    qkv,
-                    alpha,
-                    beta,
+        let short_convolution = BatchOperator::ShortConvolution {
+            shape: convolution,
+            projections: layer.ring,
+            weights: layer.convolution,
+            output: qkv.address,
+            position,
+        };
+        queue.batch(&short_convolution, tokens)?;
+        // The gates of the output, the decays and the update rates are read
+        // from the ring, by the runs in which the projections are written.
+        for (token, rows, count) in runs {
+            let gate = rows.offset(heads.qkv_elements() * 4);
+            let alpha = gate.offset(heads.output_elements() * 4);
+            let beta = alpha.offset(u64::from(heads.value_heads) * 4);
+            let mixed = mixed.from_token(token);
+            let delta_rule = BatchOperator::DeltaRule {
+                shape: *heads,
+                epsilon: shape.epsilon,
+                buffers: DeltaRuleBuffers {
+                    qkv: qkv.from_token(token).address,
+                    alpha: alpha.address,
+                    beta: beta.address,
                     decay_rate: layer.decay_rate,
                     decay_offset: layer.decay_offset,
                     state: layer.state,
-                    output: mixed,
+                    output: mixed.address,
                 },
-                position,
-            )?;
-            queue.gate(
-                shape.gate_activation,
-                Some(GateNorm {
+                gate_stride_bytes: rows.stride_bytes,
+                position: position + token,
+            };
+            queue.batch(&delta_rule, count)?;
+            let output_gate = BatchOperator::Gate {
+                activation: shape.gate_activation,
+                norm: Some(GateNorm {
                     weight: layer.output_norm,
                     epsilon: self.shape.rms_norm_epsilon,
                 }),
-                &GateBuffers {
-                    value: mixed,
-                    gate,
-                    output: mixed,
-                },
-                heads.head_length,
-                heads.value_heads,
-            )?;
+                value: mixed,
+                gate,
+                output: mixed,
+                length: heads.head_length,
+                vectors: heads.value_heads,
+            };
+            queue.batch(&output_gate, count)?;
         }
         Ok(())
     }
@@ -2296,8 +2316,7 @@ mod tests {
     use crate::abi::rms_norm_workspace_bytes;
     use crate::decode::{
         KvCacheFormat, MatrixFormat, block_scores_args, block_select_args, index_append_args,
-        matmul_args, ngram_gate_args, ngram_inject_args, scaled_silu_args, stream_norm_args,
-        stream_sum_args,
+        matmul_args, ngram_gate_args, ngram_inject_args,
     };
     use et_soc1::Error;
     use et_soc1::transport::{DramInfo, PoppedResponse};
@@ -2808,8 +2827,8 @@ mod tests {
         output: u64,
     }
 
-    /// A queue that records the operators, and checks the arguments of those
-    /// on residual streams with their builders.
+    /// A queue that records the operators, and checks the arguments of most of
+    /// them with their builders.
     #[derive(Default)]
     struct Recorder(Vec<Issued>);
 
@@ -2830,8 +2849,29 @@ mod tests {
     }
 
     impl OperatorQueue for Recorder {
-        fn rms_norm(&mut self, _: u64, _: u64, output: u64, _: u32, _: u32, _: f32) -> Result<()> {
-            self.push(DecodeOperator::RmsNorm, None, output)
+        fn batch(&mut self, operator: &BatchOperator, tokens: u32) -> Result<()> {
+            let workspace = DeviceRegion {
+                addr: 0x1_0000,
+                size: rms_norm_workspace_bytes(32),
+            };
+            operator.args(32, workspace, tokens)?;
+            let mut added = None;
+            let output = match operator {
+                BatchOperator::RmsNorm { output, .. }
+                | BatchOperator::ScaledSwiglu { output, .. }
+                | BatchOperator::ScaledSilu { output, .. }
+                | BatchOperator::Gate { output, .. } => output.address,
+                BatchOperator::RopeAppend { buffers, .. } => buffers.key_cache,
+                BatchOperator::Route { routing, .. } => *routing,
+                BatchOperator::StreamNorm { buffers, .. } => {
+                    added = buffers.addend.map(|addend| addend.vector);
+                    buffers.output
+                }
+                BatchOperator::StreamSum { output, .. }
+                | BatchOperator::ShortConvolution { output, .. } => *output,
+                BatchOperator::DeltaRule { buffers, .. } => buffers.output,
+            };
+            self.push(operator.operator(), added, output)
         }
         fn matvec(
             &mut self,
@@ -2859,16 +2899,6 @@ mod tests {
                 addend.map(|vectors| vectors.address),
                 output.address,
             )
-        }
-        fn rope_append(
-            &mut self,
-            _: &HeadShape,
-            _: RopeStyle,
-            _: u32,
-            buffers: &RopeAppendBuffers,
-            _: u32,
-        ) -> Result<()> {
-            self.push(DecodeOperator::RopeAppend, None, buffers.key_cache)
         }
         fn index_append(
             &mut self,
@@ -2911,9 +2941,6 @@ mod tests {
         fn swiglu(&mut self, _: u64, output: u64, _: u32, _: u32) -> Result<()> {
             self.push(DecodeOperator::Swiglu, None, output)
         }
-        fn route(&mut self, _: &RouterShape, _: u64, routing: u64) -> Result<()> {
-            self.push(DecodeOperator::Route, None, routing)
-        }
         fn routed_matvec(
             &mut self,
             _: &MatrixArray,
@@ -2922,37 +2949,6 @@ mod tests {
             buffers: &RoutedMatvecBuffers,
         ) -> Result<()> {
             self.push(DecodeOperator::RoutedMatvec, buffers.addend, buffers.output)
-        }
-        fn stream_norm(
-            &mut self,
-            buffers: &StreamNormBuffers,
-            length: u32,
-            n_streams: u32,
-            epsilon: f32,
-        ) -> Result<()> {
-            let workspace = DeviceRegion {
-                addr: 0x1_0000,
-                size: rms_norm_workspace_bytes(32),
-            };
-            stream_norm_args(32, buffers, workspace, length, n_streams, epsilon)?;
-            let addend = buffers.addend.map(|addend| addend.vector);
-            self.push(DecodeOperator::StreamNorm, addend, buffers.output)
-        }
-        fn scaled_silu(&mut self, input: u64, output: u64, length: u32, scale: f32) -> Result<()> {
-            scaled_silu_args(32, input, output, length, scale)?;
-            self.push(DecodeOperator::ScaledSilu, None, output)
-        }
-        fn stream_sum(
-            &mut self,
-            streams: u64,
-            gates: u64,
-            output: u64,
-            length: u32,
-            n_streams: u32,
-            scale: f32,
-        ) -> Result<()> {
-            stream_sum_args(32, streams, gates, output, length, n_streams, scale)?;
-            self.push(DecodeOperator::StreamSum, None, output)
         }
         fn ngram_gate(
             &mut self,
@@ -2979,9 +2975,6 @@ mod tests {
             ngram_inject_args(32, buffers, length, n_streams, convolution, position)?;
             self.push(DecodeOperator::NgramInject, None, buffers.residual)
         }
-        fn scaled_swiglu(&mut self, _: u64, output: u64, _: u64, _: u32, _: u32) -> Result<()> {
-            self.push(DecodeOperator::ScaledSwiglu, None, output)
-        }
         fn attention(
             &mut self,
             _: &HeadShape,
@@ -2993,35 +2986,6 @@ mod tests {
             // most one.
             let selection = buffers.selection.map(|selection| selection.masks);
             self.push(DecodeOperator::Attention, selection, buffers.output)
-        }
-        fn short_convolution(
-            &mut self,
-            _: &ConvolutionShape,
-            _: u64,
-            _: u64,
-            output: u64,
-            _: u32,
-        ) -> Result<()> {
-            self.push(DecodeOperator::ShortConvolution, None, output)
-        }
-        fn delta_rule(
-            &mut self,
-            _: &DeltaRuleShape,
-            _: f32,
-            buffers: &DeltaRuleBuffers,
-            _: u32,
-        ) -> Result<()> {
-            self.push(DecodeOperator::DeltaRule, None, buffers.output)
-        }
-        fn gate(
-            &mut self,
-            _: GateActivation,
-            _: Option<GateNorm>,
-            buffers: &GateBuffers,
-            _: u32,
-            _: u32,
-        ) -> Result<()> {
-            self.push(DecodeOperator::Gate, None, buffers.output)
         }
     }
 
@@ -3058,8 +3022,8 @@ mod tests {
                 query_norm: None,
                 key_norm: None,
                 output: matrix,
-                key_cache: 0x1000,
-                value_cache: 0x1000,
+                key_cache: 0x10_0000_0000,
+                value_cache: 0x20_0000_0000,
                 indexer: shape.indexer.map(|_| INDEXER_LAYER),
             }),
             feed_forward_input: input,
@@ -3262,9 +3226,10 @@ mod tests {
         }
     }
 
-    /// A batch has the products of one token, each for all tokens except that
-    /// of the logits, and the other operators once per token, their outputs one
-    /// vector apart.
+    /// A batch has the operators of one token, each for all tokens except those
+    /// of the logits, apart from the attention, the products of the experts and
+    /// the injections, which are issued once per token, their outputs one vector
+    /// apart.
     #[test]
     fn a_batch_shares_its_products() {
         const TOKENS: usize = 3;
@@ -3342,21 +3307,24 @@ mod tests {
                 outputs(&batch_layers, DecodeOperator::Matmul).len(),
                 outputs(&single_layers, DecodeOperator::MatvecF16).len()
             );
-            for operator in [DecodeOperator::RmsNorm, DecodeOperator::Swiglu] {
+            for operator in [
+                DecodeOperator::RmsNorm,
+                DecodeOperator::RopeAppend,
+                DecodeOperator::Route,
+                DecodeOperator::Swiglu,
+                DecodeOperator::ScaledSwiglu,
+                DecodeOperator::StreamNorm,
+                DecodeOperator::ScaledSilu,
+                DecodeOperator::StreamSum,
+            ] {
                 assert_eq!(
                     outputs(&batch_layers, operator).len(),
                     outputs(&single_layers, operator).len()
                 );
             }
             for operator in [
-                DecodeOperator::RopeAppend,
                 DecodeOperator::Attention,
-                DecodeOperator::Route,
                 DecodeOperator::RoutedMatvec,
-                DecodeOperator::ScaledSwiglu,
-                DecodeOperator::StreamNorm,
-                DecodeOperator::ScaledSilu,
-                DecodeOperator::StreamSum,
                 DecodeOperator::NgramGate,
                 DecodeOperator::NgramInject,
             ] {
@@ -3452,7 +3420,20 @@ mod tests {
                 .map(|issued| (issued.operator, issued.output))
                 .collect();
             assert_eq!(issued, expected);
-            assert_eq!(others.len(), 3 * tokens as usize);
+            let mut expected = vec![(DecodeOperator::ShortConvolution, activations.qkv.addr())];
+            let mut token = 0;
+            for &(_, row) in &products {
+                let output =
+                    activations.mixed.addr() + token * delta_net.heads.output_elements() * 4;
+                expected.push((DecodeOperator::DeltaRule, output));
+                expected.push((DecodeOperator::Gate, output));
+                token += u64::from(delta_net.ring_rows) - row;
+            }
+            let issued: Vec<_> = others
+                .iter()
+                .map(|issued| (issued.operator, issued.output))
+                .collect();
+            assert_eq!(issued, expected);
         }
     }
 }

@@ -26,17 +26,29 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - `Decoder::step_batch`: the evaluation of several tokens of a prompt in one
   step, and `Decoder::with_batch_capacity`, which sizes the activations for it.
   The products of the model, except those of routed experts, are matrix-matrix
-  products over the batch, as is SwiGLU a single phase; the other operators run
-  once per token. The logits are those of the last token. Verified in the
-  emulator and on aifoundry3 through et-llama, where batches of 32 tokens
-  raise the prompt rate of Qwen2.5 0.5B from 100.5 to 379.0 tokens/s, of
-  Qwen3.5 0.8B from 76.2 to 287.0, and of Qwen 4 35B-A3B from 14.4 to 42.8.
+  products over the batch; SwiGLU and the operators of `BatchOperator` are each
+  one phase for all the tokens. Attention, the selection of its positions, the
+  products of routed experts and the injection of an n-gram embedding run once
+  per token. The logits are those of the last token. Verified in the emulator
+  through et-llama. On aifoundry3, before the operators of `BatchOperator` were
+  evaluated for a batch, batches of 32 tokens raised the prompt rate of
+  Qwen2.5 0.5B from 100.5 to 379.0 tokens/s, of Qwen3.5 0.8B from 76.2 to
+  287.0, and of Qwen 4 35B-A3B from 14.4 to 42.8.
+- `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
+  RMS normalisation, the rotation of a token's queries and keys with the
+  addition to the caches, the router, the scaled SwiGLU, the normalisation and
+  the gated sum of streams, the scaled SiLU, the short convolution, the delta
+  rule and the gate, each over a batch of 1 to 128 tokens in one phase. The
+  results equal those for the tokens one at a time, bit for bit, except those
+  of the cooperative RMS normalisation, which a batch does not use. The `decode`
+  example compares the two forms, and passes in the emulator.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.
 - The feature `emu`, with which the `decode` example runs in the software
   emulator of the SDK, and an argument that selects the matrix-matrix
-  products and SwiGLU over several vectors.
+  products and SwiGLU over several vectors (`matmul`) or the operators over a
+  batch of tokens (`batch`).
 
 ### Changed
 
@@ -47,6 +59,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `DecoderActivations::alloc`.
 - `swiglu_args` takes a number of vectors, and `SwigluArgs::vectors` replaces
   its reserved field. SwiGLU requires the `decode-rs` of this version.
+- The arguments of the operators of `BatchOperator` have the number of tokens
+  and the strides between their vectors: `RmsNormArgs`, `RopeAppendArgs`,
+  `RouteArgs`, `ScaledSwigluArgs`, `StreamNormArgs`, `StreamSumArgs`,
+  `ScaledSiluArgs`, `ShortConvolutionArgs`, `DeltaRuleArgs` and `GateArgs`. They
+  require the `decode-rs` of this version, which rejects a count of zero. The
+  functions that construct them are unchanged, and give those of one token.
 
 ## [0.12.0] - 2026-12-28
 

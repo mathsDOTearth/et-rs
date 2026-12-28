@@ -32,7 +32,7 @@ use crate::barrier::wait_shire;
 use crate::isa::{LineBuffer, broadcast_load_ps, copy_ps, reduce_lanes_ps};
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned,
-    whole_lines,
+    line_strides, whole_lines,
 };
 
 /// Bit pattern of f32 -0.5.
@@ -92,15 +92,18 @@ impl LineShare {
 /// `input`, a line written by one worker could be read by another that has
 /// not finished its sum, so worker 0 computes every line alone.
 ///
-/// Several vectors are dealt whole to the workers in turn; each worker
+/// Several vectors, of one token or of several, are dealt whole to the
+/// workers in turn; each worker
 /// reads all of a vector before it writes any of it, and no other worker
 /// reads it, so `output` may equal `input`.
 pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     let valid = whole_lines(args.length)
         && args.vectors != 0
+        && args.tokens != 0
         && line_aligned(args.input)
         && line_aligned(args.weight)
-        && line_aligned(args.output);
+        && line_aligned(args.output)
+        && line_strides(&[args.input_stride_bytes, args.output_stride_bytes]);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
@@ -113,9 +116,11 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
     );
     let mut line_buffer = LineBuffer::new();
 
-    if args.vectors > 1 {
-        let mut vectors = worker.items(args.vectors as usize).peekable();
-        if vectors.peek().is_none() {
+    let token_vectors = args.vectors as usize;
+    let vectors = args.tokens as usize * token_vectors;
+    if vectors > 1 {
+        let mut items = worker.items(vectors).peekable();
+        if items.peek().is_none() {
             return 0;
         }
         let share = LineShare {
@@ -124,24 +129,20 @@ pub fn rms_norm(args: &RmsNormArgs, worker: Worker) -> i64 {
             lines,
         };
         // SAFETY: the launcher validated the input and output for `vectors`
-        // vectors and the weight for one, with `output` equal to or
+        // vectors of every token and the weight for one, with `output` equal to or
         // disjoint from `input`; this worker alone reads and writes the
         // vectors dealt to it. The code between the PS instructions uses no
         // floating point.
         unsafe {
             cache_invalidate(weight, bytes);
-            for vector in vectors {
+            for item in items {
+                let (token, vector) = (item / token_vectors, item % token_vectors);
                 let offset = vector * bytes;
-                cache_invalidate(input + offset, bytes);
-                normalise(
-                    args,
-                    input + offset,
-                    weight,
-                    output + offset,
-                    share,
-                    &mut line_buffer,
-                );
-                cache_writeback(output + offset, bytes);
+                let input = input + token * args.input_stride_bytes as usize + offset;
+                let output = output + token * args.output_stride_bytes as usize + offset;
+                cache_invalidate(input, bytes);
+                normalise(args, input, weight, output, share, &mut line_buffer);
+                cache_writeback(output, bytes);
             }
         }
         return 0;
@@ -484,8 +485,8 @@ pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
 }
 
 /// `DECODE_OPERATOR_SCALED_SWIGLU`: one output line at a time over all the
-/// vectors, dealt to the workers in turn, each multiplied by the scale of its
-/// vector.
+/// vectors of all the tokens, dealt to the workers in turn, each multiplied by
+/// the scale of its vector.
 ///
 /// Registers: as [`gated_line`]; f6 the scale.
 pub fn scaled_swiglu(args: &ScaledSwigluArgs, worker: Worker) -> i64 {
@@ -494,19 +495,31 @@ pub fn scaled_swiglu(args: &ScaledSwigluArgs, worker: Worker) -> i64 {
         && line_aligned(args.gate_up)
         && line_aligned(args.output)
         && args.scales != 0
-        && args.scales.is_multiple_of(4);
+        && args.scales.is_multiple_of(4)
+        && args.tokens != 0
+        && line_strides(&[
+            args.gate_up_stride_bytes,
+            args.output_stride_bytes,
+            args.scales_stride_bytes,
+        ]);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
     let vector_bytes = args.length as usize * 4;
     let lines = args.length as usize / 16;
-    for item in worker.items(args.vectors as usize * lines) {
-        let (vector, line) = (item / lines, item % lines);
-        let gate = args.gate_up as usize + 2 * vector * vector_bytes + line * LINE;
-        let scale = args.scales as usize + 4 * vector;
-        let output = args.output as usize + item * LINE;
+    let token_lines = args.vectors as usize * lines;
+    for item in worker.items(args.tokens as usize * token_lines) {
+        let (token, token_line) = (item / token_lines, item % token_lines);
+        let (vector, line) = (token_line / lines, token_line % lines);
+        let gate = args.gate_up as usize
+            + token * args.gate_up_stride_bytes as usize
+            + 2 * vector * vector_bytes
+            + line * LINE;
+        let scale = args.scales as usize + token * args.scales_stride_bytes as usize + 4 * vector;
+        let output =
+            args.output as usize + token * args.output_stride_bytes as usize + token_line * LINE;
         // SAFETY: the launcher validated the buffers for `vectors` vectors
-        // and scales, the output being disjoint from both; the output line
+        // and scales of every token, the output being disjoint from both; the output line
         // belongs to this worker alone.
         unsafe {
             gated_line(gate, gate + vector_bytes);
@@ -551,8 +564,8 @@ unsafe fn gated_line(gate: usize, up: usize) {
 }
 
 /// `DECODE_OPERATOR_GATE`: one output line at a time without a
-/// normalisation, and one vector at a time with one, dealt to the workers in
-/// turn. Each worker reads all that it needs of a line or vector before it
+/// normalisation, and one vector at a time with one, over the vectors of all
+/// the tokens, dealt to the workers in turn. Each worker reads all that it needs of a line or vector before it
 /// writes any of it, and no other worker reads it, so `output` may equal
 /// `value` or `gate`.
 ///
@@ -565,43 +578,72 @@ pub fn gate(args: &GateArgs, worker: Worker) -> i64 {
         && line_aligned(args.value)
         && line_aligned(args.gate)
         && (args.weight == 0 || line_aligned(args.weight))
-        && line_aligned(args.output);
+        && line_aligned(args.output)
+        && args.tokens != 0
+        && line_strides(&[
+            args.value_stride_bytes,
+            args.gate_stride_bytes,
+            args.output_stride_bytes,
+        ]);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
     let lines = args.length as usize / 16;
+    let vectors = args.vectors as usize;
+    let tokens = args.tokens as usize;
     if args.weight == 0 {
-        for line in worker.items(args.vectors as usize * lines) {
+        let token_lines = vectors * lines;
+        for item in worker.items(tokens * token_lines) {
+            let line = GateLines::new(args, item / token_lines, item % token_lines * LINE);
             // SAFETY: the launcher validated the buffers for `vectors`
-            // vectors; the output line belongs to this worker alone.
-            unsafe { gate_lines(args, line * LINE, 1) };
+            // vectors of every token; the output line belongs to this worker
+            // alone.
+            unsafe { gate_lines(args, &line, 1) };
         }
         return 0;
     }
     let bytes = lines * LINE;
     let mut line_buffer = LineBuffer::new();
-    for vector in worker.items(args.vectors as usize) {
-        let offset = vector * bytes;
-        let value = args.value as usize + offset;
+    for item in worker.items(tokens * vectors) {
+        let vector = GateLines::new(args, item / vectors, item % vectors * bytes);
         // SAFETY: as above, for whole vectors and with the weight valid for
         // one. The code between the PS instructions uses no floating point.
         unsafe {
-            cache_invalidate(value, bytes);
-            sum_squares(value, lines);
+            cache_invalidate(vector.value, bytes);
+            sum_squares(vector.value, lines);
             reciprocal_root(
                 args.epsilon_bits,
                 args.inverse_length_bits,
                 &mut line_buffer,
             );
             copy_ps::<14, 5>();
-            gate_lines(args, offset, lines);
+            gate_lines(args, &vector, lines);
         }
     }
     0
 }
 
-/// Writes the `lines` output lines from byte `offset` of the vectors of
-/// `args`: the values, multiplied with a normalisation by the factor in f14
+/// Addresses of consecutive lines of the three buffers of a gate.
+struct GateLines {
+    value: usize,
+    gate: usize,
+    output: usize,
+}
+
+impl GateLines {
+    /// The lines from byte `offset` of the vectors of token `token`.
+    fn new(args: &GateArgs, token: usize, offset: usize) -> Self {
+        let address =
+            |base: u64, stride_bytes: u32| base as usize + token * stride_bytes as usize + offset;
+        Self {
+            value: address(args.value, args.value_stride_bytes),
+            gate: address(args.gate, args.gate_stride_bytes),
+            output: address(args.output, args.output_stride_bytes),
+        }
+    }
+}
+
+/// Writes the `lines` output lines from those of `first`: the values, multiplied with a normalisation by the factor in f14
 /// and the weight, times the activation of the gates.
 ///
 /// Registers: f0, f1 gate; f2, f3 value; f4, f5, f8, f9 as
@@ -612,13 +654,13 @@ pub fn gate(args: &GateArgs, worker: Worker) -> i64 {
 /// weight is given, and belong in the output to this hart alone; f0..f9 may
 /// hold no live value.
 #[inline(always)]
-unsafe fn gate_lines(args: &GateArgs, offset: usize, lines: usize) {
+unsafe fn gate_lines(args: &GateArgs, first: &GateLines, lines: usize) {
     let bytes = lines * LINE;
-    let (value, gate, output) = (
-        args.value as usize + offset,
-        args.gate as usize + offset,
-        args.output as usize + offset,
-    );
+    let &GateLines {
+        value,
+        gate,
+        output,
+    } = first;
     // SAFETY: per the caller. The code between the PS instructions uses no
     // floating point.
     unsafe {
