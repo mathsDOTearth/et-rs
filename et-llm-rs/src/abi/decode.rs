@@ -572,8 +572,9 @@ const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
 
 /// FLB counter of each shire at which the Minions of a cooperative
 /// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]), of a
-/// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]) or of a
-/// [`DECODE_OPERATOR_NGRAM_GATE`] ([`NgramGateArgs`]) meet. The last to arrive
+/// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]), of a
+/// [`DECODE_OPERATOR_NGRAM_GATE`] ([`NgramGateArgs`]) or of a
+/// [`DECODE_OPERATOR_BLOCK_SELECT`] ([`BlockSelectArgs`]) meet. The last to arrive
 /// sends one credit to FCC [`BARRIER_FCC_RELEASE`] of every Minion of its
 /// shire, and each waits for that credit. The credit cannot be confused
 /// with a release of the device-wide barrier: that release follows the

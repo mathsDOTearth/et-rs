@@ -1,9 +1,9 @@
 # Roadmap
 
 This document records the plan for the two groups of crates in this
-repository as of 2026-12-26: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
+repository as of 2026-12-28: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
-0.11.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
+0.12.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
 
 The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1. The models,
@@ -166,6 +166,8 @@ cycle).
 
 ### 0.12.0: Qwen 4 (milestone 7)
 
+Complete but for publication (2026-12-28).
+
 - [x] The residual stream of 4 branches: normalisation of each branch, a
       gating bottleneck of rank 256, their mean, and the weighted addition of
       the block output to each branch. Implemented with three operators and in
@@ -185,10 +187,17 @@ cycle).
       (2026-12-26), within 2048 tokens of context, where sparse attention
       reads every earlier token: logits within 2.2e-5 at the 24 positions
       compared, and 13.2 tokens/s. The 81 stream mixers take 22% of the phase cycles.
-- [ ] The block indexer of the sparse attention, and attention over the
-      selected positions. Implemented with three operators (the block keys and
-      the query, the scores, the selection), a selection in the arguments of
-      the attention, and in the decoder; to be verified on hardware.
+- [x] The block indexer of the sparse attention, and attention over the
+      selected positions: three operators (the block keys and the query, the
+      scores, the selection), a selection in the arguments of the attention,
+      and the decoder. Verified on hardware (2026-12-28). Launched alone, the
+      scores of 8192 blocks take 166 k cycles and the selection of 512 of them
+      231 k, about 40 k of each being the launch. Within the programs of a
+      prompt of 2328 tokens the three operators take 0.34 M cycles per token
+      (0.6%). With 4 blocks selected the logits of et-llama lie within 1.5e-5
+      of its host reference; with the 512 of the model, over that prompt, the
+      greedy choices agree and the logits differ by at most 1.25, which the
+      roadmap of et-llama-rs discusses.
 
 ### Afterwards: prompt processing (milestone 8)
 

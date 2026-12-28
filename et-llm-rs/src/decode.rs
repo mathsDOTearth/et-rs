@@ -3001,7 +3001,9 @@ pub struct DecodeAttentionBuffers {
     /// results of a split attention.
     pub workspace: DeviceRegion,
     /// The positions attended to, common to the heads; `None` for every
-    /// position. A selection holds the last position at least.
+    /// position. A selection holds one position at least. That of
+    /// [`DECODE_OPERATOR_BLOCK_SELECT`] need not hold the last, whose block
+    /// competes by its score once it is complete.
     pub selection: Option<PositionSelection>,
 }
 

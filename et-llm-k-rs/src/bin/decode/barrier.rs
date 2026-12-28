@@ -215,7 +215,8 @@ impl Barrier {
 
 /// Waits until every worker of shire `shire`, this worker's own, has
 /// reached this barrier: the shire-local barrier of a cooperative
-/// `DECODE_OPERATOR_RMS_NORM` and of `DECODE_OPERATOR_STREAM_NORM`
+/// `DECODE_OPERATOR_RMS_NORM`, of `DECODE_OPERATOR_STREAM_NORM`, of
+/// `DECODE_OPERATOR_NGRAM_GATE` and of `DECODE_OPERATOR_BLOCK_SELECT`
 /// (`et_llm::abi::RMS_NORM_FLB_SHIRE`). Returns `false` if the wait timed
 /// out, after which the launch must be abandoned.
 ///

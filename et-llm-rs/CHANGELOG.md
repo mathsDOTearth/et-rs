@@ -8,11 +8,27 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The operators of Qwen 4: the residual of several streams (hyper-connections),
-the injection of an n-gram embedding, and sparse attention. They require the
-`decode-rs` of this version, as does the attention, whose arguments have
-grown; those of the other existing operators, and the programs of models with
-one residual stream, are unchanged.
+## [0.12.0] - 2026-12-28
+
+Version 0.12.0, requiring the SDK crates at 0.7.0: the operators of Qwen 4,
+namely the residual of several streams (hyper-connections), the injection of
+an n-gram embedding, and sparse attention. They require the `decode-rs` of
+this version, as does the attention, whose arguments have grown; those of the
+other existing operators, and the programs of models with one residual stream,
+are unchanged. Source changes are required where a `DecoderShape`,
+`DecoderActivations`, `DecoderWeights`, `DecoderLayer`, `AttentionLayer` or
+`DecodeAttentionBuffers` is written.
+
+On aifoundry3 (32 shires) the `decode` example passes, and et-llama evaluates
+Qwen4-35B-A3B Q4_K_M in agreement with its host reference: with an f32
+key/value cache the logits differ by at most 2.2e-5 where attention reads
+every position, and by at most 1.5e-5 where it reads 4 selected blocks. Over a
+prompt of 2328 tokens, with the 512 blocks of the model, the 16 greedy choices
+compared agree, and the logits differ by at most 1.25; noise of the order of
+f32 rounding in the host reference alone causes differences of that size, by
+altering the choice between experts of nearly equal router logits. It
+generates 13.2 tokens/s after a short prompt and 12.5 after that of 2328
+tokens, with an f16 cache.
 
 ### Added
 
@@ -53,7 +69,8 @@ one residual stream, are unchanged.
   the positions of such masks.
 - `DecoderShape::indexer`, `AttentionLayer::indexer` (`IndexerLayer`) and
   `DecoderActivations::indexer` (`IndexerActivations`): decoders with sparse
-  attention.
+  attention. Such a decoder may return to an earlier position only if that is
+  the first of a block.
 - `decode` example: the operators above, matrix-vector products with the
   shapes of the stream mixers of Qwen 4, two of its mixers and the injection
   of its n-gram embedding as one program each, attention over selected
@@ -1135,7 +1152,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.11.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.12.0...HEAD
+[0.12.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.11.0...et-llm-v0.12.0
 [0.11.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.10.0...et-llm-v0.11.0
 [0.10.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...et-llm-v0.10.0
 [0.9.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.8.0...et-llm-v0.9.0

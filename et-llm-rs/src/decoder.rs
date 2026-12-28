@@ -952,8 +952,10 @@ impl DecoderActivations {
 /// The decoder holds no sequence state of its own: the caller supplies the
 /// position of each token and the addresses of the caches and recurrent
 /// states. Attention reads the cache positions `0 ..= position`; a model
-/// with Gated DeltaNet layers or an [`NgramInjection`] requires consecutive positions from zero (see
-/// the module documentation).
+/// with Gated DeltaNet layers or an [`NgramInjection`] requires consecutive
+/// positions from zero, and one with a block indexer may return only to the
+/// first position of a block (see the module documentation). Neither rule can
+/// be checked here, and a violation yields wrong logits without an error.
 pub struct Decoder<'a, Tr: Transport> {
     launcher: DecodeLauncher<'a, Tr>,
     shape: DecoderShape,
