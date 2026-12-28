@@ -31,6 +31,9 @@
 //! | `DECODE_OPERATOR_STREAM_SUM` | [`streams`] | all, one output line each in turn |
 //! | `DECODE_OPERATOR_NGRAM_GATE` | [`ngram`] | one shire per stream, one line in 32 each |
 //! | `DECODE_OPERATOR_NGRAM_INJECT` | [`ngram`] | all, one residual line each in turn |
+//! | `DECODE_OPERATOR_INDEX_APPEND` | [`indexer`] | all, one key line, key dimension or query line each in turn |
+//! | `DECODE_OPERATOR_BLOCK_SCORES` | [`indexer`] | all, one score line each in turn |
+//! | `DECODE_OPERATOR_BLOCK_SELECT` | [`indexer`] | all, one mask line each in turn |
 //!
 //! # Workers
 //!
@@ -62,6 +65,7 @@ mod attention;
 mod barrier;
 mod delta_net;
 mod elementwise;
+mod indexer;
 mod isa;
 mod kquant;
 mod linear;
@@ -79,18 +83,20 @@ use et_abi::{CACHE_LINE, DeviceArgs, MINIONS_PER_SHIRE};
 use et_kernel::cache::cache_invalidate;
 use et_kernel::{hart_id, kernel_entry, shire_id};
 use et_llm::abi::{
-    BarrierProbeArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE,
+    BarrierProbeArgs, BlockScoresArgs, BlockSelectArgs, ConvertF16Args, DECODE_OPERATOR_ATTENTION,
+    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_GATE, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
-    DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE,
-    DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM,
-    DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC,
-    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
-    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
-    DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs,
-    MatvecArgs, NgramGateArgs, NgramInjectArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs,
-    RouteArgs, RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs,
-    StreamNormArgs, StreamProbeArgs, StreamSumArgs, SwigluArgs,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
+    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
+    DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU,
+    DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE,
+    DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader,
+    DeltaRuleArgs, EvictArgs, GateArgs, IndexAppendArgs, MatvecArgs, NgramGateArgs,
+    NgramInjectArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatvecArgs,
+    ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamProbeArgs,
+    StreamSumArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -269,6 +275,15 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
         }
         DECODE_OPERATOR_NGRAM_INJECT => {
             ngram::ngram_inject(unsafe { NgramInjectArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_INDEX_APPEND => {
+            indexer::index_append(unsafe { IndexAppendArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_BLOCK_SCORES => {
+            indexer::block_scores(unsafe { BlockScoresArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_BLOCK_SELECT => {
+            indexer::block_select(unsafe { BlockSelectArgs::from_ptr(pointer) }, worker)
         }
         DECODE_OPERATOR_EVICT => evict(unsafe { EvictArgs::from_ptr(pointer) }, worker),
         _ => STATUS_UNKNOWN_OPERATOR,

@@ -29,7 +29,18 @@
 //! MATVEC       a -> x    (+ x)      output projection and residual
 //! ```
 //!
-//! and a Gated DeltaNet
+//! An attention with a block indexer ([`IndexerLayer`]) reads the blocks of
+//! positions that the indexer chooses, for which it issues before ATTENTION
+//!
+//! ```text
+//! MATVEC        h -> k_i, q_i     key and query of the indexer
+//! INDEX_APPEND  k_i, q_i -> keys, q_r  key of a completed block, and
+//!                                      rotated query
+//! BLOCK_SCORES  q_r, keys -> s    score of each complete block
+//! BLOCK_SELECT  s -> masks        blocks of the greatest scores
+//! ```
+//!
+//! A Gated DeltaNet is
 //!
 //! ```text
 //! MATVEC       h -> ring row        QKV, gate, alpha and beta rows, one
@@ -91,7 +102,8 @@
 //! must therefore be given the tokens of a sequence at consecutive positions
 //! from zero, each once; position zero begins a new sequence without a
 //! reset. A model of attentions alone may also return to an earlier position,
-//! which overwrites the caches from there.
+//! which overwrites the caches from there; with a block indexer that position
+//! must be the first of a block.
 //!
 //! [`Decoder::logits`] then applies the final normalisation and the output
 //! projection, leaving the logits in [`DecoderActivations::logits`].
@@ -138,11 +150,12 @@ use et_soc1::{Device, DeviceBuffer, DeviceRegion, Result};
 
 use crate::abi::{DECODE_BLOCK, ROUTING_BYTES, ROUTING_SCALES_OFFSET};
 use crate::decode::{
-    ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram,
-    DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers, GateNorm,
-    HeadShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution, NgramGateBuffers,
-    NgramInjectBuffers, OperatorQueue, PhaseTotal, RopeAppendBuffers, RopeStyle, RoutedCombination,
-    RoutedMatvecBuffers, RouterShape, StreamAddend, StreamNormBuffers, check_whole_lines, limit,
+    BlockSelectBuffers, ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DecodeOperator,
+    DecodeProgram, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation, GateBuffers,
+    GateNorm, HeadShape, IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape,
+    NgramConvolution, NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal,
+    PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
+    RouterShape, StreamAddend, StreamNormBuffers, check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -395,6 +408,10 @@ pub struct DecoderShape {
     pub rms_norm_epsilon: f32,
     /// Scale of the attention scores, conventionally `1 / sqrt(head_dim)`.
     pub attention_scale: f32,
+    /// The block indexers of the attentions, whose context is that of
+    /// [`heads`](Self::heads); `None` when every attention reads all
+    /// positions.
+    pub indexer: Option<IndexerShape>,
     /// The Gated DeltaNet layers; `None` when the model has none.
     pub delta_net: Option<DeltaNetShape>,
     /// The mixtures of experts; `None` when the model has none.
@@ -431,7 +448,8 @@ impl DecoderShape {
     /// # Errors
     /// [`et_soc1::Error::Limit`] when `heads` is invalid, a length is not a
     /// nonzero multiple of [`DECODE_BLOCK`], a projection length exceeds
-    /// `u32`, or [`ngram`](Self::ngram) is given without
+    /// `u32`, the context of [`indexer`](Self::indexer) is not that of
+    /// `heads`, or [`ngram`](Self::ngram) is given without
     /// [`streams`](Self::streams).
     pub fn validate(&self) -> Result<()> {
         self.heads.validate()?;
@@ -446,6 +464,24 @@ impl DecoderShape {
             return Err(limit(
                 "the QKV or gate/up projection length exceeds u32".to_owned(),
             ));
+        }
+        if let Some(indexer) = &self.indexer {
+            indexer.validate()?;
+            if indexer.context != self.heads.context {
+                return Err(limit(format!(
+                    "the context of the block indexer ({}) must be that of the attentions ({})",
+                    indexer.context, self.heads.context
+                )));
+            }
+            if indexer
+                .query_elements()
+                .checked_add(indexer.key_length)
+                .is_none()
+            {
+                return Err(limit(
+                    "the projections of the block indexer exceed u32".to_owned(),
+                ));
+            }
         }
         if let Some(delta_net) = &self.delta_net {
             delta_net.validate()?;
@@ -475,6 +511,29 @@ impl DecoderShape {
         }
         Ok(())
     }
+}
+
+/// Device addresses of the weights and the state of the block indexer of an
+/// attention. The projections have `embedding_length` columns; when they have
+/// one format and `query` begins where the packed rows of `key` end, the two
+/// form one product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerLayer {
+    /// Packed projection of the key of a token: `key_length` rows.
+    pub key: DeviceMatrix,
+    /// Packed projection of the query: [`IndexerShape::query_elements`]
+    /// rows.
+    pub query: DeviceMatrix,
+    /// Weight of the RMS normalisation of the block keys, `key_length` f32.
+    pub key_norm: u64,
+    /// Weight of the RMS normalisation of each query head, `key_length` f32.
+    pub query_norm: u64,
+    /// Keys of the tokens of the incomplete block,
+    /// [`IndexerShape::open_key_bytes`] bytes, evicted once before their
+    /// first use, as the block keys.
+    pub open_keys: u64,
+    /// Block keys, [`IndexerShape::block_key_bytes`] bytes.
+    pub block_keys: u64,
 }
 
 /// Device addresses of the weights and the key/value cache of an attention.
@@ -516,6 +575,10 @@ pub struct AttentionLayer {
     pub key_cache: u64,
     /// Value cache, [`HeadShape::cache_bytes`] bytes.
     pub value_cache: u64,
+    /// The block indexer, by which the attention reads only the positions of
+    /// the blocks that it chooses and those of the incomplete last block;
+    /// `None` when the attention reads every position.
+    pub indexer: Option<IndexerLayer>,
 }
 
 /// Device addresses of the weights and the recurrent state of a Gated
@@ -720,6 +783,23 @@ pub struct MixtureActivations {
     pub routing: DeviceBuffer<u32>,
 }
 
+/// Activation buffers of the block indexers.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexerActivations {
+    /// The key projection, then the query projection: `key_length` and
+    /// [`IndexerShape::query_elements`] f32.
+    pub projections: DeviceBuffer<f32>,
+    /// The normalised and rotated query, [`IndexerShape::query_elements`]
+    /// f32.
+    pub rotated_query: DeviceBuffer<f32>,
+    /// Scores of the complete blocks, [`IndexerShape::selection_bytes`]
+    /// bytes.
+    pub scores: DeviceRegion,
+    /// Masks of the positions chosen, [`IndexerShape::selection_bytes`]
+    /// bytes.
+    pub selection: DeviceRegion,
+}
+
 /// Activation buffers of a residual of several streams.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamActivations {
@@ -769,6 +849,8 @@ pub struct DecoderActivations {
     /// SwiGLU output `g`; in a mixture, that of each expert in the same
     /// order.
     pub gated: DeviceBuffer<f32>,
+    /// Buffers of the block indexers; `None` when the model has none.
+    pub indexer: Option<IndexerActivations>,
     /// Buffers of the mixtures; `None` when the model has none.
     pub mixture: Option<MixtureActivations>,
     /// Buffers of the streams; `None` when the residual is a single one.
@@ -812,6 +894,16 @@ impl DecoderActivations {
                 routing: dev.alloc_array(ROUTING_BYTES as usize / 4)?,
             });
         }
+        let mut indexer_activations = None;
+        if let Some(indexer) = &shape.indexer {
+            let query_elements = indexer.query_elements() as usize;
+            indexer_activations = Some(IndexerActivations {
+                projections: dev.alloc_array(indexer.key_length as usize + query_elements)?,
+                rotated_query: dev.alloc_array(query_elements)?,
+                scores: dev.alloc(indexer.selection_bytes())?,
+                selection: dev.alloc(indexer.selection_bytes())?,
+            });
+        }
         let residual_length = shape.residual_length() as usize;
         let mut stream_activations = None;
         if let Some(streams) = &shape.streams {
@@ -844,6 +936,7 @@ impl DecoderActivations {
             mixed: dev.alloc_array(mixed_length as usize)?,
             gate_up: dev.alloc_array(2 * gated_length as usize)?,
             gated: dev.alloc_array(gated_length as usize)?,
+            indexer: indexer_activations,
             mixture: mixture_activations,
             streams: stream_activations,
             ngram: ngram_activations,
@@ -892,6 +985,14 @@ fn check_layer(shape: &DecoderShape, index: usize, layer: &DecoderLayer) -> Resu
             "layer {index} injects an n-gram embedding, of which the model has no shape"
         )));
     }
+    if let TokenMixer::Attention(attention) = &layer.mixer
+        && attention.indexer.is_some()
+        && shape.indexer.is_none()
+    {
+        return Err(limit(format!(
+            "layer {index} has a block indexer, of which the model has no shape"
+        )));
+    }
     if matches!(layer.mixer, TokenMixer::DeltaNet(_)) && shape.delta_net.is_none() {
         return Err(limit(format!(
             "layer {index} is a Gated DeltaNet, of which the model has no shape"
@@ -926,7 +1027,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// # Errors
     /// As [`DecoderShape::validate`]; [`et_soc1::Error::Limit`] when
     /// `weights` has no layers, a Gated DeltaNet layer for which `shape`
-    /// has no [`delta_net`](DecoderShape::delta_net), an injection for which it
+    /// has no [`delta_net`](DecoderShape::delta_net), a block indexer for which
+    /// it has no [`indexer`](DecoderShape::indexer), an injection for which it
     /// has no [`ngram`](DecoderShape::ngram), a mixture for which it
     /// has no [`mixture`](DecoderShape::mixture) or which differs from it in
     /// having a shared expert, a dense network of zero
@@ -1583,6 +1685,10 @@ impl OperatorIssuer<'_> {
             },
             position,
         )?;
+        let selection = match &layer.indexer {
+            Some(indexer) => Some(self.issue_indexer(queue, indexer, position)?),
+            None => None,
+        };
         queue.attention(
             heads,
             position + 1,
@@ -1593,6 +1699,7 @@ impl OperatorIssuer<'_> {
                 value_cache: layer.value_cache,
                 output: mixed,
                 workspace: activations.workspace,
+                selection,
             },
         )?;
         if layer.output_gate.is_some() {
@@ -1609,6 +1716,63 @@ impl OperatorIssuer<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Issues the operators of the block indexer `layer` to `queue`, from the
+    /// normalised residual to the selection, which it returns. They are the
+    /// same at every position, also where all blocks are chosen.
+    fn issue_indexer<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        layer: &IndexerLayer,
+        position: u32,
+    ) -> Result<PositionSelection> {
+        let shape = self.shape;
+        let (Some(indexer), Some(buffers)) = (&shape.indexer, &self.activations.indexer) else {
+            unreachable!("the shapes of the layers are checked on construction");
+        };
+        let key = buffers.projections.addr();
+        issue_projections(
+            queue,
+            &[
+                (layer.key, indexer.key_length),
+                (layer.query, indexer.query_elements()),
+            ],
+            self.activations.normalised.addr(),
+            shape.embedding_length,
+            None,
+            key,
+        )?;
+        let rotated_query = buffers.rotated_query.addr();
+        queue.index_append(
+            indexer,
+            shape.rope_style,
+            shape.rotated_dimensions,
+            &IndexAppendBuffers {
+                key,
+                query: key + u64::from(indexer.key_length) * 4,
+                key_norm: layer.key_norm,
+                query_norm: layer.query_norm,
+                rope_table: self.weights.rope_table,
+                open_keys: layer.open_keys,
+                block_keys: layer.block_keys,
+                rotated_query,
+            },
+            shape.rms_norm_epsilon,
+            position,
+        )?;
+        let select = BlockSelectBuffers {
+            rotated_query,
+            block_keys: layer.block_keys,
+            scores: buffers.scores.addr,
+            selection: buffers.selection.addr,
+        };
+        queue.block_scores(indexer, &select, position)?;
+        queue.block_select(indexer, &select, position)?;
+        Ok(PositionSelection {
+            masks: buffers.selection.addr,
+            block_length: indexer.block_length,
+        })
     }
 
     /// Issues the operators of the Gated DeltaNet `layer` to `queue`, from
@@ -1757,8 +1921,8 @@ mod tests {
     use super::*;
     use crate::abi::rms_norm_workspace_bytes;
     use crate::decode::{
-        KvCacheFormat, MatrixFormat, ngram_gate_args, ngram_inject_args, scaled_silu_args,
-        stream_norm_args, stream_sum_args,
+        KvCacheFormat, MatrixFormat, block_scores_args, block_select_args, index_append_args,
+        ngram_gate_args, ngram_inject_args, scaled_silu_args, stream_norm_args, stream_sum_args,
     };
     use et_soc1::Error;
     use et_soc1::transport::{DramInfo, PoppedResponse};
@@ -1779,6 +1943,7 @@ mod tests {
             rotated_dimensions: 64,
             rms_norm_epsilon: 1e-6,
             attention_scale: 0.125,
+            indexer: None,
             delta_net: None,
             mixture: None,
             streams: None,
@@ -1956,6 +2121,7 @@ mod tests {
             output: matrix,
             key_cache: 0x1000,
             value_cache: 0x1000,
+            indexer: None,
         };
         let layer = |feed_forward| DecoderLayer {
             injection: None,
@@ -1987,10 +2153,18 @@ mod tests {
         };
         assert!(check_layer(&dense_shape, 0, &dense).is_ok());
         assert!(check_layer(&mixture_shape, 0, &mixture(true)).is_ok());
+        let indexed = DecoderLayer {
+            mixer: TokenMixer::Attention(AttentionLayer {
+                indexer: Some(INDEXER_LAYER),
+                ..attention
+            }),
+            ..dense
+        };
         for (shape, layer) in [
             (&dense_shape, mixture(true)),
             (&mixture_shape, mixture(false)),
             (&mixture_shape, dense),
+            (&dense_shape, indexed),
         ] {
             assert!(matches!(
                 check_layer(shape, 0, &layer),
@@ -2205,6 +2379,16 @@ mod tests {
     /// Position of the token whose operators the tests examine.
     const POSITION: u32 = 13;
 
+    /// An indexer whose two projections are apart.
+    const INDEXER_LAYER: IndexerLayer = IndexerLayer {
+        key: DeviceMatrix::f16(0x20_0000),
+        query: DeviceMatrix::f16(0x40_0000),
+        key_norm: 0x60_0000,
+        query_norm: 0x60_1000,
+        open_keys: 0x60_2000,
+        block_keys: 0x70_0000,
+    };
+
     /// A transport of a device that can only allocate.
     struct AllocationTransport;
 
@@ -2293,6 +2477,44 @@ mod tests {
         ) -> Result<()> {
             self.push(DecodeOperator::RopeAppend, None, buffers.key_cache)
         }
+        fn index_append(
+            &mut self,
+            shape: &IndexerShape,
+            style: RopeStyle,
+            rotated_dimensions: u32,
+            buffers: &IndexAppendBuffers,
+            epsilon: f32,
+            position: u32,
+        ) -> Result<()> {
+            index_append_args(
+                32,
+                shape,
+                style,
+                rotated_dimensions,
+                buffers,
+                epsilon,
+                position,
+            )?;
+            self.push(DecodeOperator::IndexAppend, None, buffers.rotated_query)
+        }
+        fn block_scores(
+            &mut self,
+            shape: &IndexerShape,
+            buffers: &BlockSelectBuffers,
+            position: u32,
+        ) -> Result<()> {
+            block_scores_args(32, shape, buffers, position)?;
+            self.push(DecodeOperator::BlockScores, None, buffers.scores)
+        }
+        fn block_select(
+            &mut self,
+            shape: &IndexerShape,
+            buffers: &BlockSelectBuffers,
+            position: u32,
+        ) -> Result<()> {
+            block_select_args(32, shape, buffers, position)?;
+            self.push(DecodeOperator::BlockSelect, None, buffers.selection)
+        }
         fn swiglu(&mut self, _: u64, output: u64, _: u32) -> Result<()> {
             self.push(DecodeOperator::Swiglu, None, output)
         }
@@ -2374,7 +2596,10 @@ mod tests {
             _: f32,
             buffers: &DecodeAttentionBuffers,
         ) -> Result<()> {
-            self.push(DecodeOperator::Attention, None, buffers.output)
+            // The addend records the selection, of which an attention has at
+            // most one.
+            let selection = buffers.selection.map(|selection| selection.masks);
+            self.push(DecodeOperator::Attention, selection, buffers.output)
         }
         fn short_convolution(
             &mut self,
@@ -2431,6 +2656,7 @@ mod tests {
                 output: matrix,
                 key_cache: 0x1000,
                 value_cache: 0x1000,
+                indexer: shape.indexer.map(|_| INDEXER_LAYER),
             }),
             feed_forward_input: input,
             feed_forward,
@@ -2459,6 +2685,65 @@ mod tests {
         .issue_step(&mut recorder, POSITION, true)
         .unwrap();
         (recorder.0, activations)
+    }
+
+    #[test]
+    fn an_indexer_selects_the_positions_of_its_attention() {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let dense = FeedForward::Dense {
+            gate_up: matrix,
+            down: matrix,
+        };
+        let input = ResidualInput::Norm(0x1000);
+        let full_shape = qwen2_shape();
+        let shape = DecoderShape {
+            indexer: Some(IndexerShape {
+                query_heads: 4,
+                key_length: 128,
+                block_length: 4,
+                block_count: 2,
+                context: full_shape.heads.context,
+            }),
+            ..full_shape
+        };
+        assert!(shape.validate().is_ok());
+        let (full, _) = issue_token(&full_shape, input, dense, [None; 2]);
+        let (issued, activations) = issue_token(&shape, input, dense, [None; 2]);
+        let buffers = activations.indexer.unwrap();
+        let projections = buffers.projections.addr();
+        let selection = buffers.selection.addr;
+        let indexer = [
+            (DecodeOperator::MatvecF16, projections),
+            (DecodeOperator::MatvecF16, projections + 128 * 4),
+            (DecodeOperator::IndexAppend, buffers.rotated_query.addr()),
+            (DecodeOperator::BlockScores, buffers.scores.addr),
+            (DecodeOperator::BlockSelect, selection),
+        ];
+
+        // The operators of the model without indexers, with those of the
+        // indexer before each attention.
+        let mut remaining = issued.iter();
+        for expected in &full {
+            let selected = expected.operator == DecodeOperator::Attention;
+            if selected {
+                for operator in indexer {
+                    let issued = remaining.next().unwrap();
+                    assert_eq!((issued.operator, issued.output), operator);
+                    assert_eq!(issued.addend, None);
+                }
+            }
+            let issued = remaining.next().unwrap();
+            assert_eq!(issued.operator, expected.operator);
+            if selected {
+                assert_eq!(expected.addend, None);
+                assert_eq!(issued.addend, Some(selection));
+            }
+        }
+        assert!(remaining.next().is_none());
+
+        let mut other_context = shape;
+        other_context.indexer.as_mut().unwrap().context /= 2;
+        assert!(matches!(other_context.validate(), Err(Error::Limit(_))));
     }
 
     #[test]

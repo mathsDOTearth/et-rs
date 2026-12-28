@@ -11,6 +11,8 @@
 //! | `fslli.pi fd, fs1, imm5` | R | funct5 01001, fmt 11 (funct7 39), rs2 = imm5, funct3 1 |
 //! | `fsrli.pi fd, fs1, imm5` | R | funct7 39, rs2 = imm5, funct3 5 |
 //! | `for.pi fd, fs1, fs2` | R | funct5 00000, fmt 11 (funct7 3), funct3 6 |
+//! | `flt.pi fd, fs1, fs2` | R | funct5 10100, fmt 11 (funct7 83), funct3 1; sets every bit of a lane with `fs1 < fs2`, signed |
+//! | `fsub.pi fd, fs1, fs2` | R | funct5 00001, fmt 11 (funct7 7), funct3 0 |
 //! | `fandi.pi fd, fs1, imm10` | R | opcode 0x3f, funct7 `imm[9:5] << 2 \| 2`, rs2 = `imm[4:0]`, funct3 1; the immediate is sign-extended |
 //!
 //! A register-number field that carries a constant (the rs2 selector of
@@ -168,6 +170,55 @@ pub unsafe fn or_pi<const DEST: u8, const LHS: u8, const RHS: u8>() {
     unsafe {
         fp_asm!(
             ".insn r 0x7b, 6, 3, f{d}, f{a}, f{b}",
+            d = const DEST,
+            a = const LHS,
+            b = const RHS,
+            options(nomem, nostack, preserves_flags),
+        )
+    }
+}
+
+/// `f{DEST} = -1` in each 32-bit lane in which `f{LHS} < f{RHS}` as signed
+/// integers, and zero in the others (FLT.PI).
+///
+/// # Safety
+/// As for [`convert_f16_ps`].
+#[inline(always)]
+pub unsafe fn flt_pi<const DEST: u8, const LHS: u8, const RHS: u8>() {
+    const {
+        assert!(
+            DEST < 32 && LHS < 32 && RHS < 32,
+            "flt_pi: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 1, 83, f{d}, f{a}, f{b}",
+            d = const DEST,
+            a = const LHS,
+            b = const RHS,
+            options(nomem, nostack, preserves_flags),
+        )
+    }
+}
+
+/// `f{DEST} = f{LHS} - f{RHS}` in each 32-bit integer lane (FSUB.PI).
+///
+/// # Safety
+/// As for [`convert_f16_ps`].
+#[inline(always)]
+pub unsafe fn sub_pi<const DEST: u8, const LHS: u8, const RHS: u8>() {
+    const {
+        assert!(
+            DEST < 32 && LHS < 32 && RHS < 32,
+            "sub_pi: FP register above f31"
+        )
+    };
+    // SAFETY: writes only f{DEST}.
+    unsafe {
+        fp_asm!(
+            ".insn r 0x7b, 0, 7, f{d}, f{a}, f{b}",
             d = const DEST,
             a = const LHS,
             b = const RHS,

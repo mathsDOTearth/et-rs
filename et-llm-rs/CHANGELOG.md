@@ -8,10 +8,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
-The residual of several streams (hyper-connections) and the injection of the
-n-gram embedding of Qwen 4. The operators require the `decode-rs` of this version; the arguments of the existing
-operators, and the programs of models with one residual stream, are
-unchanged.
+The operators of Qwen 4: the residual of several streams (hyper-connections),
+the injection of an n-gram embedding, and sparse attention. They require the
+`decode-rs` of this version, as does the attention, whose arguments have
+grown; those of the other existing operators, and the programs of models with
+one residual stream, are unchanged.
 
 ### Added
 
@@ -37,15 +38,37 @@ unchanged.
   (`NgramInjection`) and `DecoderActivations::ngram` (`NgramActivations`):
   layers that begin with the injection of an embedding, which the caller
   writes to `NgramActivations::embedding` before each step.
+- `DECODE_OPERATOR_INDEX_APPEND` (`index_append`, `IndexerShape`,
+  `IndexAppendBuffers`): the state of a block indexer. The keys of the tokens
+  of a block are kept until it is complete, then averaged, normalised and
+  rotated to one block key; the query of the token is normalised by heads and
+  rotated.
+- `DECODE_OPERATOR_BLOCK_SCORES` (`block_scores`, `BlockSelectBuffers`): the
+  score of each complete block, the sum over the query heads of the positive
+  part of the product with the block key.
+- `DECODE_OPERATOR_BLOCK_SELECT` (`block_select`): the masks of the positions
+  of the `block_count` blocks of the greatest scores, the earlier of two equal
+  ones first, and of the incomplete last block.
+- `DecodeAttentionBuffers::selection` (`PositionSelection`): attention over
+  the positions of such masks.
+- `DecoderShape::indexer`, `AttentionLayer::indexer` (`IndexerLayer`) and
+  `DecoderActivations::indexer` (`IndexerActivations`): decoders with sparse
+  attention.
 - `decode` example: the operators above, matrix-vector products with the
-  shapes of the stream mixers of Qwen 4, and two of its mixers and the
-  injection of its n-gram embedding as one program each.
+  shapes of the stream mixers of Qwen 4, two of its mixers and the injection
+  of its n-gram embedding as one program each, attention over selected
+  positions, and a sparse attention with its indexer as one program.
 
 ### Changed
 
 - `DecoderShape` and `DecoderActivations` have the additional fields
   `streams`, `None` for a single stream, and `ngram`, and `DecoderLayer` the
   additional field `injection`, both `None` without an n-gram embedding.
+- `DecoderShape`, `DecoderActivations` and `AttentionLayer` have the
+  additional field `indexer`, and `DecodeAttentionBuffers` the additional
+  field `selection`, all `None` for an attention that reads every position.
+  `abi::DecodeAttentionArgs` grows from 96 to 112 bytes, so that a `decode-rs`
+  of an earlier version must not be used with this host crate.
 - `DecoderLayer::mixer_norm` and `feed_forward_norm`, and
   `DecoderWeights::output_norm`, are replaced by `mixer_input`,
   `feed_forward_input` and `output_input` of type `ResidualInput`. For a

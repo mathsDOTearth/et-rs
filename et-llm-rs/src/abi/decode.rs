@@ -168,7 +168,22 @@
 //! sequence begins without a reset. Unlike a key/value cache, the state of
 //! an earlier position cannot be recovered from that of a later one. The
 //! injection of an n-gram embedding keeps a ring of the same kind
-//! ([`NgramInjectArgs`]).
+//! ([`NgramInjectArgs`]). The block indexer of a sparse attention keeps the
+//! keys of the tokens of its incomplete block, in a ring, and one key for
+//! each complete block ([`IndexAppendArgs`]).
+//!
+//! # Sparse attention
+//!
+//! The positions of a sequence are divided into blocks of `block_length`
+//! tokens. An indexer keeps one short key for each complete block
+//! ([`IndexAppendArgs`]), scores it against a query of the present token
+//! ([`BlockScoresArgs`]) and selects the `block_count` blocks of the
+//! greatest score ([`BlockSelectArgs`]); the attention then reads the
+//! tokens of the selected blocks and those of the incomplete last block
+//! alone ([`DecodeAttentionArgs::selection`]). The selection is a mask of
+//! 16 bits for each cache block of [`DECODE_BLOCK`] positions, at
+//! [`selection_mask_offset`], so that one line of it and one line of the
+//! block scores describe the same positions.
 //!
 //! # Coherence
 //!
@@ -259,8 +274,16 @@ pub const DECODE_OPERATOR_NGRAM_GATE: u32 = 22;
 /// Addition of a gated n-gram embedding, and of its dilated causal
 /// convolution, to every stream of a residual ([`NgramInjectArgs`]).
 pub const DECODE_OPERATOR_NGRAM_INJECT: u32 = 23;
+/// Appends the present token to the block keys of a sparse attention and
+/// rotates the query of its indexer ([`IndexAppendArgs`]).
+pub const DECODE_OPERATOR_INDEX_APPEND: u32 = 24;
+/// Score of every complete block against the query of the indexer
+/// ([`BlockScoresArgs`]).
+pub const DECODE_OPERATOR_BLOCK_SCORES: u32 = 25;
+/// Selection of the blocks of the greatest score ([`BlockSelectArgs`]).
+pub const DECODE_OPERATOR_BLOCK_SELECT: u32 = 26;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 24;
+pub const DECODE_OPERATORS: u32 = 27;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -1282,6 +1305,157 @@ pub struct NgramInjectArgs {
 unsafe impl DeviceArgs for NgramInjectArgs {}
 const _: () = assert!(core::mem::size_of::<NgramInjectArgs>() == 72);
 
+/// Whether the blocks of a sparse attention may hold `block_length` tokens:
+/// 2, 4, 8 or 16, so that every block lies within one cache block of
+/// [`DECODE_BLOCK`] positions.
+pub const fn selection_block_length_allowed(block_length: u32) -> bool {
+    matches!(block_length, 2 | 4 | 8 | 16)
+}
+
+/// Arguments of [`DECODE_OPERATOR_INDEX_APPEND`]. With `L = block_length`
+/// and the token at position `p`:
+///
+/// * when `p + 1` is not a multiple of `L`, `key` is copied to row `p % L`
+///   of the open keys;
+/// * otherwise the block `p / L` is complete. The mean of its `L` keys (the
+///   open keys and `key`, summed in the order of the positions from zero)
+///   is normalised by the root of its mean square, weighted by `key_norm`,
+///   rotated at the position of the first token of the block, and stored in
+///   the block keys at [`block_key_index`].
+///
+/// When more than `block_count` blocks are complete, each head of `query`
+/// is normalised, weighted by `query_norm`, rotated at `p` and stored in
+/// `rotated_query`; no later operator reads `rotated_query` otherwise, and
+/// it is then left unchanged. The rotation is that of [`RopeAppendArgs`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexAppendArgs {
+    /// [`DECODE_OPERATOR_INDEX_APPEND`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the key of the token, `key_length` f32.
+    pub key: u64,
+    /// Device address of the queries, `query_heads key_length` f32.
+    pub query: u64,
+    /// Device address of the weights of the key normalisation, `key_length`
+    /// f32.
+    pub key_norm: u64,
+    /// Device address of the weights of the query normalisation,
+    /// `key_length` f32, common to the heads.
+    pub query_norm: u64,
+    /// Device address of the rotation table, `context rotated_dimensions`
+    /// f32 ([`rope_table_index`]).
+    pub rope_table: u64,
+    /// Device address of the open keys, `(block_length - 1) key_length`
+    /// f32.
+    pub open_keys: u64,
+    /// Device address of the block keys, [`block_key_bytes`] bytes.
+    pub block_keys: u64,
+    /// Device address of the rotated queries, `query_heads key_length` f32.
+    pub rotated_query: u64,
+    /// Heads of the query; nonzero.
+    pub query_heads: u32,
+    /// Elements of a key; a nonzero multiple of [`DECODE_BLOCK`].
+    pub key_length: u32,
+    /// Tokens of a block ([`selection_block_length_allowed`]).
+    pub block_length: u32,
+    /// Blocks that an attention reads at most; nonzero.
+    pub block_count: u32,
+    /// Position of the token within its sequence; below `context`.
+    pub position: u32,
+    /// Capacity in positions; a nonzero multiple of [`DECODE_BLOCK`].
+    pub context: u32,
+    /// [`DECODE_ROPE_INTERLEAVED`] or [`DECODE_ROPE_HALVES`].
+    pub style: u32,
+    /// Dimensions that are rotated; even, nonzero and at most `key_length`.
+    pub rotated_dimensions: u32,
+    /// Bit pattern of the epsilon added to the mean square.
+    pub epsilon_bits: u32,
+    /// Bit pattern of `1 / key_length`.
+    pub inverse_length_bits: u32,
+}
+
+// SAFETY: repr(C), two u32, eight u64 and ten u32 fields, no padding.
+unsafe impl DeviceArgs for IndexAppendArgs {}
+const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() == 112);
+
+/// Arguments of [`DECODE_OPERATOR_BLOCK_SCORES`]: the score of each
+/// complete block is `sum_h max(0, q_h . k)` over the heads `h` of the
+/// query, with `k` the key of the block. The operator does nothing when at
+/// most `block_count` blocks are complete.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockScoresArgs {
+    /// [`DECODE_OPERATOR_BLOCK_SCORES`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the rotated queries, `query_heads key_length` f32.
+    pub rotated_query: u64,
+    /// Device address of the block keys, [`block_key_bytes`] bytes.
+    pub block_keys: u64,
+    /// Device address of the scores, [`selection_bytes`] bytes: one f32 for
+    /// each block. The scores of incomplete blocks within a written line
+    /// are -1.
+    pub scores: u64,
+    /// Heads of the query; nonzero.
+    pub query_heads: u32,
+    /// Elements of a key; a nonzero multiple of [`DECODE_BLOCK`].
+    pub key_length: u32,
+    /// Tokens of a block ([`selection_block_length_allowed`]).
+    pub block_length: u32,
+    /// Blocks that an attention reads at most; nonzero.
+    pub block_count: u32,
+    /// Position of the token within its sequence; below `context`.
+    pub position: u32,
+    /// Capacity in positions; a nonzero multiple of [`DECODE_BLOCK`].
+    pub context: u32,
+    /// Lead of the L2 prefetch of the block keys, in bytes; zero for none.
+    pub prefetch_lead_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, three u64 and eight u32 fields, no padding.
+unsafe impl DeviceArgs for BlockScoresArgs {}
+const _: () = assert!(core::mem::size_of::<BlockScoresArgs>() == 64);
+
+/// Arguments of [`DECODE_OPERATOR_BLOCK_SELECT`]: marks the tokens of the
+/// `block_count` complete blocks of the greatest score, of which the earlier
+/// precedes among equals, and those of the incomplete last block up to
+/// `position`. Every complete block is selected when there are at most
+/// `block_count`, and the scores are then not read. The masks of the cache
+/// blocks up to that of `position`, and the remainder of their last line,
+/// are written.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSelectArgs {
+    /// [`DECODE_OPERATOR_BLOCK_SELECT`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the scores ([`BlockScoresArgs::scores`]); none is
+    /// negative or NaN among those of the complete blocks.
+    pub scores: u64,
+    /// Device address of the selection, [`selection_bytes`] bytes: the mask
+    /// of cache block `c` is the u16 at [`selection_mask_offset`], and its
+    /// bit `i` stands for position `16 c + i`.
+    pub selection: u64,
+    /// Tokens of a block ([`selection_block_length_allowed`]).
+    pub block_length: u32,
+    /// Blocks that an attention reads at most; nonzero.
+    pub block_count: u32,
+    /// Position of the token within its sequence; below `context`.
+    pub position: u32,
+    /// Capacity in positions; a nonzero multiple of [`DECODE_BLOCK`].
+    pub context: u32,
+}
+
+// SAFETY: repr(C), two u32, two u64 and four u32 fields, no padding.
+unsafe impl DeviceArgs for BlockSelectArgs {}
+const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() == 40);
+
 /// Key of the f32 bit pattern `bits` whose order as a signed integer is that
 /// of the f32 values: the two zeros are equal, and every NaN is above
 /// infinity, so that a NaN logit is selected and its weights expose it.
@@ -1426,13 +1600,24 @@ pub struct DecodeAttentionArgs {
     pub prefetch_scope: u32,
     /// [`DECODE_ATTENTION_VALUES_WITH_SCORES`] or
     /// [`DECODE_ATTENTION_VALUES_WITH_OUTPUT`]: when the items of
-    /// `prefetch_scope` request their value rows.
+    /// `prefetch_scope` request their value rows. The value rows of a
+    /// `selection` are requested with the output in either case.
     pub value_prefetch: u32,
+    /// Device address of the selection of the positions attended to
+    /// ([`BlockSelectArgs::selection`]), common to the heads; zero to attend
+    /// to all of `positions`.
+    pub selection: u64,
+    /// Tokens of a block of the selection
+    /// ([`selection_block_length_allowed`]); zero without a selection.
+    pub selection_block_length: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, five u64 and twelve u32 fields, no padding.
+// SAFETY: repr(C), two u32, five u64, twelve u32, one u64 and two u32
+// fields; the u64 is at offset 96, so that there is no padding.
 unsafe impl DeviceArgs for DecodeAttentionArgs {}
-const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 96);
+const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 112);
 
 /// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
 /// `[address, address + bytes)` from its L1 and L2 caches and from L3, its
@@ -1917,6 +2102,9 @@ const _: () = assert!(core::mem::size_of::<ScaledSiluArgs>() <= PROGRAM_PHASE_BY
 const _: () = assert!(core::mem::size_of::<StreamSumArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<NgramGateArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<NgramInjectArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<BlockScoresArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -1952,6 +2140,9 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_STREAM_SUM
             | DECODE_OPERATOR_NGRAM_GATE
             | DECODE_OPERATOR_NGRAM_INJECT
+            | DECODE_OPERATOR_INDEX_APPEND
+            | DECODE_OPERATOR_BLOCK_SCORES
+            | DECODE_OPERATOR_BLOCK_SELECT
     )
 }
 
@@ -2213,6 +2404,36 @@ pub const fn key_cache_index(
     let head_base = kv_head as u64 * context as u64 * head_dim as u64;
     let line = (position as u64 / block) * head_dim as u64 + dimension as u64;
     head_base + line * block + position as u64 % block
+}
+
+/// Element index, within the block keys of an indexer, of dimension
+/// `dimension` of the key of block `block`: the keys of [`DECODE_BLOCK`]
+/// consecutive blocks are transposed, so that one line holds one dimension
+/// of each.
+pub const fn block_key_index(block: u32, dimension: u32, key_length: u32) -> u64 {
+    let lanes = DECODE_BLOCK as u64;
+    let line = (block as u64 / lanes) * key_length as u64 + dimension as u64;
+    line * lanes + block as u64 % lanes
+}
+
+/// Bytes of the block keys of an indexer over `context` positions in blocks
+/// of `block_length` tokens.
+pub const fn block_key_bytes(context: u32, block_length: u32, key_length: u32) -> u64 {
+    selection_bytes(context, block_length) * key_length as u64
+}
+
+/// Byte offset, within a selection of blocks of `block_length` tokens, of
+/// the u16 mask of cache block `cache_block`. A line holds the masks of
+/// `block_length` cache blocks, which are the positions of the
+/// [`DECODE_BLOCK`] blocks of one line of scores.
+pub const fn selection_mask_offset(cache_block: u32, block_length: u32) -> u64 {
+    (cache_block / block_length) as u64 * 64 + (cache_block % block_length) as u64 * 2
+}
+
+/// Bytes of the selection, and of the block scores, over `context` positions
+/// in blocks of `block_length` tokens.
+pub const fn selection_bytes(context: u32, block_length: u32) -> u64 {
+    (context as u64).div_ceil(block_length as u64 * DECODE_BLOCK as u64) * 64
 }
 
 /// Element index, within one layer's value cache, of dimension `dimension`
@@ -2654,7 +2875,8 @@ mod tests {
         assert_eq!(
             allowed,
             [
-                0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                25, 26
             ]
         );
         assert_eq!(
@@ -3130,6 +3352,45 @@ mod tests {
                     assert_eq!(seen[&(first, chunk)].0, shire);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn block_key_layout_is_a_bijection() {
+        let (context, block_length, key_length) = (176_u32, 4_u32, 32_u32);
+        let elements = block_key_bytes(context, block_length, key_length) / 4;
+        assert_eq!(elements, 48 * 32);
+        let mut seen = vec![false; elements as usize];
+        for block in 0..48 {
+            for dimension in 0..key_length {
+                let index = block_key_index(block, dimension, key_length) as usize;
+                assert!(!std::mem::replace(&mut seen[index], true));
+            }
+        }
+    }
+
+    #[test]
+    fn selection_lines_match_the_score_lines() {
+        for block_length in [2_u32, 4, 8, 16] {
+            assert!(selection_block_length_allowed(block_length));
+            for context in [16_u32, 128, 176, 1024] {
+                let bytes = selection_bytes(context, block_length);
+                assert!(bytes >= u64::from(context.div_ceil(block_length)) * 4);
+                let mut previous = None;
+                for cache_block in 0..context / 16 {
+                    let offset = selection_mask_offset(cache_block, block_length);
+                    assert!(offset + 2 <= bytes);
+                    assert!(previous < Some(offset));
+                    previous = Some(offset);
+                    let first_block = cache_block * 16 / block_length;
+                    let last_block = (cache_block * 16 + 15) / block_length;
+                    assert_eq!(offset / 64, u64::from(first_block / 16));
+                    assert_eq!(offset / 64, u64::from(last_block / 16));
+                }
+            }
+        }
+        for block_length in [0, 1, 3, 6, 12, 32] {
+            assert!(!selection_block_length_allowed(block_length));
         }
     }
 

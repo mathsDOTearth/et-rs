@@ -112,6 +112,16 @@
 //! - the injection of the n-gram embedding of that model as one program (the
 //!   normalisation of the streams with the addition of an output, a 10240 x
 //!   2048 Q8_0 product, the gate and the addition) over sequences as above;
+//! - the block indexer of a sparse attention: the keys of completed blocks
+//!   and the rotated query over sequences of tokens, for both pairings of the
+//!   rotated dimensions; the block scores; and the selection, compared
+//!   exactly with that of a sort by the host, among equal scores too;
+//! - attention over selected positions, with NaN at every other position of
+//!   the caches, for selections that leave chunks empty, in both cache
+//!   formats, and with the shape of a 35B-parameter model at a context of
+//!   32768 positions;
+//! - the indexer and its attention as one program for each token of a
+//!   sequence, every stage checked as for the mixture;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -130,20 +140,22 @@ use std::time::Instant;
 use et_llm::abi::{
     DECODE_BLOCK, DecodeHeader, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q6_K_BLOCK_BYTES,
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS,
-    decode_attention_chunks, delta_rule_state_index, f16_matrix_bytes, key_cache_f16_index,
-    key_cache_index, matvec_splits, matvec_workspace_bytes, ngram_gate_offset, q8_0_matrix_bytes,
-    value_cache_f16_index, value_cache_index,
+    block_key_index, decode_attention_chunks, delta_rule_state_index, f16_matrix_bytes,
+    key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
+    q8_0_matrix_bytes, selection_bytes, selection_mask_offset, value_cache_f16_index,
+    value_cache_index,
 };
 use et_llm::decode::{
-    AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, ConvolutionShape,
-    DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix,
-    GateActivation, GateBuffers, GateNorm, HeadShape, KvCacheFormat, MatrixArray, MatrixFormat,
-    MatvecSplitPolicy, NgramConvolution, NgramGateBuffers, NgramInjectBuffers, RopeAppendBuffers,
-    RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape, StreamAddend,
-    StreamNormBuffers, decode_attention_chunk_blocks, f16_bits_flushed, f16_round,
-    f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel,
-    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min,
-    q6_k_block_quant, q8_0_block_value, rope_table,
+    AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, BlockSelectBuffers,
+    ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape,
+    DeviceMatrix, GateActivation, GateBuffers, GateNorm, HeadShape, IndexAppendBuffers,
+    IndexerShape, KvCacheFormat, MatrixArray, MatrixFormat, MatvecSplitPolicy, NgramConvolution,
+    NgramGateBuffers, NgramInjectBuffers, PositionSelection, RopeAppendBuffers, RopeStyle,
+    RoutedCombination, RoutedMatvecBuffers, RouterShape, StreamAddend, StreamNormBuffers,
+    decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix,
+    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
+    q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -1145,6 +1157,8 @@ fn main() -> Result<()> {
         )?);
     }
     outcomes.push(ngram_program_case(&bench, 12)?);
+
+    sparse_attention_cases(&bench, &mut outcomes)?;
 
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);
@@ -2644,6 +2658,14 @@ struct RopeCase {
     positions: u32,
 }
 
+/// The rotation table of `context` positions for frequencies of base 10000.
+fn conventional_rope_table(rotated_dimensions: u32, context: u32) -> Vec<f32> {
+    let inverse_frequencies: Vec<f32> = (0..rotated_dimensions / 2)
+        .map(|pair| 1.0 / 10_000_f32.powf(2.0 * pair as f32 / rotated_dimensions as f32))
+        .collect();
+    rope_table(&inverse_frequencies, context)
+}
+
 /// Rotates each head of `heads` in f32, as the kernel does, with the
 /// factors of `table` at `position`.
 fn rotate_heads(
@@ -2680,11 +2702,7 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
     let query_elements = shape.query_elements() as usize;
     let kv_elements = shape.kv_elements() as usize;
     let cache_elements = cache_elements(shape);
-    let pairs = case.rotated_dimensions / 2;
-    let inverse_frequencies: Vec<f32> = (0..pairs)
-        .map(|pair| 1.0 / 10_000_f32.powf(2.0 * pair as f32 / case.rotated_dimensions as f32))
-        .collect();
-    let table_host = rope_table(&inverse_frequencies, shape.context);
+    let table_host = conventional_rope_table(case.rotated_dimensions, shape.context);
     let table = bench.dev.upload(&table_host)?;
     let mut key_cache_host = vec![f32::NAN; cache_elements];
     let mut value_cache_host = vec![f32::NAN; cache_elements];
@@ -2804,13 +2822,14 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
             value_cache: value_cache.addr(),
             output: output.addr(),
             workspace,
+            selection: None,
         },
     )?;
     let device = bench.dev.download(&output)?;
     let attention_passed = check_attention(
         &attention_name,
         shape,
-        case.positions,
+        &(0..case.positions).collect::<Vec<_>>(),
         scale,
         &rotated_query,
         &key_cache_host,
@@ -2822,12 +2841,12 @@ fn rope_case(bench: &Bench, case: &RopeCase) -> Result<[bool; 2]> {
 }
 
 /// Compares the attention output `device` with an f64 reference computed
-/// from the host's caches.
+/// from the positions `attended` of the host's caches.
 #[allow(clippy::too_many_arguments)]
 fn check_attention(
     name: &str,
     shape: &HeadShape,
-    positions: u32,
+    attended: &[u32],
     scale: f32,
     query: &[f32],
     key_cache: &[f32],
@@ -2837,17 +2856,17 @@ fn check_attention(
     let head_dim = shape.head_dim as usize;
     let group = shape.query_heads / shape.kv_heads;
     let mut check = Check::new(name);
-    let mut scores = vec![0.0_f64; positions as usize];
+    let mut scores = vec![0.0_f64; attended.len()];
     let mut accumulator = vec![0.0_f64; head_dim];
     for head in 0..shape.query_heads {
         let kv_head = head / group;
         let q = &query[head as usize * head_dim..][..head_dim];
-        for (position, score) in scores.iter_mut().enumerate() {
+        for (&position, score) in attended.iter().zip(&mut scores) {
             let dot: f64 = (0..shape.head_dim)
                 .map(|dimension| {
                     let index = key_cache_index(
                         kv_head,
-                        position as u32,
+                        position,
                         dimension,
                         shape.head_dim,
                         shape.context,
@@ -2860,13 +2879,13 @@ fn check_attention(
         let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         accumulator.fill(0.0);
         let mut total = 0.0_f64;
-        for (position, &score) in scores.iter().enumerate() {
+        for (&position, &score) in attended.iter().zip(&scores) {
             let weight = (score - maximum).exp();
             total += weight;
             for (dimension, sum) in accumulator.iter_mut().enumerate() {
                 let index = value_cache_index(
                     kv_head,
-                    position as u32,
+                    position,
                     dimension as u32,
                     shape.head_dim,
                     shape.context,
@@ -2889,9 +2908,14 @@ fn check_attention(
 
 /// Operands of an attention: a random query and caches written by the host
 /// in the format of the shape (the host caches hold the elements as
-/// stored), with NaN at every cache position not attended to, so that a
-/// score or value read beyond `positions` corrupts the output.
+/// stored), with NaN at every cache position not attended to, so that the
+/// use of a score or value of another position corrupts the output.
 struct AttentionOperands {
+    /// The positions attended to, in ascending order.
+    attended: Vec<u32>,
+    /// The masks of the positions and the length of their blocks; `None` when
+    /// every position is attended to.
+    selection: Option<(DeviceBuffer<u32>, u32)>,
     query_host: Vec<f32>,
     key_cache_host: Vec<f32>,
     value_cache_host: Vec<f32>,
@@ -2903,16 +2927,56 @@ struct AttentionOperands {
 }
 
 impl AttentionOperands {
+    /// Operands of an attention over `positions` positions.
     fn new(bench: &Bench, shape: &HeadShape, positions: u32) -> Result<Self> {
+        Self::generate(bench, shape, (0..positions).collect(), None)
+    }
+
+    /// Operands of an attention over those of the blocks of `block_length`
+    /// tokens for which `selects` holds, and over the incomplete last block.
+    /// The masks beyond the last position are those of selected positions,
+    /// which the attention must not read.
+    fn selected(
+        bench: &Bench,
+        shape: &HeadShape,
+        positions: u32,
+        block_length: u32,
+        selects: impl Fn(u32) -> bool,
+    ) -> Result<Self> {
+        let complete_blocks = positions / block_length;
+        let is_attended = |position: u32| {
+            let block = position / block_length;
+            position < positions && (block == complete_blocks || selects(block))
+        };
+        let masks = selection_masks(shape.context, block_length, |position| {
+            position >= positions || is_attended(position)
+        });
+        Self::generate(
+            bench,
+            shape,
+            (0..positions)
+                .filter(|&position| is_attended(position))
+                .collect(),
+            Some((bench.dev.upload(&masks)?, block_length)),
+        )
+    }
+
+    fn generate(
+        bench: &Bench,
+        shape: &HeadShape,
+        attended: Vec<u32>,
+        selection: Option<(DeviceBuffer<u32>, u32)>,
+    ) -> Result<Self> {
         let cache_elements = cache_elements(shape);
         let format = shape.cache_format;
-        let mut generator =
-            XorShift(0x2545_F491_4F6C_DD1D ^ u64::from(positions * shape.query_heads));
+        let mut generator = XorShift(
+            0x2545_F491_4F6C_DD1D ^ (attended.len() as u64 * u64::from(shape.query_heads)),
+        );
         let query_host = generator.vector(shape.query_elements() as usize, 2.0);
         let mut key_cache_host = vec![f32::NAN; cache_elements];
         let mut value_cache_host = vec![f32::NAN; cache_elements];
         for kv_head in 0..shape.kv_heads {
-            for position in 0..positions {
+            for &position in &attended {
                 for dimension in 0..shape.head_dim {
                     let key_index = key_cache_index(
                         kv_head,
@@ -2934,6 +2998,8 @@ impl AttentionOperands {
             }
         }
         Ok(Self {
+            attended,
+            selection,
             query: bench.dev.upload(&query_host)?,
             key_cache: bench
                 .dev
@@ -2969,16 +3035,23 @@ impl AttentionOperands {
                 value_cache: self.value_cache.addr(),
                 output,
                 workspace: self.workspace,
+                selection: self
+                    .selection
+                    .as_ref()
+                    .map(|(masks, block_length)| PositionSelection {
+                        masks: masks.addr(),
+                        block_length: *block_length,
+                    }),
             },
         )
     }
 
     /// [`check_attention`] of `device` against the operands.
-    fn check(&self, name: &str, shape: &HeadShape, positions: u32, device: &[f32]) -> Check {
+    fn check(&self, name: &str, shape: &HeadShape, device: &[f32]) -> Check {
         check_attention(
             name,
             shape,
-            positions,
+            &self.attended,
             self.scale,
             &self.query_host,
             &self.key_cache_host,
@@ -3005,7 +3078,7 @@ fn attention_case(bench: &Bench, name: &str, shape: &HeadShape, positions: u32) 
     let result = operands.attend(bench, shape, positions, output.addr())?;
     let device = bench.dev.download(&output)?;
     Ok(operands
-        .check(name, shape, positions, &device)
+        .check(name, shape, &device)
         .report(&bench.timing(&result, Some(attention_read_bytes(shape, positions)))))
 }
 
@@ -3111,7 +3184,6 @@ fn attention_prefetch_case(
             check.absorb(operands.check(
                 &format!("{name}, {scope:?} {value_prefetch:?} lead {lead}"),
                 shape,
-                positions,
                 &device,
             ));
             runs.push(result.timing.execute_dur);
@@ -4455,6 +4527,735 @@ fn ngram_program_case(bench: &Bench, tokens: u32) -> Result<bool> {
     Ok(check.report(&format!(
         "{runs} tokens, median {median_cycles} cycles{}",
         bench.rates(projection.weight_bytes(1), median_cycles)
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Sparse attention
+// ---------------------------------------------------------------------------
+
+/// Epsilon of the normalisations of the indexer.
+const INDEXER_EPSILON: f32 = 1e-6;
+
+/// The cases of the block indexer and of attention over a selection.
+fn sparse_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
+    // The indexer of a 35B-parameter model, and others of partial rotation;
+    // the query is formed once more than `block_count` blocks are complete.
+    for (query_heads, key_length, block_length, style, rotated_dimensions, tokens) in [
+        (4, 128, 4, RopeStyle::Interleaved, 64, 21),
+        (3, 48, 2, RopeStyle::Halves, 48, 37),
+        (1, 16, 16, RopeStyle::Halves, 10, 50),
+        (5, 80, 8, RopeStyle::Interleaved, 80, 35),
+    ] {
+        let shape = IndexerShape {
+            query_heads,
+            key_length,
+            block_length,
+            block_count: 2,
+            context: 64,
+        };
+        outcomes.push(index_append_case(
+            bench,
+            &shape,
+            style,
+            rotated_dimensions,
+            tokens,
+        )?);
+    }
+
+    // Context, block length, block count, position, and number of distinct
+    // block keys, of which few give many equal scores.
+    for (context, block_length, block_count, position, distinct_keys) in [
+        (256, 4, 8, 34, 64),
+        (256, 4, 8, 35, 64),
+        (256, 4, 8, 36, 64),
+        (256, 4, 8, 255, 64),
+        (256, 2, 1, 200, 128),
+        (1024, 16, 20, 1000, 5),
+        (4096, 4, 512, 4094, 1024),
+        (4096, 8, 100, 3000, 7),
+        (32768, 4, 512, 32767, 8192),
+    ] {
+        let shape = IndexerShape {
+            query_heads: 4,
+            key_length: 128,
+            block_length,
+            block_count,
+            context,
+        };
+        outcomes.extend(block_selection_case(
+            bench,
+            &shape,
+            position,
+            distinct_keys,
+        )?);
+    }
+
+    selected_attention_cases(bench, outcomes)?;
+
+    for (block_length, tokens) in [(4, 75), (2, 45), (16, 70)] {
+        outcomes.push(sparse_attention_program_case(bench, block_length, tokens)?);
+    }
+    Ok(())
+}
+
+/// The masks of a selection over `context` positions of those for which
+/// `is_attended` holds, as u32 words of two masks.
+fn selection_masks(context: u32, block_length: u32, is_attended: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut words = vec![0_u32; (selection_bytes(context, block_length) / 4) as usize];
+    for position in (0..context).filter(|&position| is_attended(position)) {
+        let offset = selection_mask_offset(position / DECODE_BLOCK, block_length) as u32;
+        words[(offset / 4) as usize] |= 1 << (offset % 4 * 8 + position % DECODE_BLOCK);
+    }
+    words
+}
+
+/// The complete blocks of the token at `position`.
+fn complete_blocks(shape: &IndexerShape, position: u32) -> u32 {
+    (position + 1) / shape.block_length
+}
+
+/// The positions to which the token at `position` attends: those of the
+/// `block_count` complete blocks of the greatest `scores`, the earlier one of
+/// two with equal scores, and those of the incomplete last block.
+fn attended_positions(shape: &IndexerShape, scores: &[f32], position: u32) -> Vec<u32> {
+    let complete = complete_blocks(shape, position);
+    let mut blocks: Vec<u32> = (0..complete).collect();
+    if complete > shape.block_count {
+        blocks.sort_by(|&a, &b| {
+            scores[b as usize]
+                .total_cmp(&scores[a as usize])
+                .then(a.cmp(&b))
+        });
+        blocks.truncate(shape.block_count as usize);
+        blocks.sort_unstable();
+    }
+    blocks
+        .into_iter()
+        .flat_map(|block| block * shape.block_length..(block + 1) * shape.block_length)
+        .chain(complete * shape.block_length..position + 1)
+        .collect()
+}
+
+/// `vector`, given with the tolerance of each element, normalised by its root
+/// mean square, multiplied by `weights` and rotated at `position`; likewise
+/// with tolerances.
+fn rotated_reference(
+    vector: &[(f64, f64)],
+    weights: &[f32],
+    style: RopeStyle,
+    rotated_dimensions: usize,
+    table: &[f32],
+    position: u32,
+) -> Vec<(f64, f64)> {
+    let squares: f64 = vector.iter().map(|&(value, _)| value * value).sum();
+    let factor = 1.0 / (squares / vector.len() as f64 + f64::from(INDEXER_EPSILON)).sqrt();
+    let mut rotated: Vec<(f64, f64)> = vector
+        .iter()
+        .zip(weights)
+        .map(|(&(value, tolerance), &weight)| {
+            let scale = factor * f64::from(weight);
+            let normalised = value * scale;
+            (
+                normalised,
+                tolerance * scale.abs() + RMS_NORM_RELATIVE_TOLERANCE * normalised.abs(),
+            )
+        })
+        .collect();
+    let pairs = rotated_dimensions / 2;
+    let row = &table[position as usize * rotated_dimensions..][..rotated_dimensions];
+    for pair in 0..pairs {
+        let (first, second) = match style {
+            RopeStyle::Interleaved => (2 * pair, 2 * pair + 1),
+            RopeStyle::Halves => (pair, pair + pairs),
+        };
+        let (cosine, sine) = (f64::from(row[2 * pair]), f64::from(row[2 * pair + 1]));
+        let ((x0, t0), (x1, t1)) = (rotated[first], rotated[second]);
+        // Two products and a sum, each rounded.
+        let combine = |a: f64, b: f64| {
+            let rounding = 2.0 * F32_UNIT_ROUNDOFF * ((x0 * a).abs() + (x1 * b).abs());
+            (x0 * a + x1 * b, t0 * a.abs() + t1 * b.abs() + rounding)
+        };
+        rotated[first] = combine(cosine, -sine);
+        rotated[second] = combine(sine, cosine);
+    }
+    rotated
+}
+
+/// Host reference of an indexer over a sequence of tokens.
+struct IndexerReference {
+    shape: IndexerShape,
+    style: RopeStyle,
+    rotated_dimensions: u32,
+    table: Vec<f32>,
+    key_norm: Vec<f32>,
+    query_norm: Vec<f32>,
+    /// Keys of the tokens of the present block.
+    open_keys: Vec<Vec<f32>>,
+    /// Block keys in the layout of the device, with their tolerances; NaN
+    /// where none has been appended.
+    block_keys: Vec<(f64, f64)>,
+}
+
+impl IndexerReference {
+    fn new(
+        generator: &mut XorShift,
+        shape: IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+    ) -> Self {
+        let key_length = shape.key_length as usize;
+        Self {
+            shape,
+            style,
+            rotated_dimensions,
+            table: conventional_rope_table(rotated_dimensions, shape.context),
+            key_norm: generator.vector(key_length, 1.5),
+            query_norm: generator.vector(key_length, 1.5),
+            open_keys: Vec::new(),
+            block_keys: vec![(f64::NAN, 0.0); (shape.block_key_bytes() / 4) as usize],
+        }
+    }
+
+    fn rotated(&self, vector: &[(f64, f64)], weights: &[f32], position: u32) -> Vec<(f64, f64)> {
+        rotated_reference(
+            vector,
+            weights,
+            self.style,
+            self.rotated_dimensions as usize,
+            &self.table,
+            position,
+        )
+    }
+
+    /// Appends the token at `position`; returns its rotated query, of which
+    /// the device forms none while every complete block is chosen.
+    fn step(&mut self, position: u32, key: &[f32], query: &[f32]) -> Option<Vec<(f64, f64)>> {
+        let shape = self.shape;
+        let block_length = shape.block_length as usize;
+        self.open_keys
+            .truncate((position % shape.block_length) as usize);
+        self.open_keys.push(key.to_vec());
+        if self.open_keys.len() == block_length {
+            let mean: Vec<(f64, f64)> = (0..shape.key_length as usize)
+                .map(|dimension| {
+                    let (mut sum, mut magnitude) = (0.0, 0.0);
+                    for row in &self.open_keys {
+                        sum += f64::from(row[dimension]);
+                        magnitude += f64::from(row[dimension]).abs();
+                    }
+                    let rows = block_length as f64;
+                    (sum / rows, F32_UNIT_ROUNDOFF * magnitude)
+                })
+                .collect();
+            let block = position / shape.block_length;
+            let first_position = block * shape.block_length;
+            let block_key = self.rotated(&mean, &self.key_norm, first_position);
+            for (dimension, &element) in block_key.iter().enumerate() {
+                let index = block_key_index(block, dimension as u32, shape.key_length);
+                self.block_keys[index as usize] = element;
+            }
+        }
+        (complete_blocks(&shape, position) > shape.block_count).then(|| {
+            query
+                .chunks_exact(shape.key_length as usize)
+                .flat_map(|head| {
+                    let head: Vec<_> = head.iter().map(|&value| (f64::from(value), 0.0)).collect();
+                    self.rotated(&head, &self.query_norm, position)
+                })
+                .collect()
+        })
+    }
+
+    /// Compares the block keys of the device: each appended one near its
+    /// reference, and every other unwritten.
+    fn check_block_keys(&self, check: &mut Check, context: &str, device: &[f32]) {
+        for (index, (&(expected, tolerance), &value)) in
+            self.block_keys.iter().zip(device).enumerate()
+        {
+            if expected.is_nan() {
+                check.exact(|| format!("{context}block key {index}"), f32::NAN, value);
+            } else {
+                check.near(
+                    || format!("{context}block key {index}"),
+                    expected,
+                    value,
+                    tolerance + 1e-30,
+                );
+            }
+        }
+    }
+}
+
+/// Device buffers of an indexer, its state filled with NaN and evicted.
+struct IndexerBuffers {
+    key: DeviceBuffer<f32>,
+    query: DeviceBuffer<f32>,
+    block_keys: DeviceBuffer<f32>,
+    rotated_query: DeviceBuffer<f32>,
+    append: IndexAppendBuffers,
+}
+
+impl IndexerBuffers {
+    fn new(bench: &Bench, reference: &IndexerReference) -> Result<Self> {
+        let shape = &reference.shape;
+        let table = bench.dev.upload(&reference.table)?;
+        let key = bench.nan_buffer(shape.key_length as usize)?;
+        let query = bench.nan_buffer(shape.query_elements() as usize)?;
+        let rotated_query = bench.nan_buffer(shape.query_elements() as usize)?;
+        let open_keys = bench.nan_buffer((shape.open_key_bytes() / 4) as usize)?;
+        let block_keys = bench.nan_buffer((shape.block_key_bytes() / 4) as usize)?;
+        bench
+            .launcher
+            .evict(open_keys.addr(), shape.open_key_bytes())?;
+        bench
+            .launcher
+            .evict(block_keys.addr(), shape.block_key_bytes())?;
+        let append = IndexAppendBuffers {
+            key: key.addr(),
+            query: query.addr(),
+            key_norm: bench.dev.upload(&reference.key_norm)?.addr(),
+            query_norm: bench.dev.upload(&reference.query_norm)?.addr(),
+            rope_table: DeviceRegion {
+                addr: table.addr(),
+                size: table.byte_len() as u64,
+            },
+            open_keys: open_keys.addr(),
+            block_keys: block_keys.addr(),
+            rotated_query: rotated_query.addr(),
+        };
+        Ok(Self {
+            key,
+            query,
+            block_keys,
+            rotated_query,
+            append,
+        })
+    }
+}
+
+/// Appends a sequence of `tokens` tokens, and the first block of a second one,
+/// to an indexer, checking the rotated query of each token and the block keys
+/// of each block.
+fn index_append_case(
+    bench: &Bench,
+    shape: &IndexerShape,
+    style: RopeStyle,
+    rotated_dimensions: u32,
+    tokens: u32,
+) -> Result<bool> {
+    let mut generator = XorShift(0x5851_F42D_4C95_7F2D ^ u64::from(shape.key_length));
+    let mut reference = IndexerReference::new(&mut generator, *shape, style, rotated_dimensions);
+    let buffers = IndexerBuffers::new(bench, &reference)?;
+    let query_elements = shape.query_elements() as usize;
+    let unwritten = vec![f32::NAN; query_elements];
+
+    let mut check = Check::new(format!(
+        "index append {} x {}, blocks of {}",
+        shape.query_heads, shape.key_length, shape.block_length
+    ));
+    let mut cycles = Vec::new();
+    for position in (0..tokens).chain(0..shape.block_length) {
+        let key = generator.vector(shape.key_length as usize, 2.0);
+        let query = generator.vector(query_elements, 2.0);
+        bench.dev.write_buffer(&buffers.key, &key)?;
+        bench.dev.write_buffer(&buffers.query, &query)?;
+        bench.dev.write_buffer(&buffers.rotated_query, &unwritten)?;
+        let result = bench.launcher.index_append(
+            shape,
+            style,
+            rotated_dimensions,
+            &buffers.append,
+            INDEXER_EPSILON,
+            position,
+        )?;
+        cycles.push(result.timing.execute_dur);
+
+        let expected = reference
+            .step(position, &key, &query)
+            .unwrap_or_else(|| vec![(f64::NAN, 0.0); query_elements]);
+        let device = bench.dev.download(&buffers.rotated_query)?;
+        for (index, (&(expected, tolerance), &value)) in expected.iter().zip(&device).enumerate() {
+            let what = || format!("position {position}, query element {index}");
+            if expected.is_nan() {
+                check.exact(what, f32::NAN, value);
+            } else {
+                check.near(what, expected, value, tolerance + 1e-30);
+            }
+        }
+        if (position + 1).is_multiple_of(shape.block_length) {
+            let device = bench.dev.download(&buffers.block_keys)?;
+            reference.check_block_keys(&mut check, &format!("position {position}, "), &device);
+        }
+    }
+    let runs = cycles.len();
+    Ok(check.report(&format!(
+        "{runs} tokens, {style:?}, {rotated_dimensions} rotated, median {} cycles",
+        median(&mut cycles)
+    )))
+}
+
+/// Compares the block scores `device` of the token at `position` with those of
+/// the rotated query and the block keys given. While every complete block is
+/// chosen none is written, and `unwritten` is the former content.
+fn check_block_scores(
+    check: &mut Check,
+    shape: &IndexerShape,
+    position: u32,
+    query: &[f32],
+    block_keys: &[f32],
+    unwritten: &[f32],
+    device: &[f32],
+) {
+    let complete = complete_blocks(shape, position) as usize;
+    let written = if complete > shape.block_count as usize {
+        complete.next_multiple_of(DECODE_BLOCK as usize)
+    } else {
+        0
+    };
+    // The products and additions of each lane of an accumulator, and the
+    // additions of the accumulators and heads.
+    let roundings = f64::from(shape.key_length + shape.query_heads + 2);
+    for (block, (&value, &former)) in device.iter().zip(unwritten).enumerate() {
+        let what = || format!("position {position}, score of block {block}");
+        if block >= written {
+            check.exact(what, former, value);
+        } else if block >= complete {
+            check.exact(what, -1.0, value);
+        } else {
+            let (mut score, mut magnitude) = (0.0, 0.0);
+            for head in query.chunks_exact(shape.key_length as usize) {
+                let mut product = 0.0;
+                for (dimension, &element) in head.iter().enumerate() {
+                    let index = block_key_index(block as u32, dimension as u32, shape.key_length);
+                    let term = f64::from(element) * f64::from(block_keys[index as usize]);
+                    product += term;
+                    magnitude += term.abs();
+                }
+                score += product.max(0.0);
+            }
+            check.near(
+                what,
+                score,
+                value,
+                roundings * F32_UNIT_ROUNDOFF * magnitude,
+            );
+        }
+    }
+}
+
+/// Compares the masks `device` with those of the positions `attended` by the
+/// token at `position`; the lines beyond that of the token must hold `former`.
+fn check_selection(
+    check: &mut Check,
+    shape: &IndexerShape,
+    position: u32,
+    attended: &[u32],
+    former: &[u32],
+    device: &[u32],
+) {
+    let mut is_attended = vec![false; shape.context as usize];
+    for &position in attended {
+        is_attended[position as usize] = true;
+    }
+    let expected = selection_masks(shape.context, shape.block_length, |position| {
+        is_attended[position as usize]
+    });
+    let written = (selection_bytes(position + 1, shape.block_length) / 4) as usize;
+    for (index, &word) in device.iter().enumerate() {
+        let expected = if index < written {
+            expected[index]
+        } else {
+            former[index]
+        };
+        check.exact_word(
+            || format!("position {position}, mask word {index}"),
+            expected,
+            word,
+        );
+    }
+}
+
+/// The scores of the blocks for the token at `position`, of random queries and
+/// of block keys among which `distinct_keys` differ, and the selection by
+/// those scores. The keys of the blocks that are not complete are NaN.
+/// Returns the outcomes of the two checks.
+fn block_selection_case(
+    bench: &Bench,
+    shape: &IndexerShape,
+    position: u32,
+    distinct_keys: u32,
+) -> Result<[bool; 2]> {
+    const UNWRITTEN_MASKS: u32 = 0xA5A5_A5A5;
+    let complete = complete_blocks(shape, position);
+    let key_length = shape.key_length as usize;
+    let mut generator = XorShift(0x1405_7B7E_F767_814F ^ u64::from(position));
+    let query = generator.vector(shape.query_elements() as usize, 1.0);
+    let keys = generator.vector(distinct_keys as usize * key_length, 1.0);
+    let mut block_keys = vec![f32::NAN; (shape.block_key_bytes() / 4) as usize];
+    for block in 0..complete {
+        let key = &keys[(block % distinct_keys) as usize * key_length..][..key_length];
+        for (dimension, &element) in key.iter().enumerate() {
+            let index = block_key_index(block, dimension as u32, shape.key_length);
+            block_keys[index as usize] = element;
+        }
+    }
+    let unwritten_scores = vec![f32::NAN; (shape.selection_bytes() / 4) as usize];
+    let unwritten_masks = vec![UNWRITTEN_MASKS; unwritten_scores.len()];
+    let scores = bench.dev.upload(&unwritten_scores)?;
+    let selection = bench.dev.upload(&unwritten_masks)?;
+    let buffers = BlockSelectBuffers {
+        rotated_query: bench.dev.upload(&query)?.addr(),
+        block_keys: bench.dev.upload(&block_keys)?.addr(),
+        scores: scores.addr(),
+        selection: selection.addr(),
+    };
+    let detail = format!("{} of {complete} blocks", shape.block_count.min(complete));
+
+    let result = bench.launcher.block_scores(shape, &buffers, position)?;
+    let device_scores = bench.dev.download(&scores)?;
+    let name = format!("{complete} blocks of {}", shape.block_length);
+    let mut check = Check::new(format!("block scores, {name}"));
+    check_block_scores(
+        &mut check,
+        shape,
+        position,
+        &query,
+        &block_keys,
+        &unwritten_scores,
+        &device_scores,
+    );
+    let read_bytes = (complete > shape.block_count)
+        .then(|| u64::from(complete.next_multiple_of(DECODE_BLOCK)) * key_length as u64 * 4);
+    let scores_passed = check.report(&bench.timing(&result, read_bytes));
+
+    let result = bench.launcher.block_select(shape, &buffers, position)?;
+    let mut check = Check::new(format!("block selection, {name}"));
+    check_selection(
+        &mut check,
+        shape,
+        position,
+        &attended_positions(shape, &device_scores, position),
+        &unwritten_masks,
+        &bench.dev.download(&selection)?,
+    );
+    let selection_passed = check.report(&format!("{detail}, {}", bench.timing(&result, None)));
+    Ok([scores_passed, selection_passed])
+}
+
+/// Attention over selected positions.
+fn selected_attention_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
+    use AttentionSplitPolicy::{Auto, ChunkBlocks, Unsplit};
+    use KvCacheFormat::{F16, F32};
+    /// The blocks selected.
+    type Selects = fn(u32) -> bool;
+    // Runs of several lengths; a few blocks far apart; every block; those of
+    // the first 128 positions, which leaves the later chunks empty; and none
+    // but the incomplete last one.
+    let patterns: [(&str, Selects); 5] = [
+        ("runs", |block| block * block % 7 < 3),
+        ("sparse", |block| block % 37 == 5),
+        ("all", |_| true),
+        ("first", |block| block < 8),
+        ("last", |_| false),
+    ];
+    for (query_heads, kv_heads, head_dim, context, positions, block_length, cache_format) in [
+        (14, 2, 64, 1024, 999, 4, F32),
+        (12, 2, 128, 1024, 1001, 16, F16),
+        (8, 2, 80, 512, 511, 2, F16),
+        (32, 8, 128, 512, 509, 8, F32),
+    ] {
+        let shape = HeadShape {
+            query_heads,
+            kv_heads,
+            head_dim,
+            context,
+            cache_format,
+        };
+        for (pattern, selects) in patterns {
+            let operands =
+                AttentionOperands::selected(bench, &shape, positions, block_length, selects)?;
+            for policy in [Auto, Unsplit, ChunkBlocks(3)] {
+                bench.launcher.set_attention_split_policy(policy);
+                let output = bench.nan_buffer(shape.query_elements() as usize)?;
+                let result = operands.attend(bench, &shape, positions, output.addr())?;
+                let device = bench.dev.download(&output)?;
+                let name = format!(
+                    "selected {query_heads}:{kv_heads} d {head_dim}, {pattern}, {policy:?}"
+                );
+                let attended = operands.attended.len();
+                outcomes.push(operands.check(&name, &shape, &device).report(&format!(
+                    "{attended} of {positions}, {}",
+                    bench.timing(&result, None)
+                )));
+            }
+        }
+    }
+    bench.launcher.set_attention_split_policy(Auto);
+
+    // The attention of a 35B-parameter model over 2048 positions, in one run
+    // without a selection, and in 512 blocks among 8192.
+    let shape = HeadShape {
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 256,
+        context: 32768,
+        cache_format: F16,
+    };
+    outcomes.push(attention_case(
+        bench,
+        "attention 16:2 d 256, 2048 of 32768",
+        &shape,
+        2048,
+    )?);
+    let operands =
+        AttentionOperands::selected(bench, &shape, 32768, 4, |block| block * 7 % 16 == 3)?;
+    let output = bench.nan_buffer(shape.query_elements() as usize)?;
+    let result = operands.attend(bench, &shape, 32768, output.addr())?;
+    let device = bench.dev.download(&output)?;
+    let attended = operands.attended.len();
+    outcomes.push(
+        operands
+            .check("selected 16:2 d 256, blocks of 4", &shape, &device)
+            .report(&format!(
+                "{attended} of 32768, {}",
+                bench.timing(&result, None)
+            )),
+    );
+    Ok(())
+}
+
+/// The indexer of a sparse attention and the attention over the positions that
+/// it selects, as one program for each token of a sequence of random
+/// projections and of the start of a second one. Every stage is compared with
+/// the reference computed from the device's output of the preceding stages.
+fn sparse_attention_program_case(bench: &Bench, block_length: u32, tokens: u32) -> Result<bool> {
+    const ROTATED_DIMENSIONS: u32 = 32;
+    const STYLE: RopeStyle = RopeStyle::Interleaved;
+    let heads = HeadShape {
+        query_heads: 14,
+        kv_heads: 2,
+        head_dim: 64,
+        context: 128,
+        cache_format: KvCacheFormat::F32,
+    };
+    let shape = IndexerShape {
+        query_heads: 4,
+        key_length: 32,
+        block_length,
+        block_count: 2,
+        context: heads.context,
+    };
+    let scale = 1.0 / (heads.head_dim as f32).sqrt();
+    let mut generator = XorShift(0x8538_ECB5_BD45_6EA3 ^ u64::from(block_length));
+    let mut reference = IndexerReference::new(&mut generator, shape, STYLE, ROTATED_DIMENSIONS);
+    let indexer = IndexerBuffers::new(bench, &reference)?;
+    let mut device_scores = vec![f32::NAN; (shape.selection_bytes() / 4) as usize];
+    let mut device_masks = vec![0_u32; device_scores.len()];
+    let scores = bench.dev.upload(&device_scores)?;
+    let selection = bench.dev.upload(&device_masks)?;
+    let select = BlockSelectBuffers {
+        rotated_query: indexer.rotated_query.addr(),
+        block_keys: indexer.block_keys.addr(),
+        scores: scores.addr(),
+        selection: selection.addr(),
+    };
+    let query_elements = heads.query_elements() as usize;
+    let qkv = bench.nan_buffer(heads.qkv_elements() as usize)?;
+    let key_cache = bench.nan_buffer(cache_elements(&heads))?;
+    let value_cache = bench.nan_buffer(cache_elements(&heads))?;
+    let output = bench.nan_buffer(query_elements)?;
+    let append = RopeAppendBuffers {
+        qkv: qkv.addr(),
+        rope_table: indexer.append.rope_table,
+        key_cache: key_cache.addr(),
+        value_cache: value_cache.addr(),
+    };
+    let attention = DecodeAttentionBuffers {
+        query: qkv.addr(),
+        key_cache: key_cache.addr(),
+        value_cache: value_cache.addr(),
+        output: output.addr(),
+        workspace: bench.attention_workspace(&heads)?,
+        selection: Some(PositionSelection {
+            masks: selection.addr(),
+            block_length,
+        }),
+    };
+
+    let mut check = Check::new(format!("sparse attention, blocks of {block_length}"));
+    let mut cycles = Vec::new();
+    for position in restarted_positions(tokens) {
+        let key = generator.vector(shape.key_length as usize, 2.0);
+        let query = generator.vector(shape.query_elements() as usize, 2.0);
+        bench.dev.write_buffer(&indexer.key, &key)?;
+        bench.dev.write_buffer(&indexer.query, &query)?;
+        let projections = generator.vector(heads.qkv_elements() as usize, 2.0);
+        bench.dev.write_buffer(&qkv, &projections)?;
+
+        let mut program = bench.launcher.program();
+        program.index_append(
+            &shape,
+            STYLE,
+            ROTATED_DIMENSIONS,
+            &indexer.append,
+            INDEXER_EPSILON,
+            position,
+        )?;
+        program.block_scores(&shape, &select, position)?;
+        program.block_select(&shape, &select, position)?;
+        program.rope_append(&heads, STYLE, ROTATED_DIMENSIONS, &append, position)?;
+        program.attention(&heads, position + 1, scale, &attention)?;
+        cycles.push(program.run()?.timing.execute_dur);
+
+        let context = format!("position {position}, ");
+        let rotated_query = bench.dev.download(&indexer.rotated_query)?;
+        if let Some(expected) = reference.step(position, &key, &query) {
+            check_rows(
+                &mut check,
+                &format!("{context}query "),
+                &expected,
+                &rotated_query,
+            );
+        }
+        let block_keys = bench.dev.download(&indexer.block_keys)?;
+        reference.check_block_keys(&mut check, &context, &block_keys);
+        let former_scores = core::mem::replace(&mut device_scores, bench.dev.download(&scores)?);
+        check_block_scores(
+            &mut check,
+            &shape,
+            position,
+            &rotated_query,
+            &block_keys,
+            &former_scores,
+            &device_scores,
+        );
+        let attended = attended_positions(&shape, &device_scores, position);
+        let former_masks = core::mem::replace(&mut device_masks, bench.dev.download(&selection)?);
+        check_selection(
+            &mut check,
+            &shape,
+            position,
+            &attended,
+            &former_masks,
+            &device_masks,
+        );
+        let rotated = bench.dev.download(&qkv)?;
+        check.absorb(check_attention(
+            &format!("sparse attention, position {position}"),
+            &heads,
+            &attended,
+            scale,
+            &rotated[..query_elements],
+            &bench.dev.download(&key_cache)?,
+            &bench.dev.download(&value_cache)?,
+            &bench.dev.download(&output)?,
+        ));
+    }
+    let runs = cycles.len();
+    Ok(check.report(&format!(
+        "{runs} tokens, median {} cycles",
+        median(&mut cycles)
     )))
 }
 

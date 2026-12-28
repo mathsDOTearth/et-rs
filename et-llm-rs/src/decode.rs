@@ -71,6 +71,21 @@
 //! a dilated causal convolution over the ring to the streams
 //! ([`DecodeLauncher::ngram_gate`], [`DecodeLauncher::ngram_inject`]).
 //!
+//! # Sparse attention
+//!
+//! An attention may read a selection of the cache positions, chosen in
+//! blocks of consecutive tokens by an indexer. From projections of its own,
+//! INDEX_APPEND maintains one short key for each complete block and rotates
+//! a query of the present token; BLOCK_SCORES scores every block against the
+//! query; BLOCK_SELECT marks the tokens of the blocks of the greatest score
+//! and those of the incomplete last block; and ATTENTION reads the marked
+//! positions ([`DecodeLauncher::index_append`],
+//! [`DecodeLauncher::block_scores`], [`DecodeLauncher::block_select`],
+//! [`DecodeAttentionBuffers::selection`]). The three operators are issued
+//! for every token, so that the operators of a decoding step do not depend
+//! on the position; they mark every position until more blocks are complete
+//! than an attention reads.
+//!
 //! # Weight formats
 //!
 //! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
@@ -116,33 +131,36 @@ use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
     BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
-    ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
-    DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
-    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_GATE_SIGMOID, DECODE_GATE_SILU,
-    DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_CONVERT_F16,
-    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
-    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
-    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
-    EvictArgs, GateArgs, MATVEC_SLOT_BYTES, MatvecArgs, NgramGateArgs, NgramInjectArgs,
+    BlockScoresArgs, BlockSelectArgs, ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
+    DECODE_ATTENTION_PREFETCH_FIRST_HEAD, DECODE_ATTENTION_VALUES_WITH_OUTPUT,
+    DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32,
+    DECODE_GATE_SIGMOID, DECODE_GATE_SILU, DECODE_OPERATOR_ATTENTION,
+    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT,
+    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
+    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
+    DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU,
+    DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE,
+    DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
+    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs,
+    IndexAppendArgs, MATVEC_SLOT_BYTES, MatvecArgs, NgramGateArgs, NgramInjectArgs,
     PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
     ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
     Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs,
     RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs,
-    StreamSumArgs, SwigluArgs, convolution_ring_row_offset, decode_attention_chunks,
-    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, delta_rule_state_bytes,
-    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
+    StreamSumArgs, SwigluArgs, block_key_bytes, convolution_ring_row_offset,
+    decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
+    delta_rule_state_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
     matvec_workspace_bytes, ngram_gate_offset, program_args_bytes, program_phase_allowed,
     program_phase_record_bytes, program_phase_record_offset, program_record_offset,
     q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset, q6_k_factor_byte_offset,
     q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset, q8_0_matrix_bytes,
     q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -2453,6 +2471,281 @@ pub fn ngram_inject_args(
     })
 }
 
+/// Shape of the block indexer of a sparse attention (see
+/// [`IndexAppendArgs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerShape {
+    /// Heads of the query; nonzero.
+    pub query_heads: u32,
+    /// Elements of a key and of one head of the query; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub key_length: u32,
+    /// Tokens of a block: 2, 4, 8 or 16.
+    pub block_length: u32,
+    /// Complete blocks that an attention reads at most; nonzero.
+    pub block_count: u32,
+    /// Capacity of the caches in positions; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub context: u32,
+}
+
+impl IndexerShape {
+    /// Checks the conditions stated for each field.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when one does not hold, or the elements of the query
+    /// exceed `u32`.
+    pub fn validate(&self) -> Result<()> {
+        check_whole_lines("key_length", self.key_length)?;
+        check_whole_lines("context", self.context)?;
+        if !selection_block_length_allowed(self.block_length) {
+            return Err(limit(format!(
+                "block_length ({}) must be 2, 4, 8 or 16",
+                self.block_length
+            )));
+        }
+        if self.query_heads == 0 || self.block_count == 0 {
+            return Err(limit(format!(
+                "query_heads ({}) and block_count ({}) must be nonzero",
+                self.query_heads, self.block_count
+            )));
+        }
+        if self.query_heads.checked_mul(self.key_length).is_none() {
+            return Err(limit(format!(
+                "{} query heads of {} elements exceed u32",
+                self.query_heads, self.key_length
+            )));
+        }
+        Ok(())
+    }
+
+    /// Elements of the query, `query_heads key_length`.
+    pub const fn query_elements(&self) -> u32 {
+        self.query_heads * self.key_length
+    }
+
+    /// Bytes of the keys of the tokens of an incomplete block,
+    /// `(block_length - 1) key_length` f32.
+    pub const fn open_key_bytes(&self) -> u64 {
+        (self.block_length as u64 - 1) * self.key_length as u64 * 4
+    }
+
+    /// Bytes of the block keys, a whole number of lines for each 16 blocks.
+    pub const fn block_key_bytes(&self) -> u64 {
+        block_key_bytes(self.context, self.block_length, self.key_length)
+    }
+
+    /// Bytes of the selection, and of the block scores.
+    pub const fn selection_bytes(&self) -> u64 {
+        selection_bytes(self.context, self.block_length)
+    }
+
+    fn check_position(&self, position: u32) -> Result<()> {
+        if position >= self.context {
+            return Err(limit(format!(
+                "position ({position}) must be below the context ({})",
+                self.context
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Device buffers of [`DECODE_OPERATOR_INDEX_APPEND`], in f32; see
+/// [`IndexAppendArgs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexAppendBuffers {
+    /// The key projection of the token, `key_length` elements.
+    pub key: u64,
+    /// The query projection, [`IndexerShape::query_elements`] elements.
+    pub query: u64,
+    /// The weights of the key normalisation, `key_length` elements.
+    pub key_norm: u64,
+    /// The weights of the query normalisation, `key_length` elements.
+    pub query_norm: u64,
+    /// Rotation table of [`rope_table`], at least `context
+    /// rotated_dimensions` f32; it may be that of the attention.
+    pub rope_table: DeviceRegion,
+    /// The keys of the incomplete block, [`IndexerShape::open_key_bytes`]
+    /// bytes. They and the block keys must be evicted once before their
+    /// first use ([`DecodeLauncher::evict`]).
+    pub open_keys: u64,
+    /// The block keys, [`IndexerShape::block_key_bytes`] bytes.
+    pub block_keys: u64,
+    /// The rotated query, [`IndexerShape::query_elements`] elements.
+    pub rotated_query: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_INDEX_APPEND`] for the token at
+/// `position`. The positions of a sequence are to be appended in ascending
+/// order from the first of a block.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
+/// invalid, `position` is not below `shape.context`, `rotated_dimensions`
+/// is zero, odd or above `key_length`, `epsilon` is negative or not finite,
+/// the table is smaller than its `context` rows, a buffer is zero, unaligned
+/// or overflows, or a buffer written overlaps another.
+pub fn index_append_args(
+    n_shires: u32,
+    shape: &IndexerShape,
+    style: RopeStyle,
+    rotated_dimensions: u32,
+    buffers: &IndexAppendBuffers,
+    epsilon: f32,
+    position: u32,
+) -> Result<IndexAppendArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    shape.check_position(position)?;
+    if rotated_dimensions == 0
+        || !rotated_dimensions.is_multiple_of(2)
+        || rotated_dimensions > shape.key_length
+    {
+        return Err(limit(format!(
+            "rotated_dimensions ({rotated_dimensions}) must be even, nonzero and at most \
+             key_length ({})",
+            shape.key_length
+        )));
+    }
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(limit(format!(
+            "epsilon ({epsilon}) must be finite and non-negative"
+        )));
+    }
+    let table_bytes = (u64::from(shape.context) * u64::from(rotated_dimensions)).saturating_mul(4);
+    if buffers.rope_table.size < table_bytes {
+        return Err(limit(format!(
+            "rope table of {} bytes is smaller than the {table_bytes} bytes of {} positions",
+            buffers.rope_table.size, shape.context
+        )));
+    }
+    let key_bytes = u64::from(shape.key_length) * 4;
+    let query_bytes = u64::from(shape.query_elements()) * 4;
+    let read = [
+        Extent::new("key", buffers.key, key_bytes).check()?,
+        Extent::new("query", buffers.query, query_bytes).check()?,
+        Extent::new("key_norm", buffers.key_norm, key_bytes).check()?,
+        Extent::new("query_norm", buffers.query_norm, key_bytes).check()?,
+        Extent::new("rope_table", buffers.rope_table.addr, table_bytes).check()?,
+    ];
+    let written = [
+        Extent::new("open_keys", buffers.open_keys, shape.open_key_bytes()).check()?,
+        Extent::new("block_keys", buffers.block_keys, shape.block_key_bytes()).check()?,
+        Extent::new("rotated_query", buffers.rotated_query, query_bytes).check()?,
+    ];
+    check_written_disjoint(&written, &read)?;
+    Ok(IndexAppendArgs {
+        operator: DECODE_OPERATOR_INDEX_APPEND,
+        n_shires,
+        key: buffers.key,
+        query: buffers.query,
+        key_norm: buffers.key_norm,
+        query_norm: buffers.query_norm,
+        rope_table: buffers.rope_table.addr,
+        open_keys: buffers.open_keys,
+        block_keys: buffers.block_keys,
+        rotated_query: buffers.rotated_query,
+        query_heads: shape.query_heads,
+        key_length: shape.key_length,
+        block_length: shape.block_length,
+        block_count: shape.block_count,
+        position,
+        context: shape.context,
+        style: style.code(),
+        rotated_dimensions,
+        epsilon_bits: epsilon.to_bits(),
+        inverse_length_bits: (1.0 / shape.key_length as f32).to_bits(),
+    })
+}
+
+/// Device buffers of [`DECODE_OPERATOR_BLOCK_SCORES`] and
+/// [`DECODE_OPERATOR_BLOCK_SELECT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSelectBuffers {
+    /// The rotated query ([`IndexAppendBuffers::rotated_query`]).
+    pub rotated_query: u64,
+    /// The block keys ([`IndexAppendBuffers::block_keys`]).
+    pub block_keys: u64,
+    /// The block scores, [`IndexerShape::selection_bytes`] bytes.
+    pub scores: u64,
+    /// The selection, [`IndexerShape::selection_bytes`] bytes.
+    pub selection: u64,
+}
+
+/// Arguments of [`DECODE_OPERATOR_BLOCK_SCORES`] for the token at
+/// `position`, without a prefetch.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
+/// invalid, `position` is not below `shape.context`, a buffer other than the
+/// selection is zero, unaligned or overflows, or the scores overlap another
+/// buffer.
+pub fn block_scores_args(
+    n_shires: u32,
+    shape: &IndexerShape,
+    buffers: &BlockSelectBuffers,
+    position: u32,
+) -> Result<BlockScoresArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    shape.check_position(position)?;
+    let query_bytes = u64::from(shape.query_elements()) * 4;
+    let read = [
+        Extent::new("rotated_query", buffers.rotated_query, query_bytes).check()?,
+        Extent::new("block_keys", buffers.block_keys, shape.block_key_bytes()).check()?,
+    ];
+    let scores = Extent::new("scores", buffers.scores, shape.selection_bytes()).check()?;
+    check_written_disjoint(&[scores], &read)?;
+    Ok(BlockScoresArgs {
+        operator: DECODE_OPERATOR_BLOCK_SCORES,
+        n_shires,
+        rotated_query: buffers.rotated_query,
+        block_keys: buffers.block_keys,
+        scores: buffers.scores,
+        query_heads: shape.query_heads,
+        key_length: shape.key_length,
+        block_length: shape.block_length,
+        block_count: shape.block_count,
+        position,
+        context: shape.context,
+        prefetch_lead_bytes: 0,
+        reserved: 0,
+    })
+}
+
+/// Arguments of [`DECODE_OPERATOR_BLOCK_SELECT`] for the token at
+/// `position`, which reads the scores and writes the selection.
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
+/// invalid, `position` is not below `shape.context`, or the scores or the
+/// selection are zero, unaligned, overflow or overlap.
+pub fn block_select_args(
+    n_shires: u32,
+    shape: &IndexerShape,
+    buffers: &BlockSelectBuffers,
+    position: u32,
+) -> Result<BlockSelectArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    shape.check_position(position)?;
+    let bytes = shape.selection_bytes();
+    let scores = Extent::new("scores", buffers.scores, bytes).check()?;
+    let selection = Extent::new("selection", buffers.selection, bytes).check()?;
+    check_written_disjoint(&[selection], &[scores])?;
+    Ok(BlockSelectArgs {
+        operator: DECODE_OPERATOR_BLOCK_SELECT,
+        n_shires,
+        scores: buffers.scores,
+        selection: buffers.selection,
+        block_length: shape.block_length,
+        block_count: shape.block_count,
+        position,
+        context: shape.context,
+    })
+}
+
 /// Heads of the gated delta rule (see [`DeltaRuleArgs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaRuleShape {
@@ -2677,6 +2970,18 @@ pub fn gate_args(
     })
 }
 
+/// The positions that an attention reads, as
+/// [`DecodeLauncher::block_select`] writes them (see
+/// [`DecodeAttentionArgs::selection`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionSelection {
+    /// Device address of the selection, of the bytes that
+    /// [`selection_bytes`] gives for the context of the caches.
+    pub masks: u64,
+    /// Tokens of a block of the selection: 2, 4, 8 or 16.
+    pub block_length: u32,
+}
+
 /// Device buffers of [`DECODE_OPERATOR_ATTENTION`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeAttentionBuffers {
@@ -2695,6 +3000,9 @@ pub struct DecodeAttentionBuffers {
     /// addresses by an earlier process is written back over the partial
     /// results of a split attention.
     pub workspace: DeviceRegion,
+    /// The positions attended to, common to the heads; `None` for every
+    /// position. A selection holds the last position at least.
+    pub selection: Option<PositionSelection>,
 }
 
 /// Arguments of [`DECODE_OPERATOR_ATTENTION`] over cache positions
@@ -2705,7 +3013,7 @@ pub struct DecodeAttentionBuffers {
 /// [`Error::Limit`] when `n_shires` is outside `1..=63`, `shape` is
 /// invalid, `positions` is zero or above `shape.context`, `scale` is zero
 /// or not finite after multiplication by `log2(e)`, the workspace is too
-/// small, a buffer is zero, unaligned or overflows, or two buffers overlap.
+/// small, the block length of the selection is not 2, 4, 8 or 16, a buffer is zero, unaligned or overflows, or two buffers overlap.
 pub fn decode_attention_args(
     n_shires: u32,
     shape: &HeadShape,
@@ -2747,6 +3055,23 @@ pub fn decode_attention_args(
             first.check_disjoint(*second)?;
         }
     }
+    let (selection, selection_block_length) = match buffers.selection {
+        Some(selection) => {
+            if !selection_block_length_allowed(selection.block_length) {
+                return Err(limit(format!(
+                    "block_length of the selection ({}) must be 2, 4, 8 or 16",
+                    selection.block_length
+                )));
+            }
+            let bytes = selection_bytes(shape.context, selection.block_length);
+            let masks = Extent::new("selection", selection.masks, bytes).check()?;
+            for extent in extents {
+                masks.check_disjoint(extent)?;
+            }
+            (selection.masks, selection.block_length)
+        }
+        None => (0, 0),
+    };
     Ok(DecodeAttentionArgs {
         operator: DECODE_OPERATOR_ATTENTION,
         n_shires,
@@ -2767,6 +3092,9 @@ pub fn decode_attention_args(
         cache_format: shape.cache_format.code(),
         prefetch_scope: DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
         value_prefetch: DECODE_ATTENTION_VALUES_WITH_SCORES,
+        selection,
+        selection_block_length,
+        reserved: 0,
     })
 }
 
@@ -3069,6 +3397,12 @@ pub enum DecodeOperator {
     StreamSum,
     NgramGate,
     NgramInject,
+    /// [`DECODE_OPERATOR_INDEX_APPEND`].
+    IndexAppend,
+    /// [`DECODE_OPERATOR_BLOCK_SCORES`].
+    BlockScores,
+    /// [`DECODE_OPERATOR_BLOCK_SELECT`].
+    BlockSelect,
 }
 
 impl DecodeOperator {
@@ -3098,6 +3432,9 @@ impl DecodeOperator {
         DecodeOperator::StreamSum,
         DecodeOperator::NgramGate,
         DecodeOperator::NgramInject,
+        DecodeOperator::IndexAppend,
+        DecodeOperator::BlockScores,
+        DecodeOperator::BlockSelect,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -3127,6 +3464,9 @@ impl DecodeOperator {
             DecodeOperator::StreamSum => DECODE_OPERATOR_STREAM_SUM,
             DecodeOperator::NgramGate => DECODE_OPERATOR_NGRAM_GATE,
             DecodeOperator::NgramInject => DECODE_OPERATOR_NGRAM_INJECT,
+            DecodeOperator::IndexAppend => DECODE_OPERATOR_INDEX_APPEND,
+            DecodeOperator::BlockScores => DECODE_OPERATOR_BLOCK_SCORES,
+            DecodeOperator::BlockSelect => DECODE_OPERATOR_BLOCK_SELECT,
         }
     }
 
@@ -3157,6 +3497,9 @@ impl DecodeOperator {
             DecodeOperator::StreamSum => "STREAM_SUM",
             DecodeOperator::NgramGate => "NGRAM_GATE",
             DecodeOperator::NgramInject => "NGRAM_INJECT",
+            DecodeOperator::IndexAppend => "INDEX_APPEND",
+            DecodeOperator::BlockScores => "BLOCK_SCORES",
+            DecodeOperator::BlockSelect => "BLOCK_SELECT",
         }
     }
 
@@ -3990,6 +4333,70 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.launch(DecodeOperator::NgramInject, &args)
     }
 
+    /// [`DECODE_OPERATOR_INDEX_APPEND`]; see [`index_append_args`].
+    ///
+    /// # Errors
+    /// As [`index_append_args`]; launch and transport errors.
+    pub fn index_append(
+        &self,
+        shape: &IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &IndexAppendBuffers,
+        epsilon: f32,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args = index_append_args(
+            self.n_shires,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            epsilon,
+            position,
+        )?;
+        self.launch(DecodeOperator::IndexAppend, &args)
+    }
+
+    /// [`DECODE_OPERATOR_BLOCK_SCORES`]; see [`block_scores_args`]. The block
+    /// keys are prefetched with the
+    /// [`attention_prefetch_lead_bytes`](Self::attention_prefetch_lead_bytes).
+    ///
+    /// # Errors
+    /// As [`block_scores_args`]; launch and transport errors.
+    pub fn block_scores(
+        &self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args = block_scores_args(self.n_shires, shape, buffers, position)?;
+        let args = self.block_scores_launch_args(args);
+        self.launch(DecodeOperator::BlockScores, &args)
+    }
+
+    /// [`DECODE_OPERATOR_BLOCK_SELECT`]; see [`block_select_args`].
+    ///
+    /// # Errors
+    /// As [`block_select_args`]; launch and transport errors.
+    pub fn block_select(
+        &self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<LaunchResult> {
+        let args = block_select_args(self.n_shires, shape, buffers, position)?;
+        self.launch(DecodeOperator::BlockSelect, &args)
+    }
+
+    /// `args` with the prefetch lead of the caches of an attention.
+    fn block_scores_launch_args(&self, args: BlockScoresArgs) -> BlockScoresArgs {
+        BlockScoresArgs {
+            prefetch_lead_bytes: self.attention_prefetch_lead_bytes.get(),
+            ..args
+        }
+    }
+
     /// [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -4569,6 +4976,60 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::NgramInject, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_INDEX_APPEND`]; see [`index_append_args`].
+    ///
+    /// # Errors
+    /// As [`index_append_args`]; [`Error::Limit`] when the program is full.
+    pub fn index_append(
+        &mut self,
+        shape: &IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &IndexAppendBuffers,
+        epsilon: f32,
+        position: u32,
+    ) -> Result<()> {
+        let args = index_append_args(
+            self.launcher.n_shires,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            epsilon,
+            position,
+        )?;
+        self.push(DecodeOperator::IndexAppend, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_BLOCK_SCORES`]; see [`block_scores_args`].
+    ///
+    /// # Errors
+    /// As [`block_scores_args`]; [`Error::Limit`] when the program is full.
+    pub fn block_scores(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        let args = block_scores_args(self.launcher.n_shires, shape, buffers, position)?;
+        let args = self.launcher.block_scores_launch_args(args);
+        self.push(DecodeOperator::BlockScores, &args, None)
+    }
+
+    /// Appends [`DECODE_OPERATOR_BLOCK_SELECT`]; see [`block_select_args`].
+    ///
+    /// # Errors
+    /// As [`block_select_args`]; [`Error::Limit`] when the program is full.
+    pub fn block_select(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        let args = block_select_args(self.launcher.n_shires, shape, buffers, position)?;
+        self.push(DecodeOperator::BlockSelect, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_SHORT_CONVOLUTION`]; see [`short_convolution_args`].
     ///
     /// # Errors
@@ -4747,6 +5208,30 @@ pub(crate) trait OperatorQueue {
         position: u32,
     ) -> Result<()>;
 
+    fn index_append(
+        &mut self,
+        shape: &IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &IndexAppendBuffers,
+        epsilon: f32,
+        position: u32,
+    ) -> Result<()>;
+
+    fn block_scores(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()>;
+
+    fn block_select(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()>;
+
     fn scaled_swiglu(
         &mut self,
         gate_up: u64,
@@ -4894,6 +5379,45 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
     ) -> Result<()> {
         DecodeLauncher::ngram_inject(*self, buffers, length, n_streams, convolution, position)
             .map(drop)
+    }
+
+    fn index_append(
+        &mut self,
+        shape: &IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &IndexAppendBuffers,
+        epsilon: f32,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::index_append(
+            *self,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            epsilon,
+            position,
+        )
+        .map(drop)
+    }
+
+    fn block_scores(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::block_scores(*self, shape, buffers, position).map(drop)
+    }
+
+    fn block_select(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeLauncher::block_select(*self, shape, buffers, position).map(drop)
     }
 
     fn scaled_swiglu(
@@ -5052,6 +5576,44 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         DecodeProgram::ngram_inject(self, buffers, length, n_streams, convolution, position)
     }
 
+    fn index_append(
+        &mut self,
+        shape: &IndexerShape,
+        style: RopeStyle,
+        rotated_dimensions: u32,
+        buffers: &IndexAppendBuffers,
+        epsilon: f32,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::index_append(
+            self,
+            shape,
+            style,
+            rotated_dimensions,
+            buffers,
+            epsilon,
+            position,
+        )
+    }
+
+    fn block_scores(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::block_scores(self, shape, buffers, position)
+    }
+
+    fn block_select(
+        &mut self,
+        shape: &IndexerShape,
+        buffers: &BlockSelectBuffers,
+        position: u32,
+    ) -> Result<()> {
+        DecodeProgram::block_select(self, shape, buffers, position)
+    }
+
     fn scaled_swiglu(
         &mut self,
         gate_up: u64,
@@ -5164,6 +5726,7 @@ mod tests {
                 addr: BASE + 0x40_0000,
                 size: shape.attention_workspace_bytes(),
             },
+            selection: None,
         };
         let unsplit = decode_attention_args(1, &shape, 64, 0.125, &buffers).unwrap();
         let split = split_decode_attention_args(unsplit, 1, 7).unwrap();
@@ -5628,6 +6191,126 @@ mod tests {
             };
             assert!(is_limit(build(&buffers, &invalid)));
         }
+    }
+
+    #[test]
+    fn indexer_arguments_require_the_shape_and_disjoint_outputs() {
+        let shape = IndexerShape {
+            query_heads: 4,
+            key_length: 128,
+            block_length: 4,
+            block_count: 512,
+            context: 4096,
+        };
+        // 1024 blocks: 64 lines of scores, and 128 lines of keys for each.
+        assert_eq!(shape.selection_bytes(), 4096);
+        assert_eq!(shape.block_key_bytes(), 0x8_0000);
+        assert_eq!(shape.open_key_bytes(), 3 * 512);
+        assert_eq!(shape.query_elements(), 512);
+        let rope_table = DeviceRegion {
+            addr: BASE + 0x100_0000,
+            size: 4096 * 128 * 4,
+        };
+        let buffers = IndexAppendBuffers {
+            key: BASE,
+            query: BASE + 512,
+            key_norm: BASE + 0x1000,
+            query_norm: BASE + 0x1200,
+            rope_table,
+            open_keys: BASE + 0x2000,
+            block_keys: BASE + 0x10_0000,
+            rotated_query: BASE + 0x3000,
+        };
+        let build = |shape: &IndexerShape, buffers: &IndexAppendBuffers, rotated, position| {
+            index_append_args(
+                32,
+                shape,
+                RopeStyle::Interleaved,
+                rotated,
+                buffers,
+                1e-6,
+                position,
+            )
+        };
+        let args = build(&shape, &buffers, 128, 4095).unwrap();
+        assert_eq!((args.position, args.context), (4095, 4096));
+        assert_eq!(f32::from_bits(args.inverse_length_bits), 1.0 / 128.0);
+        assert!(is_limit(build(&shape, &buffers, 128, 4096)));
+        for rotated in [0, 127, 130] {
+            assert!(is_limit(build(&shape, &buffers, rotated, 0)));
+        }
+        for invalid in [
+            IndexerShape {
+                block_length: 3,
+                ..shape
+            },
+            IndexerShape {
+                block_length: 1,
+                ..shape
+            },
+            IndexerShape {
+                block_count: 0,
+                ..shape
+            },
+            IndexerShape {
+                query_heads: 0,
+                ..shape
+            },
+            IndexerShape {
+                key_length: 100,
+                ..shape
+            },
+            IndexerShape {
+                context: 4100,
+                ..shape
+            },
+        ] {
+            assert!(is_limit(build(&invalid, &buffers, 16, 0)));
+        }
+        let mut overlapping = buffers;
+        overlapping.open_keys = buffers.query;
+        assert!(is_limit(build(&shape, &overlapping, 128, 0)));
+        overlapping = buffers;
+        overlapping.rotated_query = buffers.block_keys + 0x7_FFC0;
+        assert!(is_limit(build(&shape, &overlapping, 128, 0)));
+        overlapping = buffers;
+        overlapping.rope_table.size -= 4;
+        assert!(is_limit(build(&shape, &overlapping, 128, 0)));
+        for epsilon in [-1.0, f32::NAN, f32::INFINITY] {
+            assert!(is_limit(index_append_args(
+                32,
+                &shape,
+                RopeStyle::Interleaved,
+                128,
+                &buffers,
+                epsilon,
+                0
+            )));
+        }
+
+        let select = BlockSelectBuffers {
+            rotated_query: buffers.rotated_query,
+            block_keys: buffers.block_keys,
+            scores: BASE + 0x4000,
+            selection: BASE + 0x5000,
+        };
+        let scores = block_scores_args(32, &shape, &select, 7).unwrap();
+        assert_eq!((scores.block_count, scores.prefetch_lead_bytes), (512, 0));
+        assert!(block_select_args(32, &shape, &select, 7).is_ok());
+        assert!(is_limit(block_scores_args(32, &shape, &select, 4096)));
+        assert!(is_limit(block_select_args(32, &shape, &select, 4096)));
+        assert!(is_limit(block_scores_args(0, &shape, &select, 7)));
+        assert!(is_limit(block_select_args(64, &shape, &select, 7)));
+        let shared = BlockSelectBuffers {
+            selection: select.scores + 0xFC0,
+            ..select
+        };
+        assert!(is_limit(block_select_args(32, &shape, &shared, 7)));
+        let shared = BlockSelectBuffers {
+            scores: select.block_keys,
+            ..select
+        };
+        assert!(is_limit(block_scores_args(32, &shape, &shared, 7)));
     }
 
     #[test]
@@ -6827,6 +7510,7 @@ mod tests {
                 value_cache: third,
                 output: fourth,
                 workspace: whole,
+                selection: None,
             };
             assert!(overflows(decode_attention_args(
                 1, &shape, 1, 1.0, &buffers
@@ -7147,8 +7831,40 @@ mod tests {
                 addr: BASE + 0x40000,
                 size: shape.attention_workspace_bytes(),
             },
+            selection: None,
         };
         let args = decode_attention_args(4, &shape, 33, 0.125, &buffers).unwrap();
+        assert_eq!((args.selection, args.selection_block_length), (0, 0));
+        // One line of masks holds the 64 positions in blocks of four.
+        let select = |masks, block_length| DecodeAttentionBuffers {
+            selection: Some(PositionSelection {
+                masks,
+                block_length,
+            }),
+            ..buffers
+        };
+        let selected =
+            decode_attention_args(4, &shape, 33, 0.125, &select(BASE + 0x80000, 4)).unwrap();
+        assert_eq!(
+            (selected.selection, selected.selection_block_length),
+            (BASE + 0x80000, 4)
+        );
+        assert!(decode_attention_args(4, &shape, 33, 0.125, &select(BASE - 64, 4)).is_ok());
+        for (masks, block_length) in [
+            (BASE - 64, 2),
+            (BASE, 4),
+            (BASE + 0x40000, 4),
+            (BASE + 0x80004, 4),
+            (0, 4),
+            (BASE + 0x80000, 0),
+            (BASE + 0x80000, 3),
+            (BASE + 0x80000, 32),
+        ] {
+            let invalid = select(masks, block_length);
+            assert!(is_limit(decode_attention_args(
+                4, &shape, 33, 0.125, &invalid
+            )));
+        }
         assert_eq!(args.positions, 33);
         assert_eq!(
             f32::from_bits(args.scale_log2_bits),

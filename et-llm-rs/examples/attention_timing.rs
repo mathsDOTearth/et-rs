@@ -177,6 +177,7 @@ fn repeat_attention(
         value_cache: value_cache.addr(),
         output: output.addr(),
         workspace,
+        selection: None,
     };
 
     println!(

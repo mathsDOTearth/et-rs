@@ -75,6 +75,19 @@
 //! so a line prefetched by one hart and invalidated by another is reloaded
 //! on demand.
 //!
+//! With a `selection`, the positions attended to are those of its mask, and
+//! `0 .. n` above is replaced by them ([`Attended`]). The chunks remain
+//! ranges of the cache, so that an item reads the masks of its own chunk
+//! alone. The scores are computed for the cache blocks that hold a position
+//! of the selection, in runs of consecutive blocks, and the output is
+//! accumulated over runs of consecutive positions; the lines of the caches
+//! and scores outside these runs are not read. Each run is prefetched by a
+//! prefetch of its own, begun before the preceding run is processed, and
+//! the values always during the first pass of the output. A chunk without a
+//! position of the selection publishes `m = -1e30` and zeros for `l` and
+//! `o`, whose weight in the combination is zero; a minimum of `-inf` would
+//! give the difference of two infinities there.
+//!
 //! Registers of an item: scores f0..f3 (two accumulator pairs, for even and
 //! odd dimensions), keys f4..f7, broadcast queries f8, f9; output of four
 //! lines f0..f7 (a pair per line), or of one line f0..f3 (two pairs, for even
@@ -84,6 +97,7 @@
 //! `m_c'` f2; `l_c'` f3; `M'` f4; the factors `2^(M - M')` f5 and
 //! `2^(m_c' - M')` f6; `o_c',r` f7, f8.
 
+use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
 
 use et_kernel::cache::{
@@ -98,7 +112,7 @@ use et_llm::abi::{
     DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
     DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
     decode_attention_chunks, decode_attention_record_lines, decode_attention_record_offset,
-    decode_attention_scores_offset,
+    decode_attention_scores_offset, selection_block_length_allowed, selection_mask_offset,
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
@@ -112,6 +126,9 @@ use crate::{
 
 /// Bit pattern of f32 negative infinity.
 const NEGATIVE_INFINITY_BITS: u32 = 0xFF80_0000;
+/// Bit pattern of the f32 `-1e30`: the maximum of a chunk without a position
+/// attended to, below every score.
+const EMPTY_MAXIMUM_BITS: u32 = (-1e30_f32).to_bits();
 /// Positions of one block, and lanes of one line.
 const BLOCK: usize = DECODE_BLOCK as usize;
 /// Output lines accumulated together in one pass over the positions of an
@@ -139,7 +156,10 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && line_aligned(args.key_cache)
         && line_aligned(args.value_cache)
         && line_aligned(args.output)
-        && line_aligned(args.workspace);
+        && line_aligned(args.workspace)
+        && (args.selection == 0
+            || (line_aligned(args.selection)
+                && selection_block_length_allowed(args.selection_block_length)));
     let chunks = decode_attention_chunks(args.positions, args.chunk_blocks);
     if !valid || (chunks > 1 && args.epoch == 0) {
         return STATUS_BAD_ARGUMENTS;
@@ -184,6 +204,130 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
     0
 }
 
+/// The positions of one chunk that an item attends to, relative to the first
+/// position of the chunk: all of them, or those of a selection.
+struct Attended {
+    /// Address of the masks of the selection; zero for every position.
+    masks: usize,
+    /// Tokens of a block of the selection; one without a selection.
+    block_length: usize,
+    /// Binary logarithm of `block_length`.
+    block_shift: u32,
+    /// First cache block of the chunk.
+    first_block: usize,
+    /// Cache blocks of the chunk; nonzero.
+    blocks: usize,
+    /// Positions of the chunk, the last of them in the last block.
+    positions: usize,
+}
+
+impl Attended {
+    /// Every bit of a mask.
+    const FULL: u32 = 0xFFFF;
+
+    /// Address of the mask of block `block` of the chunk:
+    /// `et_llm::abi::selection_mask_offset`, with the division replaced by
+    /// a shift.
+    #[inline(always)]
+    fn mask_address(&self, block: usize) -> usize {
+        let cache_block = self.first_block + block;
+        self.masks
+            + (cache_block >> self.block_shift) * LINE
+            + (cache_block & (self.block_length - 1)) * 2
+    }
+
+    /// Invalidates the lines of the chunk's masks, if there is a selection.
+    ///
+    /// # Safety
+    /// The selection must be valid for the chunk, and written by no hart
+    /// during the operator.
+    unsafe fn invalidate(&self) {
+        if self.masks != 0 {
+            let first = self.mask_address(0);
+            let last = self.mask_address(self.blocks - 1);
+            // SAFETY: per the caller.
+            unsafe { cache_invalidate(first, last + 2 - first) };
+        }
+    }
+
+    /// The positions of block `block`, below `blocks`, that are attended to,
+    /// one bit each.
+    ///
+    /// # Safety
+    /// As for [`Attended::invalidate`], which must precede.
+    #[inline(always)]
+    unsafe fn mask(&self, block: usize) -> u32 {
+        let remaining = self.positions - block * BLOCK;
+        let present = if remaining >= BLOCK {
+            Self::FULL
+        } else {
+            (1 << remaining) - 1
+        };
+        if self.masks == 0 {
+            present
+        } else {
+            // SAFETY: per the caller.
+            present & u32::from(unsafe { *(self.mask_address(block) as *const u16) })
+        }
+    }
+
+    /// The first run of consecutive blocks, at or after `from`, that each
+    /// hold a position attended to.
+    ///
+    /// # Safety
+    /// As for [`Attended::mask`].
+    unsafe fn block_run(&self, from: usize) -> Option<Range<usize>> {
+        if self.masks == 0 {
+            return (from < self.blocks).then_some(from..self.blocks);
+        }
+        // SAFETY: per the caller; every block is below `blocks`.
+        unsafe {
+            let start = (from..self.blocks).find(|&block| self.mask(block) != 0)?;
+            let end = (start..self.blocks)
+                .find(|&block| self.mask(block) == 0)
+                .unwrap_or(self.blocks);
+            Some(start..end)
+        }
+    }
+
+    /// The first run of consecutive positions attended to, at or after
+    /// `from`.
+    ///
+    /// # Safety
+    /// As for [`Attended::mask`].
+    unsafe fn position_run(&self, from: usize) -> Option<Range<usize>> {
+        if from >= self.positions {
+            return None;
+        }
+        if self.masks == 0 {
+            return Some(from..self.positions);
+        }
+        // SAFETY: per the caller; every block is below `blocks`.
+        unsafe {
+            let mut block = from / BLOCK;
+            let mut members = self.mask(block) & (Self::FULL << (from % BLOCK));
+            while members == 0 {
+                block += 1;
+                if block >= self.blocks {
+                    return None;
+                }
+                members = self.mask(block);
+            }
+            let first = members.trailing_zeros() as usize;
+            let start = block * BLOCK + first;
+            let mut gaps = !self.mask(block) & Self::FULL & (Self::FULL << first);
+            while gaps == 0 {
+                block += 1;
+                if block >= self.blocks {
+                    return Some(start..self.positions);
+                }
+                gaps = !self.mask(block) & Self::FULL;
+            }
+            Some(start..block * BLOCK + gaps.trailing_zeros() as usize)
+        }
+    }
+}
+
 /// Computes chunk `chunk` of query head `head`, of `chunks` chunks: with
 /// one chunk, the head's output; otherwise the chunk's record, published
 /// under the launch epoch. The caches hold f16 elements if `F16`, f32
@@ -226,8 +370,27 @@ unsafe fn attend_one_chunk<const F16: bool>(
         + kv_head * context * value_row_bytes
         + first_block * head_dim * dimension_bytes;
     let values = args.value_cache as usize + (kv_head * context + first_position) * value_row_bytes;
-    let key_bytes = blocks * head_dim * dimension_bytes;
-    let value_bytes = positions * value_row_bytes;
+    let block_key_bytes = head_dim * dimension_bytes;
+    let selected = args.selection != 0;
+    let block_length = if selected {
+        args.selection_block_length
+    } else {
+        1
+    };
+    let attended = Attended {
+        masks: args.selection as usize,
+        block_length: block_length as usize,
+        block_shift: block_length.trailing_zeros(),
+        first_block,
+        blocks,
+        positions,
+    };
+    debug_assert!(
+        !selected
+            || attended.mask_address(0)
+                == args.selection as usize
+                    + selection_mask_offset(first_block as u32, block_length) as usize
+    );
     let prefetches =
         args.prefetch_scope == DECODE_ATTENTION_PREFETCH_EVERY_HEAD || head.is_multiple_of(group);
     let prefetch_lead = if prefetches {
@@ -238,7 +401,6 @@ unsafe fn attend_one_chunk<const F16: bool>(
     let scores = args.workspace as usize
         + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
         + first_position * 4;
-    let scores_bytes = blocks * LINE;
     let mut line_buffer = LineBuffer::new();
     #[cfg(feature = "attention-timing")]
     let delay = timing::delay_late_chunk(args.epoch, chunk, chunks);
@@ -249,63 +411,124 @@ unsafe fn attend_one_chunk<const F16: bool>(
     // instructions uses no floating point.
     unsafe {
         cache_invalidate(query, row_bytes);
-        cache_invalidate(keys, key_bytes);
-        cache_invalidate(values, value_bytes);
-        cache_invalidate(scores, scores_bytes);
-        let mut key_prefetch = RollingPrefetch::start(keys, keys + key_bytes, prefetch_lead);
-        let values_with_scores = args.value_prefetch == DECODE_ATTENTION_VALUES_WITH_SCORES;
-        let mut value_prefetch = RollingPrefetch::start(
-            values,
-            values + value_bytes,
-            if values_with_scores { prefetch_lead } else { 0 },
-        );
+        attended.invalidate();
+        let first_blocks = attended.block_run(0);
+        let first_positions = attended.position_run(0);
+        let mut run = first_blocks.clone();
+        while let Some(run_blocks) = run {
+            cache_invalidate(
+                keys + run_blocks.start * block_key_bytes,
+                run_blocks.len() * block_key_bytes,
+            );
+            cache_invalidate(scores + run_blocks.start * LINE, run_blocks.len() * LINE);
+            run = attended.block_run(run_blocks.end);
+        }
+        let mut run = first_positions.clone();
+        while let Some(run_positions) = run {
+            cache_invalidate(
+                values + run_positions.start * value_row_bytes,
+                run_positions.len() * value_row_bytes,
+            );
+            run = attended.position_run(run_positions.end);
+        }
+        let prefetch_keys = |run: &Option<Range<usize>>| {
+            let (start, end, lead) = match run {
+                Some(blocks) => (blocks.start, blocks.end, prefetch_lead),
+                None => (0, 0, 0),
+            };
+            RollingPrefetch::start(
+                keys + start * block_key_bytes,
+                keys + end * block_key_bytes,
+                lead,
+            )
+        };
+        let prefetch_values = |run: &Option<Range<usize>>| {
+            let (start, end, lead) = match run {
+                Some(positions) => (positions.start, positions.end, prefetch_lead),
+                None => (0, 0, 0),
+            };
+            RollingPrefetch::start(
+                values + start * value_row_bytes,
+                values + end * value_row_bytes,
+                lead,
+            )
+        };
+        let mut key_prefetch = prefetch_keys(&first_blocks);
+        // Without a selection there is one run, and the offset of a key from
+        // `keys` is that of its value request from `values`.
+        let values_with_scores =
+            args.value_prefetch == DECODE_ATTENTION_VALUES_WITH_SCORES && !selected;
+        let mut value_prefetch = prefetch_values(if values_with_scores {
+            &first_positions
+        } else {
+            &None
+        });
 
         // s = (q . K) scale log2(e), 16 positions at a time.
         broadcast_ps_bits(args.scale_log2_bits, 31);
-        for block in 0..blocks {
-            for register in 0..4 {
-                broadcast_ps_bits(0, register);
-            }
-            let block_keys = keys + block * head_dim * dimension_bytes;
-            for group in (0..head_dim).step_by(BLOCK) {
-                let group_keys = block_keys + group * dimension_bytes;
-                key_prefetch.advance(group_keys);
-                value_prefetch.advance(values + (group_keys - keys));
-                for dimension in (group..group + BLOCK).step_by(2) {
-                    let dimension_keys = block_keys + dimension * dimension_bytes;
-                    if F16 {
-                        score_two_dimensions_f16(dimension_keys, query + dimension * 4);
-                    } else {
-                        score_two_dimensions(dimension_keys, query + dimension * 4);
+        let mut run = first_blocks.clone();
+        while let Some(run_blocks) = run {
+            run = attended.block_run(run_blocks.end);
+            let next_key_prefetch = prefetch_keys(&run);
+            for block in run_blocks {
+                for register in 0..4 {
+                    broadcast_ps_bits(0, register);
+                }
+                let block_keys = keys + block * block_key_bytes;
+                for group in (0..head_dim).step_by(BLOCK) {
+                    let group_keys = block_keys + group * dimension_bytes;
+                    key_prefetch.advance(group_keys);
+                    value_prefetch.advance(values + (group_keys - keys));
+                    for dimension in (group..group + BLOCK).step_by(2) {
+                        let dimension_keys = block_keys + dimension * dimension_bytes;
+                        if F16 {
+                            score_two_dimensions_f16(dimension_keys, query + dimension * 4);
+                        } else {
+                            score_two_dimensions(dimension_keys, query + dimension * 4);
+                        }
                     }
                 }
+                fadd_ps::<0, 0, 2>();
+                fadd_ps::<1, 1, 3>();
+                fmul_ps::<0, 0, 31>();
+                fmul_ps::<1, 1, 31>();
+                store_ps(0, scores + block * LINE);
+                store_ps(1, scores + block * LINE + HIGH_HALF);
+                // Positions of the block that are not attended to: those
+                // beyond the last, and those of blocks not selected.
+                let mut excluded = !attended.mask(block) & Attended::FULL;
+                while excluded != 0 {
+                    let position = block * BLOCK + excluded.trailing_zeros() as usize;
+                    write_volatile((scores + position * 4) as *mut u32, NEGATIVE_INFINITY_BITS);
+                    excluded &= excluded - 1;
+                }
             }
-            fadd_ps::<0, 0, 2>();
-            fadd_ps::<1, 1, 3>();
-            fmul_ps::<0, 0, 31>();
-            fmul_ps::<1, 1, 31>();
-            store_ps(0, scores + block * LINE);
-            store_ps(1, scores + block * LINE + HIGH_HALF);
+            key_prefetch = next_key_prefetch;
         }
         value_prefetch.finish();
-        // With `DECODE_ATTENTION_VALUES_WITH_OUTPUT` the value rows are
-        // requested from here, ahead of the first pass over the positions.
+        // Otherwise the value rows are requested from here, ahead of the
+        // first pass over the positions.
         if !values_with_scores {
-            value_prefetch = RollingPrefetch::start(values, values + value_bytes, prefetch_lead);
-        }
-        // Positions beyond the last of the final block are excluded.
-        for position in positions..blocks * BLOCK {
-            write_volatile((scores + position * 4) as *mut u32, NEGATIVE_INFINITY_BITS);
+            value_prefetch = prefetch_values(&first_positions);
         }
 
         // m = max_t s[t], into every lane of f20.
-        broadcast_ps_bits(NEGATIVE_INFINITY_BITS, 0);
-        broadcast_ps_bits(NEGATIVE_INFINITY_BITS, 1);
-        for block in 0..blocks {
-            load_ps(2, scores + block * LINE);
-            load_ps(3, scores + block * LINE + HIGH_HALF);
-            fmax_ps::<0, 0, 2>();
-            fmax_ps::<1, 1, 3>();
+        let maximum_floor = if first_blocks.is_some() {
+            NEGATIVE_INFINITY_BITS
+        } else {
+            EMPTY_MAXIMUM_BITS
+        };
+        broadcast_ps_bits(maximum_floor, 0);
+        broadcast_ps_bits(maximum_floor, 1);
+        let mut run = first_blocks.clone();
+        while let Some(run_blocks) = run {
+            run = attended.block_run(run_blocks.end);
+            for block in run_blocks {
+                load_ps(2, scores + block * LINE);
+                load_ps(3, scores + block * LINE + HIGH_HALF);
+                fmax_ps::<0, 0, 2>();
+                fmax_ps::<1, 1, 3>();
+            }
         }
         fmax_ps::<0, 0, 1>();
         reduce_lanes_ps::<20, 0, 1, false>(&mut line_buffer);
@@ -314,18 +537,22 @@ unsafe fn attend_one_chunk<const F16: bool>(
         // f21.
         broadcast_ps_bits(0, 4);
         broadcast_ps_bits(0, 5);
-        for block in 0..blocks {
-            let line = scores + block * LINE;
-            load_ps(2, line);
-            load_ps(3, line + HIGH_HALF);
-            fsub_ps::<2, 2, 20>();
-            fsub_ps::<3, 3, 20>();
-            fexp_ps(2);
-            fexp_ps(3);
-            store_ps(2, line);
-            store_ps(3, line + HIGH_HALF);
-            fadd_ps::<4, 4, 2>();
-            fadd_ps::<5, 5, 3>();
+        let mut run = first_blocks.clone();
+        while let Some(run_blocks) = run {
+            run = attended.block_run(run_blocks.end);
+            for block in run_blocks {
+                let line = scores + block * LINE;
+                load_ps(2, line);
+                load_ps(3, line + HIGH_HALF);
+                fsub_ps::<2, 2, 20>();
+                fsub_ps::<3, 3, 20>();
+                fexp_ps(2);
+                fexp_ps(3);
+                store_ps(2, line);
+                store_ps(3, line + HIGH_HALF);
+                fadd_ps::<4, 4, 2>();
+                fadd_ps::<5, 5, 3>();
+            }
         }
         fadd_ps::<4, 4, 5>();
         reduce_lanes_ps::<21, 4, 5, true>(&mut line_buffer);
@@ -356,32 +583,42 @@ unsafe fn attend_one_chunk<const F16: bool>(
                 broadcast_ps_bits(0, register);
             }
             let column = values + line * dimension_bytes;
-            let mut position = 0;
-            while position + 2 <= positions {
-                let probabilities = scores + position * 4;
-                let row = column + position * value_row_bytes;
-                value_prefetch.advance(values + (position + 2) * value_row_bytes);
-                match (tile, F16) {
-                    (TILE_LINES, true) => {
-                        accumulate_tile_two_positions_f16(probabilities, row, value_row_bytes);
+            let mut run = first_positions.clone();
+            while let Some(run_positions) = run {
+                run = attended.position_run(run_positions.end);
+                // The first pass requests the value rows; the later ones
+                // find them in L2.
+                let next_value_prefetch = prefetch_values(if line == 0 { &run } else { &None });
+                let mut position = run_positions.start;
+                while position + 2 <= run_positions.end {
+                    let probabilities = scores + position * 4;
+                    let row = column + position * value_row_bytes;
+                    value_prefetch.advance(values + (position + 2) * value_row_bytes);
+                    match (tile, F16) {
+                        (TILE_LINES, true) => {
+                            accumulate_tile_two_positions_f16(probabilities, row, value_row_bytes);
+                        }
+                        (TILE_LINES, false) => {
+                            accumulate_tile_two_positions(probabilities, row, value_row_bytes);
+                        }
+                        (_, true) => {
+                            accumulate_two_positions_f16(probabilities, row, value_row_bytes);
+                        }
+                        (_, false) => accumulate_two_positions(probabilities, row, value_row_bytes),
                     }
-                    (TILE_LINES, false) => {
-                        accumulate_tile_two_positions(probabilities, row, value_row_bytes);
+                    position += 2;
+                }
+                if position < run_positions.end {
+                    let probability = scores + position * 4;
+                    let row = column + position * value_row_bytes;
+                    match (tile, F16) {
+                        (TILE_LINES, true) => accumulate_tile_one_position_f16(probability, row),
+                        (TILE_LINES, false) => accumulate_tile_one_position(probability, row),
+                        (_, true) => accumulate_one_position_f16(probability, row),
+                        (_, false) => accumulate_one_position(probability, row),
                     }
-                    (_, true) => accumulate_two_positions_f16(probabilities, row, value_row_bytes),
-                    (_, false) => accumulate_two_positions(probabilities, row, value_row_bytes),
                 }
-                position += 2;
-            }
-            if position < positions {
-                let probability = scores + position * 4;
-                let row = column + position * value_row_bytes;
-                match (tile, F16) {
-                    (TILE_LINES, true) => accumulate_tile_one_position_f16(probability, row),
-                    (TILE_LINES, false) => accumulate_tile_one_position(probability, row),
-                    (_, true) => accumulate_one_position_f16(probability, row),
-                    (_, false) => accumulate_one_position(probability, row),
-                }
+                value_prefetch = next_value_prefetch;
             }
             if tile == 1 {
                 // The even and odd positions of the single line.
@@ -416,7 +653,11 @@ unsafe fn attend_one_chunk<const F16: bool>(
 
         #[cfg(feature = "attention-timing")]
         let computed = timestamp();
-        cache_writeback(scores, scores_bytes);
+        let mut run = first_blocks;
+        while let Some(run_blocks) = run {
+            cache_writeback(scores + run_blocks.start * LINE, run_blocks.len() * LINE);
+            run = attended.block_run(run_blocks.end);
+        }
         if chunks == 1 {
             cache_writeback(destination, row_bytes);
         } else {
@@ -712,7 +953,7 @@ mod timing {
 /// `keys` must address two readable lines and `query` two readable f32;
 /// f0..f3 hold the accumulators and f4..f9 no live values.
 #[inline(always)]
-unsafe fn score_two_dimensions(keys: usize, query: usize) {
+pub(crate) unsafe fn score_two_dimensions(keys: usize, query: usize) {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(

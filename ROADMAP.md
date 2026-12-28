@@ -186,7 +186,9 @@ cycle).
       reads every earlier token: logits within 2.2e-5 at the 24 positions
       compared, and 13.2 tokens/s. The 81 stream mixers take 22% of the phase cycles.
 - [ ] The block indexer of the sparse attention, and attention over the
-      selected positions.
+      selected positions. Implemented with three operators (the block keys and
+      the query, the scores, the selection), a selection in the arguments of
+      the attention, and in the decoder; to be verified on hardware.
 
 ### Afterwards: prompt processing (milestone 8)
 

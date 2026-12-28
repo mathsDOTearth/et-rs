@@ -57,7 +57,7 @@ use et_llm::abi::{
 use crate::{LINE, STATUS_BAD_ARGUMENTS, Worker, line_aligned, whole_lines};
 
 /// Indices of the two dimensions of pair `pair` within a head.
-fn pair_dimensions(style: u32, pair: usize, pairs: usize) -> (usize, usize) {
+pub(crate) fn pair_dimensions(style: u32, pair: usize, pairs: usize) -> (usize, usize) {
     if style == DECODE_ROPE_HALVES {
         (pair, pair + pairs)
     } else {
@@ -67,7 +67,7 @@ fn pair_dimensions(style: u32, pair: usize, pairs: usize) -> (usize, usize) {
 
 /// The pair of dimension `dimension`, below `2 pairs`, and whether the
 /// dimension is the first of its pair.
-fn dimension_pair(style: u32, dimension: usize, pairs: usize) -> (usize, bool) {
+pub(crate) fn dimension_pair(style: u32, dimension: usize, pairs: usize) -> (usize, bool) {
     if style == DECODE_ROPE_HALVES {
         (dimension % pairs, dimension < pairs)
     } else {
