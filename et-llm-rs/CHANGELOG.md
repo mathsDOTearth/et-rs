@@ -28,8 +28,9 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   The products of the model, except those of routed experts, are matrix-matrix
   products over the batch, as is SwiGLU a single phase; the other operators run
   once per token. The logits are those of the last token. Verified in the
-  emulator through et-llama, for models of the structure of Qwen3.5, Qwen3.6
-  and Qwen 4; not yet run on hardware.
+  emulator and on aifoundry3 through et-llama, where batches of 32 tokens
+  raise the prompt rate of Qwen2.5 0.5B from 100.5 to 379.0 tokens/s, of
+  Qwen3.5 0.8B from 76.2 to 287.0, and of Qwen 4 35B-A3B from 14.4 to 42.8.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.

@@ -226,7 +226,11 @@ Complete; published 2026-12-28.
       and not DRAM, limits the rate, which leaves room for improvement.
 - [x] The decoder over a batch (`Decoder::step_batch`): the products and SwiGLU
       for all tokens, the other operators once per token. Verified in the
-      emulator through et-llama (2026-12-28); not yet measured on hardware.
+      emulator and on aifoundry3 through et-llama (2026-12-28, 02ff89e): batches
+      of 32 tokens raise the prompt rate of Qwen2.5 0.5B from 100.5 to 379.0
+      tokens/s, of Qwen3.5 0.8B from 76.2 to 287.0, and of Qwen 4 from 14.4 to
+      42.8. The roadmap of et-llama has the shares of the operators that
+      remain once per token.
 - [ ] Prefill attention with `seq_q < seq_kv` under causal masking, and the
       other operators over a batch.
 
