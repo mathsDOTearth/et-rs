@@ -312,21 +312,50 @@ Complete; published 2026-12-28.
       This also gives one pass over the matrices per token in place of two.
       Verified in the emulator on one shire and on two (`deferred`); to be
       measured on hardware.
-- [ ] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
+- [x] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
       reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
       phases take 53 to 58 M. Part of the difference is due to products of
       fewer row groups than workers: the QKV product of 12288 rows has 768, and
       leaves 256 of the 1024 workers idle. Independent consecutive products
       now run without a barrier between them, each beginning at the worker
-      after the last item of the preceding one. From the measured cycles of
-      the products concerned, a saving of about 2 M cycles per token (4 %) is
-      estimated; to be measured on hardware (`joined`).
+      after the last item of the preceding one. A saving of about 2 M cycles
+      per token (4 %) was estimated. On aifoundry3 (`joined`, 32 shires) the
+      projections of a Gated DeltaNet layer take 169 k cycles in place of
+      210 k, those of an attention layer with its indexer 174 k in place of
+      205 k, and the router with the shared expert 73 k in place of 94 k. In
+      the device tests of et-llama a position of Qwen 4 takes 44.6 M cycles,
+      after 46.3 to 48.1 M in earlier runs, and one with sparse attention
+      45.1 M, after 48.1 to 49.4 M. In the profile of a generated token
+      (prompt of 529 tokens) the QKV product and the write gate take 10.7 M
+      cycles in place of 10.9 to 11.3 M in earlier runs, and the router with the
+      shared expert 2.1 M in place of 2.6 M: a saving of about 1 M (2 %), half
+      of the estimate.
+- [ ] Joined products of routed experts (2026-12-28): the down projections of
+      the routed experts add the output of that of the shared expert, and are
+      joined to it by a flag for each output line. All of these products occupy
+      every worker, so that only the barrier and the wait for the slowest
+      worker are saved. Verified in the emulator on one shire and on two; to be
+      measured on hardware (`joined`, `down` cases).
+- [ ] Division of the attention of one token: on aifoundry3 (`divisions`)
+      the automatic choice is within 5 % of the best of those measured, except
+      for 16 heads of 256 over 500 positions (130 k cycles with chunks of two
+      blocks, 114 k with one) and 32 heads of 128 over 2000 (202 k with four,
+      181 k with six). A second run gives the same two exceptions (127 k
+      against 114 k, and 231 k against 208 k). With selected blocks the
+      automatic choice, which counts all positions rather than those
+      selected, is up to 19 % dearer than chunks of three blocks (32 heads of
+      128, 365 of 509 positions: 148 k against 125 k). The rule does not yet
+      depend on the head dimension.
 - [ ] Overlapping misses in the elementwise operators (2026-12-28): the
       normalisation of the streams (81 phases of 25.2 k cycles per token of
       Qwen 4) and the router (40 of 41 k) waited for memory once per line. They
       now use one strided cache operation per vector and prefetch their lines
-      to L2, as do the sum of streams, SwiGLU and the gates. To be measured on
-      hardware.
+      to L2, as do the sum of streams, SwiGLU and the gates. Launched alone on
+      aifoundry3, where the launch accounts for most of the time, the effect
+      is small: the normalisation of four streams with an addend takes 53.9 k
+      cycles (58.5 k before), without one 50.8 k (50.5 k), that of 65 streams
+      86.8 k (78.2 k), and the router 71.5 k (73 to 76 k). The cycles per phase
+      within Qwen 4 remain to be measured, and decide the matter.
 
 ### Properties to preserve
 

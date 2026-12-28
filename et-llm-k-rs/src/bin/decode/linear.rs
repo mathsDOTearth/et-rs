@@ -81,6 +81,14 @@
 //! leaves the output line NaN and the launch returns
 //! `STATUS_COMBINE_TIMEOUT`.
 //!
+//! # Joined products
+//!
+//! A product of a program whose addend is the output of the product joined
+//! before it awaits, for each output line, the flag that the other product
+//! raises once it has written that line back (`et_llm::abi::ProgramArgs`).
+//! The addend is the last term of the sum, so that the wait falls after all
+//! other work on the line, and the result is that of separate phases.
+//!
 //! # Routed products
 //!
 //! `DECODE_OPERATOR_ROUTED_MATVEC` is a product whose matrix is composed of
@@ -115,7 +123,8 @@ use et_kernel::simd::{broadcast_ps_bits, fadd_ps, fmul_ps, load_ps, store_ps};
 use et_kernel::timestamp;
 use et_llm::abi::{
     ConvertF16Args, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
-    DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, MatvecArgs, Q4_K_BLOCK_COLUMNS,
+    DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, MATVEC_AWAITS_LINE_FLAGS,
+    MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MatvecArgs, Q4_K_BLOCK_COLUMNS,
     Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
     Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_SLOTS, RoutedMatvecArgs,
     matvec_partial_offset, matvec_splits, routed_matvec_slots,
@@ -326,7 +335,8 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         && line_aligned(args.input)
         && line_aligned(args.output)
         && (args.addend == 0 || line_aligned(args.addend))
-        && (args.first_worker as usize) < worker.count;
+        && (args.first_worker as usize) < worker.count
+        && line_flags_valid(args);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
@@ -356,21 +366,25 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         }
         // SAFETY: the input vector has `cols` f32.
         unsafe { cache_invalidate(args.input as usize, product.cols * 4) };
+        let mut status = 0;
         for group in groups_of_worker {
             // SAFETY: the launcher validated every buffer for the shape; the
             // output line of the group belongs to this worker alone.
             unsafe {
                 product.partial_sums(group, product.all_columns());
-                product.finish(group);
+                if !product.finish(group) {
+                    status = STATUS_COMBINE_TIMEOUT;
+                }
             }
         }
-        return 0;
+        return status;
     }
 
     // Item `whole_groups + j` is split row group `j / splits` (row group
     // `whole_groups + j / splits`) over split `j % splits`.
     let items = whole_groups + (groups - whole_groups) * product.splits;
     let mut input_current = false;
+    let mut status = 0;
     for item in worker.items_from(first_worker, items) {
         if item < whole_groups {
             // SAFETY: as above; the output line of the group belongs to this
@@ -381,7 +395,9 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
                     input_current = true;
                 }
                 product.partial_sums(item, product.all_columns());
-                product.finish(item);
+                if !product.finish(item) {
+                    status = STATUS_COMBINE_TIMEOUT;
+                }
             }
             continue;
         }
@@ -399,7 +415,6 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
             }
         }
     }
-    let mut status = 0;
     for item in worker.items_from(first_worker, items) {
         if item < whole_groups {
             continue;
@@ -419,11 +434,50 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
                     broadcast_ps_bits(QUIET_NAN_BITS, 1);
                     status = STATUS_COMBINE_TIMEOUT;
                 }
-                product.finish(group);
+                if !product.finish(group) {
+                    status = STATUS_COMBINE_TIMEOUT;
+                }
             }
         }
     }
     status
+}
+
+/// Whether the line flags of `args`, if it raises or awaits them, are
+/// aligned and have an epoch. A product does not do both, for which it would
+/// need two sets of flags.
+fn line_flags_valid(args: &MatvecArgs) -> bool {
+    match args.links & (MATVEC_RAISES_LINE_FLAGS | MATVEC_AWAITS_LINE_FLAGS) {
+        0 => true,
+        MATVEC_RAISES_LINE_FLAGS => line_aligned(args.line_flags) && args.epoch != 0,
+        MATVEC_AWAITS_LINE_FLAGS => {
+            line_aligned(args.line_flags) && args.epoch != 0 && args.addend != 0
+        }
+        _ => false,
+    }
+}
+
+/// Waits until `flag` holds `epoch` in L3. Returns `false` if it does not
+/// within the timeout of [`polling`](crate::polling). The polling uses no
+/// floating point, so that the vector registers survive it.
+///
+/// # Safety
+/// `flag` must address a line that this hart never leaves modified in its
+/// caches, since it is invalidated.
+unsafe fn await_flag(flag: usize, epoch: u32) -> bool {
+    let start = timestamp();
+    loop {
+        // SAFETY: per the caller.
+        unsafe {
+            cache_invalidate_to(CacheDest::L3, flag, LINE);
+            if read_volatile(flag as *const u32) == epoch {
+                return true;
+            }
+        }
+        if !pause_before_next_poll(start) {
+            return false;
+        }
+    }
 }
 
 /// Placement of the weights of a product relative to `MatvecArgs::weights`.
@@ -614,20 +668,11 @@ impl Product<'_> {
     unsafe fn combine(&self, split_group: usize) -> bool {
         for split in 1..self.splits {
             let slot = self.slot(split_group, split);
-            let flag = slot + LINE;
             // SAFETY: per the caller; this hart never writes the slot, so
-            // invalidating it discards no data. The polling code uses no
-            // floating point, so f0 and f1 survive it.
+            // invalidating it discards no data.
             unsafe {
-                let start = timestamp();
-                loop {
-                    cache_invalidate_to(CacheDest::L3, flag, LINE);
-                    if read_volatile(flag as *const u32) == self.args.epoch {
-                        break;
-                    }
-                    if !pause_before_next_poll(start) {
-                        return false;
-                    }
+                if !await_flag(slot + LINE, self.args.epoch) {
+                    return false;
                 }
                 cache_invalidate_to(CacheDest::L3, slot, LINE);
                 load_ps(8, slot);
@@ -640,16 +685,28 @@ impl Product<'_> {
     }
 
     /// Adds the addend, if any, to f0 and f1 and writes them to the output
-    /// line of row group `group`.
+    /// line of row group `group`, awaiting and raising the line flags that the
+    /// arguments request. Returns `false`, the output line being NaN, if the
+    /// flag of the addend does not arrive within the timeout.
     ///
     /// # Safety
-    /// The output line of the group must belong to this hart alone, and the
-    /// addend line, if any, must be valid.
-    unsafe fn finish(&self, group: usize) {
+    /// The output line of the group must belong to this hart alone, from the
+    /// arrival of the flag of the addend if one is awaited, and the addend
+    /// line, if any, must be valid.
+    unsafe fn finish(&self, group: usize) -> bool {
         let output = self.args.output as usize + group * LINE;
-        // SAFETY: per the caller.
+        let flag = self.args.line_flags as usize + group * MATVEC_SLOT_BYTES as usize;
+        let mut arrived = true;
+        // SAFETY: per the caller; a hart that raised the flag itself has
+        // written it back.
         unsafe {
-            if self.args.addend != 0 {
+            if self.args.links & MATVEC_AWAITS_LINE_FLAGS != 0 {
+                arrived = await_flag(flag, self.args.epoch);
+            }
+            if !arrived {
+                broadcast_ps_bits(QUIET_NAN_BITS, 0);
+                broadcast_ps_bits(QUIET_NAN_BITS, 1);
+            } else if self.args.addend != 0 {
                 let addend = self.args.addend as usize + group * LINE;
                 cache_invalidate(addend, LINE);
                 load_ps(8, addend);
@@ -660,7 +717,11 @@ impl Product<'_> {
             store_ps(0, output);
             store_ps(1, output + HIGH_HALF);
             cache_writeback(output, LINE);
+            if self.args.links & MATVEC_RAISES_LINE_FLAGS != 0 {
+                raise_flag(flag, self.args.epoch);
+            }
         }
+        arrived
     }
 }
 

@@ -497,21 +497,45 @@ pub struct MatvecArgs {
     /// Worker of item 0, below `32 n_shires`: item `i` is computed by worker
     /// `(first_worker + i) % (32 n_shires)`.
     pub first_worker: u32,
-    /// Whether, in a program, no barrier separates this product from the
-    /// phase that follows, which must be a matrix-vector product as well
-    /// ([`program_phase_joinable`]): 0 or 1. Ignored outside a program. See
-    /// [`ProgramArgs`].
-    pub joins_next: u32,
+    /// The relation to the adjacent products of a program, a union of
+    /// [`MATVEC_JOINS_NEXT`], [`MATVEC_RAISES_LINE_FLAGS`] and
+    /// [`MATVEC_AWAITS_LINE_FLAGS`], of which the last two exclude each
+    /// other; zero outside a program. See [`ProgramArgs`].
+    pub links: u32,
+    /// Device address of the line flags, that of row group `g` being the line
+    /// `g` [`MATVEC_SLOT_BYTES`] beyond it; zero, and ignored, for a product
+    /// that neither raises nor awaits them.
+    pub line_flags: u64,
+}
+
+/// [`MatvecArgs::links`]: no barrier separates the product from the phase
+/// that follows, which must be a matrix-vector product as well
+/// ([`program_phase_joinable`]).
+pub const MATVEC_JOINS_NEXT: u32 = 1;
+/// [`MatvecArgs::links`]: the worker that writes an output line then writes
+/// `epoch`, which must be nonzero, to the line flag of the row group.
+pub const MATVEC_RAISES_LINE_FLAGS: u32 = 2;
+/// [`MatvecArgs::links`]: the worker that writes an output line first waits
+/// until the line flag of the row group holds `epoch`, which must be that of
+/// the product that raises it, and only then reads the addend.
+pub const MATVEC_AWAITS_LINE_FLAGS: u32 = 4;
+
+/// Bytes of the line flags of a product of `rows` rows (see
+/// [`MatvecArgs::line_flags`]): a slot for each row group, of which the
+/// second line is the flag, as in the workspace. A line of the workspace of
+/// a launcher therefore never serves both as a flag and for partial sums.
+pub const fn matvec_line_flags_bytes(rows: u32) -> u64 {
+    (rows / DECODE_BLOCK) as u64 * MATVEC_SLOT_BYTES
 }
 
 /// Lines of each L2 prefetch of a matrix-vector product with a nonzero
 /// [`MatvecArgs::prefetch_lead_bytes`]: 1 KB, the largest PrefetchVA.
 pub const MATVEC_PREFETCH_LINES: u32 = 16;
 
-// SAFETY: repr(C), two u32, four u64, four u32, one u64 and four u32
-// fields, no padding.
+// SAFETY: repr(C), two u32, four u64, four u32, one u64, four u32 and one
+// u64 fields, no padding.
 unsafe impl DeviceArgs for MatvecArgs {}
-const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 80);
+const _: () = assert!(core::mem::size_of::<MatvecArgs>() == 88);
 
 /// The name of [`MatvecArgs`] before et-llm 0.6, when it served the f16
 /// product alone.
@@ -1241,10 +1265,10 @@ pub struct RoutedMatvecArgs {
     pub reserved: u32,
 }
 
-// SAFETY: repr(C), two u32, a 72-byte struct without padding, two u64 and
+// SAFETY: repr(C), two u32, an 88-byte struct without padding, two u64 and
 // four u32 fields, no padding.
 unsafe impl DeviceArgs for RoutedMatvecArgs {}
-const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() == 120);
+const _: () = assert!(core::mem::size_of::<RoutedMatvecArgs>() == 128);
 
 /// Matrices `S` composed by [`RoutedMatvecArgs`] from matrices of
 /// `matrix_rows x matrix_columns` into one of `rows x cols`; zero when the
@@ -2561,15 +2585,23 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// accumulate over launches until the host clears them.
 ///
 /// # Joined products
-/// The barrier after a matrix-vector product with a nonzero
-/// [`MatvecArgs::joins_next`] is omitted: a worker that has completed its
-/// items of the product begins those of the next. The host joins only products
-/// of which none reads or writes what another writes, with disjoint
-/// workspaces, and assigns the first item of each to the worker after that of
-/// the last item of the preceding one, so that workers without an item of one
-/// product serve the next. The cycles recorded for a joined product are those
-/// of the items of worker 0; the last product of the group accounts for the
-/// remainder up to the barrier.
+/// The barrier after a matrix-vector product, routed or not, with
+/// [`MATVEC_JOINS_NEXT`] in its [`MatvecArgs::links`] is omitted: a worker that
+/// has completed its items of the product begins those of the next. The host
+/// assigns the first item of each to the worker after that of the last item of
+/// the preceding one, so that workers without an item of one product serve the
+/// next, and gives them disjoint workspaces. The cycles recorded for a joined
+/// product are those of the items of worker 0; the last product of the group
+/// accounts for the remainder up to the barrier.
+///
+/// None of the joined products may read or write what another writes, with one
+/// exception: the addend of a product may be the output of the product
+/// immediately before it. The latter then has [`MATVEC_RAISES_LINE_FLAGS`] and
+/// the former [`MATVEC_AWAITS_LINE_FLAGS`], with the same epoch and line flags,
+/// so that each line of the addend is read once it is final. A worker completes
+/// its items of a product before it begins the next, and the items of a product
+/// that raises flags await only partial sums of that product, so that no wait
+/// is circular.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
@@ -2680,8 +2712,8 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
 }
 
 /// Whether a phase of operator `operator` may be joined to its neighbour
-/// without a barrier (see [`ProgramArgs`]): the matrix-vector products of one
-/// matrix, which hold no barrier of their own.
+/// without a barrier (see [`ProgramArgs`]): the matrix-vector products, which
+/// hold no barrier of their own.
 pub const fn program_phase_joinable(operator: u32) -> bool {
     matches!(
         operator,
@@ -2689,6 +2721,7 @@ pub const fn program_phase_joinable(operator: u32) -> bool {
             | DECODE_OPERATOR_MATVEC_Q8_0
             | DECODE_OPERATOR_MATVEC_Q4_K
             | DECODE_OPERATOR_MATVEC_Q6_K
+            | DECODE_OPERATOR_ROUTED_MATVEC
     )
 }
 

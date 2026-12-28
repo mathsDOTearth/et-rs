@@ -211,6 +211,10 @@ use batch::{TOKEN_COUNTS, batch_cases};
 mod deferred;
 use deferred::deferred_cases;
 
+#[path = "support/joined.rs"]
+mod joined;
+use joined::joined_product_cases;
+
 #[path = "support/matmul.rs"]
 mod matmul;
 use matmul::matmul_cases;
@@ -1796,133 +1800,6 @@ fn matvec_case(
     Ok(check.report(&format!(
         "{split}, {}",
         bench.timing(&result, Some(matrix_bytes))
-    )))
-}
-
-/// Programs of products of one input, run with a barrier after each and with
-/// the products joined: the products that precede one another in the layers of
-/// Qwen 4, three products of which each is split, and products of more items
-/// than workers.
-fn joined_product_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
-    use MatrixFormat::{F16, Q4_K, Q8_0};
-    for (name, cols, products) in [
-        (
-            "Gated DeltaNet projections",
-            2048,
-            &[(Q8_0, 12288), (F16, 64)][..],
-        ),
-        (
-            "attention and indexer projections",
-            2048,
-            &[(Q8_0, 9216), (F16, 640)],
-        ),
-        (
-            "router and shared expert",
-            2048,
-            &[(F16, 272), (Q8_0, 1024)],
-        ),
-        (
-            "three split products",
-            512,
-            &[(F16, 48), (Q4_K, 160), (F16, 16)],
-        ),
-        (
-            "more items than workers",
-            512,
-            &[(F16, 17920), (Q8_0, 1024)],
-        ),
-    ] {
-        outcomes.push(joined_product_case(bench, name, cols, products)?);
-    }
-    Ok(())
-}
-
-/// Launches of each arrangement in [`joined_product_case`].
-const JOINED_RUNS: usize = 5;
-
-/// The products of the matrices `products`, of the given format and rows, and
-/// one vector of `cols` elements as one program, separate and joined. The
-/// outputs of the separate products are compared with a reference and those of
-/// the joined ones with them, bit for bit; the median cycles of both
-/// arrangements are reported.
-fn joined_product_case(
-    bench: &Bench,
-    name: &str,
-    cols: u32,
-    products: &[(MatrixFormat, u32)],
-) -> Result<bool> {
-    bench
-        .launcher
-        .set_matvec_split_policy(MatvecSplitPolicy::Auto);
-    let operands = products
-        .iter()
-        .map(|&(format, rows)| matvec_operands(bench, format, rows, cols))
-        .collect::<Result<Vec<_>>>()?;
-    let input_host = &operands[0].input_host;
-    let input = bench.dev.upload(input_host)?;
-    for (operand, &(format, rows)) in operands.iter().zip(products) {
-        bench
-            .launcher
-            .evict(operand.packed, format.matrix_bytes(rows, cols))?;
-    }
-    let mut check = Check::new(name);
-    let mut separate_bits: Vec<Vec<f32>> = Vec::new();
-    let mut medians = Vec::new();
-    for joined in [false, true] {
-        bench.launcher.set_joined_products(joined);
-        let mut cycles = Vec::new();
-        for _ in 0..if cfg!(feature = "emu") {
-            1
-        } else {
-            JOINED_RUNS
-        } {
-            let mut program = bench.launcher.program();
-            let mut outputs = Vec::new();
-            for (operand, &(format, rows)) in operands.iter().zip(products) {
-                let output = bench.nan_buffer(rows as usize)?;
-                let weights = DeviceMatrix {
-                    address: operand.packed,
-                    format,
-                };
-                program.matvec(weights, input.addr(), None, output.addr(), rows, cols)?;
-                outputs.push(output);
-            }
-            cycles.push(program.run()?.timing.execute_dur);
-            for (index, output) in outputs.iter().enumerate() {
-                let device = bench.dev.download(output)?;
-                if let Some(expected) = separate_bits.get(index) {
-                    for (row, (&expected, &value)) in expected.iter().zip(&device).enumerate() {
-                        let context = || format!("joined {joined}, product {index}, row {row}");
-                        check.exact(context, expected, value);
-                    }
-                    continue;
-                }
-                let operand = &operands[index];
-                let reference = weighted_reference(
-                    &operand.exact_weights,
-                    &operand.magnitudes,
-                    input_host,
-                    None,
-                    operand.bound,
-                );
-                for (row, (&(expected, tolerance), &value)) in
-                    reference.iter().zip(&device).enumerate()
-                {
-                    let context = || format!("product {index}, row {row}");
-                    check.near(context, expected, value, tolerance);
-                }
-                separate_bits.push(device);
-            }
-        }
-        cycles.sort_unstable();
-        medians.push(cycles[cycles.len() / 2]);
-    }
-    bench.launcher.set_joined_products(true);
-    Ok(check.report(&format!(
-        "{} cycles separate, {} joined ({:.2})",
-        medians[0],
-        medians[1],
-        medians[1] as f64 / medians[0] as f64
     )))
 }
 

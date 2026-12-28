@@ -161,9 +161,10 @@ use crate::abi::{
     DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
     DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
-    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_SLOT_BYTES, MatmulArgs,
-    MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES,
-    PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
+    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_AWAITS_LINE_FLAGS,
+    MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MatmulArgs, MatvecArgs,
+    NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
+    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
     Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, ROUTED_MATMUL_CONCATENATE,
     ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs,
@@ -174,12 +175,12 @@ use crate::abi::{
     delta_rule_record_bytes, delta_rule_state_bytes, delta_rule_workspace_bytes,
     f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
     f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matmul_workspace_bytes,
-    matvec_splits, matvec_workspace_bytes, ngram_gate_offset, program_args_bytes,
-    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
-    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
-    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
-    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
-    selection_block_length_allowed, selection_bytes,
+    matvec_line_flags_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
+    program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
+    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
+    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1171,29 +1172,111 @@ pub fn matvec_args(
         whole_groups: 0,
         prefetch_lead_bytes: 0,
         first_worker: 0,
-        joins_next: 0,
+        links: 0,
+        line_flags: 0,
     })
 }
 
-/// Whether the outputs of the matrix-vector products `first` and `second` are
-/// disjoint from every buffer of the other, workspaces excepted, so that
-/// their order does not affect the results.
-fn products_independent(first: &MatvecArgs, second: &MatvecArgs) -> bool {
-    let output = |args: &MatvecArgs| Extent::new("output", args.output, u64::from(args.rows) * 4);
-    let separate = |written: &MatvecArgs, other: &MatvecArgs| {
-        let written = output(written);
-        let weights = MatrixFormat::of_operator(other.operator).is_some_and(|format| {
-            let bytes = format.matrix_bytes(other.rows, other.cols);
-            !written.overlaps(Extent::new("weights", other.weights, bytes))
-        });
-        let input = Extent::new("input", other.input, u64::from(other.cols) * 4);
-        let addend = Extent::new("addend", other.addend, u64::from(other.rows) * 4);
-        weights
-            && !written.overlaps(input)
-            && !written.overlaps(output(other))
-            && (other.addend == 0 || !written.overlaps(addend))
-    };
-    separate(first, second) && separate(second, first)
+/// A matrix-vector product of a program, with the buffers that its composite
+/// alone does not describe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgramProduct {
+    args: MatvecArgs,
+    /// Bytes at `args.weights`: those of every matrix of the array for a
+    /// routed product.
+    weights_bytes: u64,
+    /// Device address of the routing record of a routed product.
+    routing: Option<u64>,
+}
+
+impl ProgramProduct {
+    /// The product `args` of one matrix.
+    fn of_matrix(args: MatvecArgs) -> Self {
+        let weights_bytes = MatrixFormat::of_operator(args.operator)
+            .map_or(0, |format| format.matrix_bytes(args.rows, args.cols));
+        Self {
+            args,
+            weights_bytes,
+            routing: None,
+        }
+    }
+
+    /// The routed product `args` with matrices of `weights`.
+    fn routed(args: &RoutedMatvecArgs, weights: &MatrixArray) -> Self {
+        Self {
+            args: args.product,
+            weights_bytes: weights.bytes(),
+            routing: Some(args.routing),
+        }
+    }
+
+    fn output(&self) -> Extent {
+        Extent::new("output", self.args.output, u64::from(self.args.rows) * 4)
+    }
+
+    fn addend(&self) -> Option<Extent> {
+        let bytes = u64::from(self.args.rows) * 4;
+        (self.args.addend != 0).then(|| Extent::new("addend", self.args.addend, bytes))
+    }
+
+    /// The buffers that the product reads other than line by line with its
+    /// output.
+    fn operands(&self) -> impl Iterator<Item = Extent> {
+        let input = Extent::new("input", self.args.input, u64::from(self.args.cols) * 4);
+        let weights = Extent::new("weights", self.args.weights, self.weights_bytes);
+        let routing = self
+            .routing
+            .map(|routing| Extent::new("routing", routing, ROUTING_BYTES));
+        [Some(input), Some(weights), routing].into_iter().flatten()
+    }
+
+    /// Bytes of the workspace that the product occupies: its partial sums and
+    /// the line flags that it raises.
+    fn workspace_bytes(&self) -> u64 {
+        let flags = if self.args.links & MATVEC_RAISES_LINE_FLAGS != 0 {
+            matvec_line_flags_bytes(self.args.rows)
+        } else {
+            0
+        };
+        product_items(&self.args).1 + flags
+    }
+
+    /// Whether the outputs of the two products are disjoint from every buffer
+    /// of the other, workspaces excepted, so that their order does not affect
+    /// the results.
+    fn independent_of(&self, other: &Self) -> bool {
+        let separate = |written: &Self, other: &Self| {
+            let written = written.output();
+            !other
+                .operands()
+                .chain(other.addend())
+                .chain([other.output()])
+                .any(|buffer| written.overlaps(buffer))
+        };
+        separate(self, other) && separate(other, self)
+    }
+
+    /// Whether the addend of this product is the output of `preceding` and
+    /// the two have no other dependence than between equal lines of their
+    /// addends and outputs. Computing each output line of this product after
+    /// that of `preceding` then gives the results of the products in turn.
+    fn adds_lines_of(&self, preceding: &Self) -> bool {
+        // Vectors of one length are the same lines or none.
+        let same_or_disjoint = |a: Extent, b: Extent| a.address == b.address || !a.overlaps(b);
+        let by_line = |written: &Self, other: &Self| {
+            let written = written.output();
+            !other.operands().any(|buffer| written.overlaps(buffer))
+                && other
+                    .addend()
+                    .into_iter()
+                    .chain([other.output()])
+                    .all(|buffer| same_or_disjoint(written, buffer))
+        };
+        self.args.addend == preceding.args.output
+            && self.args.rows == preceding.args.rows
+            && by_line(self, preceding)
+            && by_line(preceding, self)
+    }
 }
 
 /// The items of the matrix-vector product `args` and the bytes of the
@@ -1211,36 +1294,62 @@ fn product_items(args: &MatvecArgs) -> (u32, u64) {
     )
 }
 
-/// `next`, a product whose workspace is the first part of `workspace`, placed
-/// after the products `group` that it is to join on `n_shires` shires: its
-/// items follow theirs in the order of the workers, and its workspace follows
-/// theirs. `None` when it depends on one of them or the workspace does not
-/// hold the partial sums of all.
+/// Places `next`, a product whose workspace is the first part of `workspace`,
+/// after the products `group` that it is to join on `n_shires` shires, and
+/// returns it: its items follow theirs in the order of the workers, and its
+/// workspace follows theirs. When its addend is the output of the last of
+/// them, that product is made to raise line flags, which `next` awaits (see
+/// [`ProgramArgs`]). Returns `None`, with `group` unchanged, when `next` has any
+/// other dependence on one of them or the workspace does not hold the partial
+/// sums and flags of all.
 fn join_product(
-    group: &[MatvecArgs],
-    next: MatvecArgs,
+    group: &mut [ProgramProduct],
+    mut next: ProgramProduct,
     workspace: DeviceRegion,
     n_shires: u32,
-) -> Option<MatvecArgs> {
-    let last = group.last()?;
-    if !group.iter().all(|args| products_independent(args, &next)) {
+) -> Option<ProgramProduct> {
+    let (last, earlier) = group.split_last_mut()?;
+    if !earlier.iter().all(|product| product.independent_of(&next)) {
         return None;
     }
-    let used: u64 = group.iter().map(|args| product_items(args).1).sum();
-    let (_, required) = product_items(&next);
+    let mut preceding = *last;
+    let mut used: u64 = earlier.iter().map(ProgramProduct::workspace_bytes).sum();
+    used += preceding.workspace_bytes();
+    if !preceding.independent_of(&next) {
+        // A product has one set of line flags, which it raises or awaits.
+        if preceding.args.links & MATVEC_AWAITS_LINE_FLAGS != 0 || !next.adds_lines_of(&preceding) {
+            return None;
+        }
+        // The flag is the second line of its slot.
+        let line_flags = workspace.addr + used + CACHE_LINE as u64;
+        // An unsplit product has no epoch of its own.
+        let epoch = [preceding.args.epoch, next.args.epoch]
+            .into_iter()
+            .find(|&epoch| epoch != 0)
+            .unwrap_or_else(next_launch_epoch);
+        for (product, link) in [
+            (&mut preceding, MATVEC_RAISES_LINE_FLAGS),
+            (&mut next, MATVEC_AWAITS_LINE_FLAGS),
+        ] {
+            product.args.links |= link;
+            product.args.line_flags = line_flags;
+            product.args.epoch = epoch;
+        }
+        used += matvec_line_flags_bytes(preceding.args.rows);
+    }
+    let (_, required) = product_items(&next.args);
     if used + required > workspace.size {
         return None;
     }
     let workers = n_shires * MINIONS_PER_SHIRE;
-    Some(MatvecArgs {
-        first_worker: (last.first_worker + product_items(last).0 % workers) % workers,
-        workspace: if required == 0 {
-            0
-        } else {
-            workspace.addr + used
-        },
-        ..next
-    })
+    let items = product_items(&preceding.args).0;
+    next.args.first_worker = (preceding.args.first_worker + items % workers) % workers;
+    if required != 0 {
+        next.args.workspace = workspace.addr + used;
+    }
+    preceding.args.links |= MATVEC_JOINS_NEXT;
+    *last = preceding;
+    Some(next)
 }
 
 /// The column split of a matrix-vector product: the row groups left whole,
@@ -4217,31 +4326,63 @@ const fn phase_epoch_offset(operator: u32) -> Option<usize> {
     }
 }
 
-/// Replaces the epoch of `phase` by a fresh one ([`next_launch_epoch`]). A
-/// zero epoch, that of an unsplit phase, is kept.
-fn refresh_phase_epoch(phase: &mut [u8; PROGRAM_PHASE_BYTES]) {
-    let word = |phase: &[u8; PROGRAM_PHASE_BYTES], offset: usize| {
-        u32::from_ne_bytes(core::array::from_fn(|byte| phase[offset + byte]))
-    };
-    let operator = word(phase, offset_of!(DecodeHeader, operator));
-    if let Some(offset) = phase_epoch_offset(operator)
-        && word(phase, offset) != 0
-    {
-        phase[offset..offset + 4].copy_from_slice(&next_launch_epoch().to_ne_bytes());
+/// Byte offset of the [`MatvecArgs`] within the arguments of a phase of
+/// operator `operator`, or `None` for an operator that is not a matrix-vector
+/// product.
+const fn phase_product_offset(operator: u32) -> Option<usize> {
+    match operator {
+        DECODE_OPERATOR_MATVEC_F16
+        | DECODE_OPERATOR_MATVEC_Q8_0
+        | DECODE_OPERATOR_MATVEC_Q4_K
+        | DECODE_OPERATOR_MATVEC_Q6_K => Some(0),
+        DECODE_OPERATOR_ROUTED_MATVEC => Some(offset_of!(RoutedMatvecArgs, product)),
+        _ => None,
     }
 }
 
+/// The u32 at byte `offset` of the arguments `phase`.
+fn phase_word(phase: &[u8; PROGRAM_PHASE_BYTES], offset: usize) -> u32 {
+    u32::from_ne_bytes(core::array::from_fn(|byte| phase[offset + byte]))
+}
+
+/// Replaces the epoch of `phase` by a fresh one ([`next_launch_epoch`]), or, if
+/// the phase awaits the line flags of the phase before it, by `preceding`, the
+/// epoch of that phase. A zero epoch, that of an unsplit phase, is kept.
+/// Returns the epoch.
+fn refresh_phase_epoch(phase: &mut [u8; PROGRAM_PHASE_BYTES], preceding: u32) -> u32 {
+    let operator = phase_word(phase, offset_of!(DecodeHeader, operator));
+    let Some(offset) = phase_epoch_offset(operator) else {
+        return 0;
+    };
+    if phase_word(phase, offset) == 0 {
+        return 0;
+    }
+    let awaits = phase_product_offset(operator).is_some_and(|product| {
+        let links = phase_word(phase, product + offset_of!(MatvecArgs, links));
+        links & MATVEC_AWAITS_LINE_FLAGS != 0
+    });
+    let epoch = if awaits {
+        preceding
+    } else {
+        next_launch_epoch()
+    };
+    phase[offset..offset + 4].copy_from_slice(&epoch.to_ne_bytes());
+    epoch
+}
+
 /// The arguments of one launch of a program: `header` followed by the phase
-/// table, every split phase under a fresh epoch. The flags that a launch
+/// table, every split phase under a fresh epoch but for a product that awaits
+/// the line flags of another, whose epoch it shares. The flags that a launch
 /// raises remain in the workspaces, so a second launch under the same epochs
 /// would accept the partial results of the first as its own.
 fn program_args(header: &ProgramArgs, phases: &[[u8; PROGRAM_PHASE_BYTES]]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(program_args_bytes(phases.len() as u32));
     bytes.extend_from_slice(header.as_bytes());
     bytes.resize(PROGRAM_TABLE_OFFSET, 0);
+    let mut epoch = 0;
     for phase in phases {
         let mut phase = *phase;
-        refresh_phase_epoch(&mut phase);
+        epoch = refresh_phase_epoch(&mut phase, epoch);
         bytes.extend_from_slice(&phase);
     }
     bytes
@@ -4640,15 +4781,17 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.dev.fill(self.program_record, 0)
     }
 
-    /// Whether [`DecodeProgram::matvec`] joins independent products; true by
-    /// default.
+    /// Whether [`DecodeProgram::matvec`] and [`DecodeProgram::routed_matvec`]
+    /// join products; true by default.
     pub fn joined_products(&self) -> bool {
         self.joined_products.get()
     }
 
-    /// Sets whether [`DecodeProgram::matvec`] joins a product to the
-    /// matrix-vector products immediately before it when none reads or writes
-    /// what another writes. No barrier then separates them, and the items of
+    /// Sets whether [`DecodeProgram::matvec`] and
+    /// [`DecodeProgram::routed_matvec`] join a product to the matrix-vector
+    /// products immediately before it when none reads or writes what another
+    /// writes, or when its addend is the output of the last of them, each line
+    /// of which it then awaits. No barrier then separates them, and the items of
     /// each begin at the worker after the last item of the preceding one, so
     /// that a short product occupies workers that a product of fewer row
     /// groups than workers leaves idle. The results are unaffected. Products
@@ -5761,7 +5904,7 @@ pub struct DecodeProgram<'l, 'a, Tr: Transport> {
     matrices: Vec<Option<MatrixShape>>,
     /// The products at the end of the program that no barrier separates; empty
     /// unless the last phase is a matrix-vector product.
-    last_products: Vec<MatvecArgs>,
+    last_products: Vec<ProgramProduct>,
 }
 
 impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
@@ -5882,7 +6025,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
 
     /// Appends the matrix-vector product of `weights`' format; see
     /// [`DecodeLauncher::matvec`]. The product is joined to the matrix-vector
-    /// products immediately before it if it is independent of them (see
+    /// products immediately before it if its dependences admit it (see
     /// [`DecodeLauncher::set_joined_products`]).
     ///
     /// # Errors
@@ -5905,27 +6048,44 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             rows,
             cols,
         };
-        let joined = self
-            .launcher
-            .joined_products()
-            .then(|| {
-                let workspace = self.launcher.matvec_workspace;
-                join_product(&self.last_products, args, workspace, self.launcher.n_shires)
-            })
-            .flatten();
-        let mut group = if joined.is_some() {
-            core::mem::take(&mut self.last_products)
+        let product = ProgramProduct::of_matrix(args);
+        self.push_product(product, matrix, |args| {
+            (weights.format.operator(), args.as_bytes().to_vec())
+        })
+    }
+
+    /// Appends `product`, of matrix `matrix`, joined to the products at the end
+    /// of the program if possible. `phase` gives the operator and the arguments
+    /// of the phase from those of the product as placed.
+    fn push_product(
+        &mut self,
+        product: ProgramProduct,
+        matrix: MatrixShape,
+        phase: impl FnOnce(MatvecArgs) -> (DecodeOperator, Vec<u8>),
+    ) -> Result<()> {
+        let mut group = self.last_products.clone();
+        let joined = if self.launcher.joined_products() {
+            let workspace = self.launcher.matvec_workspace;
+            join_product(&mut group, product, workspace, self.launcher.n_shires)
         } else {
-            Vec::new()
+            None
         };
-        let args = joined.unwrap_or(args);
-        self.push(weights.format.operator(), &args, Some(matrix))?;
-        if joined.is_some() {
-            let preceding = self.phases.len() - 2;
-            let offset = offset_of!(MatvecArgs, joins_next);
-            self.phases[preceding][offset..offset + 4].copy_from_slice(&1_u32.to_ne_bytes());
+        let placed = joined.unwrap_or(product);
+        let (operator, bytes) = phase(placed.args);
+        self.push_bytes(operator, &bytes, Some(matrix))?;
+        if joined.is_none() {
+            group.clear();
         }
-        group.push(args);
+        if let Some(preceding) = group.last() {
+            // Its links, line flags and epoch may have changed.
+            let phase = self.phases.len() - 2;
+            let operator = self.operators[phase].code();
+            if let Some(offset) = phase_product_offset(operator) {
+                let bytes = preceding.args.as_bytes();
+                self.phases[phase][offset..offset + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        group.push(placed);
         self.last_products = group;
         Ok(())
     }
@@ -6090,7 +6250,8 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
 
     /// Appends [`DECODE_OPERATOR_ROUTED_MATVEC`]; see
     /// [`DecodeLauncher::routed_matvec`]. The phase's entry in
-    /// [`matrices`](Self::matrices) is the composite.
+    /// [`matrices`](Self::matrices) is the composite. The product is joined to
+    /// those before it as by [`matvec`](Self::matvec).
     ///
     /// # Errors
     /// As [`routed_matvec_args`]; [`Error::Limit`] when the program is full.
@@ -6105,7 +6266,11 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             .launcher
             .routed_product_args(weights, slots, combination, buffers)?;
         let composite = combination.composite(weights, slots)?;
-        self.push(DecodeOperator::RoutedMatvec, &args, Some(composite))
+        let product = ProgramProduct::routed(&args, weights);
+        self.push_product(product, composite, |product| {
+            let args = RoutedMatvecArgs { product, ..args };
+            (DecodeOperator::RoutedMatvec, args.as_bytes().to_vec())
+        })
     }
 
     /// Appends [`DECODE_OPERATOR_ROUTED_MATMUL`]; see
@@ -6907,7 +7072,8 @@ mod tests {
             whole_groups: 0,
             prefetch_lead_bytes: 0,
             first_worker: 0,
-            joins_next: 0,
+            links: 0,
+            line_flags: 0,
         };
         for operator in [
             DECODE_OPERATOR_MATVEC_F16,
@@ -6932,6 +7098,24 @@ mod tests {
         let (batch_shape, batch_buffers) = attention_batch_fixture();
         let batch = attention_batch_args(1, &batch_shape, 33, 0.125, &batch_buffers, 32).unwrap();
         phases.push(slot(&split_attention_batch_args(batch, 1, 7).unwrap()));
+        // A routed product that awaits the flags of the product before it.
+        phases.push(slot(&MatvecArgs {
+            links: MATVEC_JOINS_NEXT | MATVEC_RAISES_LINE_FLAGS,
+            ..matvec
+        }));
+        let mut awaits = matvec;
+        awaits.links = MATVEC_AWAITS_LINE_FLAGS;
+        phases.push(slot(&RoutedMatvecArgs {
+            operator: DECODE_OPERATOR_ROUTED_MATVEC,
+            n_shires: 1,
+            product: awaits,
+            routing: BASE,
+            matrix_stride: 64,
+            matrix_rows: 16,
+            matrix_columns: 256,
+            matrices: 2,
+            reserved: 0,
+        }));
         let header = ProgramArgs {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 1,
@@ -6951,20 +7135,26 @@ mod tests {
                 if index != 1 && index != 6 {
                     let offset = match index {
                         0 => offset_of!(DecodeAttentionArgs, epoch),
-                        7 => offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch),
+                        7 | 10 => {
+                            offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch)
+                        }
                         8 => offset_of!(AttentionBatchArgs, epoch),
                         _ => offset_of!(MatvecArgs, epoch),
                     };
                     let epoch = u32::from_ne_bytes(sent[offset..offset + 4].try_into().unwrap());
                     assert_ne!(epoch, 0);
-                    assert!(!epochs.contains(&epoch), "epoch {epoch} is repeated");
-                    epochs.push(epoch);
+                    if index == 10 {
+                        assert_eq!(epochs.last(), Some(&epoch), "epochs of the pair");
+                    } else {
+                        assert!(!epochs.contains(&epoch), "epoch {epoch} is repeated");
+                        epochs.push(epoch);
+                    }
                     sent[offset..offset + 4].copy_from_slice(&7_u32.to_ne_bytes());
                 }
                 assert_eq!(sent, phase, "phase {index}");
             }
         }
-        assert_eq!(epochs.len(), 1 + 2 * 7);
+        assert_eq!(epochs.len(), 1 + 2 * 8);
     }
 
     /// The down projections of the experts of Qwen3.6 and a split of their
@@ -8419,7 +8609,7 @@ mod tests {
         input: u64,
         output: u64,
         workspace: DeviceRegion,
-    ) -> MatvecArgs {
+    ) -> ProgramProduct {
         let args = matvec_f16_args(32, BASE, input, None, output, rows, cols).unwrap();
         let (whole_groups, columns) =
             MatvecSplitPolicy::Auto.split(MatrixFormat::F16, rows, cols, 32);
@@ -8429,7 +8619,7 @@ mod tests {
             epoch: 1,
             workspace,
         };
-        split_matvec_args(args, split).unwrap()
+        ProgramProduct::of_matrix(split_matvec_args(args, split).unwrap())
     }
 
     #[test]
@@ -8443,22 +8633,33 @@ mod tests {
         let product = |rows, output| automatic_product(rows, 2048, INPUT, output, workspace);
         // 768 whole row groups leave 256 of 1024 workers idle.
         let first = product(12288, OUTPUTS);
-        assert_eq!(product_items(&first), (768, 0));
+        assert_eq!(product_items(&first.args), (768, 0));
         let second = product(64, OUTPUTS + 0x10_0000);
-        let (second_items, second_bytes) = product_items(&second);
+        let (second_items, second_bytes) = product_items(&second.args);
         assert!(second_items <= 256 && second_bytes > 0);
-        let second = join_product(&[first], second, workspace, 32).unwrap();
-        assert_eq!(second.first_worker, 768);
-        assert_eq!(second.workspace, workspace.addr);
+        let mut group = vec![first];
+        let second = join_product(&mut group, second, workspace, 32).unwrap();
+        assert_eq!(second.args.first_worker, 768);
+        assert_eq!(second.args.workspace, workspace.addr);
         // The workers continue from the last of the preceding product, beyond
         // the end of the launch if necessary.
+        group.push(second);
         let third = product(12288, OUTPUTS + 0x20_0000);
-        let third = join_product(&[first, second], third, workspace, 32).unwrap();
-        assert_eq!(third.first_worker, 768 + second_items);
+        let third = join_product(&mut group, third, workspace, 32).unwrap();
+        assert_eq!(third.args.first_worker, 768 + second_items);
+        group.push(third);
         let fourth = product(64, OUTPUTS + 0x30_0000);
-        let fourth = join_product(&[first, second, third], fourth, workspace, 32).unwrap();
-        assert_eq!(fourth.first_worker, 768 + second_items - 256);
-        assert_eq!(fourth.workspace, workspace.addr + second_bytes);
+        let fourth = join_product(&mut group, fourth, workspace, 32).unwrap();
+        assert_eq!(fourth.args.first_worker, 768 + second_items - 256);
+        assert_eq!(fourth.args.workspace, workspace.addr + second_bytes);
+        // Every product but the last is joined to its successor, and none
+        // depends on another.
+        assert!(
+            group
+                .iter()
+                .all(|product| product.args.links == MATVEC_JOINS_NEXT)
+        );
+        assert_eq!(fourth.args.links, 0);
     }
 
     #[test]
@@ -8470,10 +8671,16 @@ mod tests {
             size: matvec_split_workspace_capacity(32),
         };
         let first = automatic_product(64, 2048, INPUT, OUTPUTS, workspace);
-        let joins = |second, workspace| join_product(&[first], second, workspace, 32).is_some();
+        let joins = |second, workspace| {
+            let mut group = [first];
+            let joined = join_product(&mut group, second, workspace, 32).is_some();
+            // A product that is not joined leaves the others unchanged.
+            assert_eq!(group[0] != first, joined);
+            joined
+        };
         let second = automatic_product(64, 2048, INPUT, OUTPUTS + 0x1000, workspace);
         assert!(joins(second, workspace));
-        assert!(join_product(&[], second, workspace, 32).is_none());
+        assert!(join_product(&mut [], second, workspace, 32).is_none());
         // The second reads or overwrites what the first writes, or writes what
         // the first reads.
         let reads_output = automatic_product(64, 2048, OUTPUTS, OUTPUTS + 0x10000, workspace);
@@ -8484,18 +8691,97 @@ mod tests {
         ));
         let writes_input = automatic_product(64, 2048, OUTPUTS + 0x10000, INPUT, workspace);
         assert!(!joins(writes_input, workspace));
-        let adds_output = MatvecArgs {
-            addend: OUTPUTS,
-            ..second
-        };
-        assert!(!joins(adds_output, workspace));
         // A workspace that holds the partial sums of either but not of both.
-        let (_, bytes) = product_items(&first);
+        let (_, bytes) = product_items(&first.args);
         let short = DeviceRegion {
             size: 2 * bytes - 1,
             ..workspace
         };
         assert!(!joins(second, short));
+    }
+
+    #[test]
+    fn a_product_that_adds_the_output_of_the_preceding_one_awaits_its_lines() {
+        const OUTPUTS: u64 = BASE + (1 << 32);
+        const INPUT: u64 = BASE + (2 << 32);
+        const RESIDUAL: u64 = OUTPUTS + 0x10_0000;
+        let workspace = DeviceRegion {
+            addr: BASE + (3 << 32),
+            size: matvec_split_workspace_capacity(32),
+        };
+        let product = |rows, addend, output| {
+            let mut product = automatic_product(rows, 2048, INPUT, output, workspace);
+            product.args.addend = addend;
+            product
+        };
+        let first = product(64, RESIDUAL, OUTPUTS);
+        let (items, bytes) = product_items(&first.args);
+        let flags = matvec_line_flags_bytes(64);
+        // The output is separate, or replaces the addend or that of the first.
+        for output in [OUTPUTS + 0x1000, OUTPUTS, RESIDUAL] {
+            let mut group = [first];
+            let second = product(64, OUTPUTS, output);
+            let second = join_product(&mut group, second, workspace, 32).unwrap();
+            let raises = group[0].args;
+            assert_eq!(raises.links, MATVEC_JOINS_NEXT | MATVEC_RAISES_LINE_FLAGS);
+            assert_eq!(second.args.links, MATVEC_AWAITS_LINE_FLAGS);
+            // The flags are the second lines of slots between the workspaces.
+            assert_eq!(raises.line_flags, workspace.addr + bytes + 64);
+            assert_eq!(second.args.line_flags, raises.line_flags);
+            assert_eq!(second.args.workspace, workspace.addr + bytes + flags);
+            assert_eq!(second.args.first_worker, items);
+            assert_eq!(second.args.epoch, raises.epoch);
+
+            // A third may not await the second, which awaits the first, but
+            // may be independent of both.
+            let mut group = [group[0], second];
+            let third = product(64, output, OUTPUTS + 0x2000);
+            assert!(join_product(&mut group, third, workspace, 32).is_none());
+            let third = product(64, 0, OUTPUTS + 0x2000);
+            let third = join_product(&mut group, third, workspace, 32).unwrap();
+            assert_eq!(third.args.workspace, second.args.workspace + bytes);
+            assert_eq!(
+                group[1].args.links,
+                MATVEC_JOINS_NEXT | MATVEC_AWAITS_LINE_FLAGS
+            );
+        }
+
+        // Unsplit products receive an epoch for the flags.
+        let mut group = [product(16384, 0, OUTPUTS)];
+        assert_eq!(product_items(&group[0].args), (1024, 0));
+        group[0].args.epoch = 0;
+        let mut second = product(16384, OUTPUTS, OUTPUTS);
+        second.args.epoch = 0;
+        let second = join_product(&mut group, second, workspace, 32).unwrap();
+        assert_ne!(second.args.epoch, 0);
+        assert_eq!(second.args.epoch, group[0].args.epoch);
+
+        let joins = |second, workspace| join_product(&mut [first], second, workspace, 32).is_some();
+        // An addend that is another part of the output, or an output that
+        // overlaps the addend of the first product at other lines.
+        assert!(!joins(product(32, OUTPUTS, OUTPUTS + 0x1000), workspace));
+        assert!(!joins(
+            product(64, OUTPUTS + 64, OUTPUTS + 0x1000),
+            workspace
+        ));
+        assert!(!joins(product(64, OUTPUTS, RESIDUAL + 64), workspace));
+        // The addend may be the output, but the input may not.
+        let mut reads = product(64, OUTPUTS, OUTPUTS + 0x1000);
+        reads.args.input = OUTPUTS;
+        assert!(!joins(reads, workspace));
+        // A workspace without room for the flags.
+        let short = DeviceRegion {
+            size: 2 * bytes + flags - 1,
+            ..workspace
+        };
+        assert!(!joins(product(64, OUTPUTS, OUTPUTS), short));
+        // The routing record and every matrix of a routed product count.
+        let mut routed = product(64, 0, OUTPUTS + 0x1000);
+        routed.routing = Some(OUTPUTS);
+        assert!(!joins(routed, workspace));
+        routed.routing = None;
+        routed.weights_bytes = OUTPUTS - BASE + 1;
+        assert!(!joins(routed, workspace));
     }
 
     #[test]

@@ -77,15 +77,23 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `Decoder::with_prediction`, `Decoder::predict`), which proposes the token
   after the next from the embedding of the next and the residual of the
   decoder, or from the residual of its own last proposal (`PrecedingResidual`).
-- Joined matrix-vector products: `DecodeProgram::matvec` omits the barrier
-  before a product that neither reads nor writes what the preceding products of
-  the program write, nor writes what they read. The items of each product
+- Joined matrix-vector products: `DecodeProgram::matvec` and
+  `DecodeProgram::routed_matvec` omit the barrier before a product that neither
+  reads nor writes what the preceding products of the program write, nor writes
+  what they read. The addend of a product may also be the output of the product
+  immediately before it, as for the down projections of the shared expert and of
+  the routed ones: the worker that writes a line of that output then raises a
+  flag, which the worker of the same line of the sum awaits. The items of each product
   begin at the worker after the last item of the preceding one, so that workers
   that one product leaves idle serve the next. The outputs are unchanged, bit for
   bit. `DecodeLauncher::set_joined_products` disables the joining. In the
   per-phase cycle record the last product of a group accounts for the time to
   its barrier. The group `joined` of the `decode` example compares the products
-  with and without the barrier; its cycles are to be measured on hardware.
+  with and without the barrier. On aifoundry3 (32 shires) the joined products
+  of one matrix take 0.81 of the cycles of the separate ones for the projections
+  of a Gated DeltaNet layer of Qwen 4, 0.85 for those of its attention and
+  indexer, and 0.78 for the router and the shared expert; the routed products
+  are to be measured.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.
@@ -108,8 +116,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   1000 positions, chunks of two blocks take 0.87 and 0.88 of the cycles of
   chunks of one in the shapes of the 0.5B- and 1.5B-parameter models. The group
   `divisions` of the `decode` example measures the division of other shapes.
-- `MatvecArgs` has the fields `first_worker` and `joins_next`, and with it
-  `RoutedMatvecArgs` grows. The matrix-vector products require the `decode-rs`
+- `MatvecArgs` has the fields `first_worker`, `links` and `line_flags`, and with
+  it `RoutedMatvecArgs` grows. The matrix-vector products require the `decode-rs`
   of this version.
 - `Decoder` issues the projections of the block indexer directly after those of
   the attention, and the first product of a shared expert directly after that of
