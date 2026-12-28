@@ -452,24 +452,29 @@ pub(crate) unsafe fn sigmoid_line() {
     }
 }
 
-/// `DECODE_OPERATOR_SWIGLU`: one output line at a time, dealt to the
-/// workers in turn.
+/// `DECODE_OPERATOR_SWIGLU`: one output line at a time over all the vectors,
+/// dealt to the workers in turn.
 ///
 /// Registers: as [`gated_line`].
 pub fn swiglu(args: &SwigluArgs, worker: Worker) -> i64 {
-    let valid = whole_lines(args.length) && line_aligned(args.gate_up) && line_aligned(args.output);
+    let valid = whole_lines(args.length)
+        && args.vectors != 0
+        && line_aligned(args.gate_up)
+        && line_aligned(args.output);
     if !valid {
         return STATUS_BAD_ARGUMENTS;
     }
-    let up_offset = args.length as usize * 4;
-    for line in worker.items(args.length as usize / 16) {
-        let offset = line * LINE;
-        let gate = args.gate_up as usize + offset;
-        let output = args.output as usize + offset;
-        // SAFETY: the launcher validated the buffers for `length` elements;
-        // the output line belongs to this worker alone.
+    let vector_bytes = args.length as usize * 4;
+    let lines = args.length as usize / 16;
+    for item in worker.items(args.vectors as usize * lines) {
+        // The gate halves of the preceding vectors lie before this line, and
+        // so do their up halves.
+        let gate = args.gate_up as usize + item * LINE + item / lines * vector_bytes;
+        let output = args.output as usize + item * LINE;
+        // SAFETY: the launcher validated the buffers for `vectors` vectors of
+        // `length` elements; the output line belongs to this worker alone.
         unsafe {
-            gated_line(gate, gate + up_offset);
+            gated_line(gate, gate + vector_bytes);
             store_ps(4, output);
             store_ps(5, output + HIGH_HALF);
             cache_writeback(output, LINE);

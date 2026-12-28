@@ -185,6 +185,14 @@
 //! [`selection_mask_offset`], so that one line of it and one line of the
 //! block scores describe the same positions.
 //!
+//! # Matrix-matrix products
+//!
+//! [`DECODE_OPERATOR_MATMUL`] applies one matrix, in any of the layouts
+//! above, to a batch of up to [`MATMUL_MAX_TOKENS`] tokens ([`MatmulArgs`]).
+//! In every layout one column of a row group converts to 16 f32, one line,
+//! which is a row of the second operand of TensorFMA32; the first operand is
+//! the token vectors as they lie in memory.
+//!
 //! # Coherence
 //!
 //! The ET-SoC-1 caches are not coherent. Every operator invalidates the
@@ -282,8 +290,11 @@ pub const DECODE_OPERATOR_INDEX_APPEND: u32 = 24;
 pub const DECODE_OPERATOR_BLOCK_SCORES: u32 = 25;
 /// Selection of the blocks of the greatest score ([`BlockSelectArgs`]).
 pub const DECODE_OPERATOR_BLOCK_SELECT: u32 = 26;
+/// Matrix-matrix product over a batch of tokens, in any of the weight
+/// formats of the matrix-vector products ([`MatmulArgs`]).
+pub const DECODE_OPERATOR_MATMUL: u32 = 27;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 27;
+pub const DECODE_OPERATORS: u32 = 28;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -509,6 +520,137 @@ pub const fn matvec_partial_offset(group: u32, split: u32, splits: u32) -> u64 {
     (group as u64 * (splits as u64 - 1) + split as u64 - 1) * MATVEC_SLOT_BYTES
 }
 
+/// Arguments of [`DECODE_OPERATOR_MATMUL`]: `output_t = W input_t +
+/// addend_t` for each token `t < tokens`, with `W` a `rows x cols` matrix in
+/// one of the layouts of the matrix-vector products (see [`MatvecArgs`]).
+///
+/// # Arithmetic
+/// Each worker converts the weights of a row group to f32 in strips of at
+/// most [`MATMUL_STRIP_COLUMNS`] columns, once for the whole batch, and
+/// accumulates `input W^T` by TensorFMA32 over tiles of 16 tokens, 16
+/// columns and 16 rows. The weights are thus read from memory once per batch
+/// rather than once per token. Each output element is accumulated over the
+/// columns of its item in increasing order by fused operations.
+///
+/// # Distribution
+/// Row groups are whole or split over their columns into the items of
+/// [`MatvecArgs`]. The worker of a whole row group writes its output line of
+/// every token directly. Of a split row group, the worker of every split,
+/// the first included, writes one line of partial sums per token to the
+/// workspace ([`matmul_partial_offset`]). When every partial sum has been
+/// written, a barrier of the device separates this first stage from a
+/// second, in which line `(g, t)` of split row group `g` and token `t` is
+/// computed by worker `(g tokens + t) % (32 n_shires)`: it adds the partial
+/// sums in the order of the splits, then the addend. The order of summation
+/// is fixed, and no flag or epoch is held in the workspace.
+///
+/// # Scratchpad
+/// Each worker uses [`MATMUL_SCRATCHPAD_LINES`] lines of the L2 scratchpad of
+/// its shire from [`matmul_scratchpad_line`], whose former contents are lost.
+///
+/// # Aliasing
+/// `addend` may equal `output` with equal strides (an in-place residual
+/// addition); `input` must not overlap `output`, and the workspace overlaps
+/// no other buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatmulArgs {
+    /// [`DECODE_OPERATOR_MATMUL`].
+    pub operator: u32,
+    /// Participating shires; at most [`BARRIER_MAX_SHIRES`] for a split
+    /// product.
+    pub n_shires: u32,
+    /// Device address of the matrix, as [`MatvecArgs::weights`].
+    pub weights: u64,
+    /// Device address of the input vectors, each of `cols` f32.
+    pub input: u64,
+    /// Device address of the vectors added to the products, each of `rows`
+    /// f32; zero for none.
+    pub addend: u64,
+    /// Device address of the output vectors, each of `rows` f32.
+    pub output: u64,
+    /// Device address of the workspace, [`matmul_workspace_bytes`] bytes for
+    /// the `rows - 16 whole_groups` rows of the split row groups; zero, and
+    /// ignored, with one split.
+    pub workspace: u64,
+    /// Operator code of the matrix-vector product whose weight layout the
+    /// matrix has.
+    pub weight_operator: u32,
+    /// Rows of the matrix; a nonzero multiple of [`DECODE_BLOCK`].
+    pub rows: u32,
+    /// Columns of the matrix, as [`MatvecArgs::cols`].
+    pub cols: u32,
+    /// Tokens of the batch, from 1 to [`MATMUL_MAX_TOKENS`].
+    pub tokens: u32,
+    /// Bytes from one input vector to the next; whole lines, at least `4
+    /// cols`.
+    pub input_stride: u32,
+    /// Bytes from one addend vector to the next; whole lines, and zero for
+    /// one vector shared by all tokens.
+    pub addend_stride: u32,
+    /// Bytes from one output vector to the next; whole lines, at least `4
+    /// rows`.
+    pub output_stride: u32,
+    /// Columns of each split, as [`MatvecArgs::split_columns`].
+    pub split_columns: u32,
+    /// Row groups computed whole ahead of the split ones; at most `rows /
+    /// 16`. Ignored with one split.
+    pub whole_groups: u32,
+    /// Lead of the L2 prefetch of the weights, in bytes, as
+    /// [`MatvecArgs::prefetch_lead_bytes`]; zero for none.
+    pub prefetch_lead_bytes: u32,
+}
+
+// SAFETY: repr(C), two u32, five u64 and ten u32 fields, no padding.
+unsafe impl DeviceArgs for MatmulArgs {}
+const _: () = assert!(core::mem::size_of::<MatmulArgs>() == 88);
+
+/// Greatest number of tokens of one matrix-matrix product ([`MatmulArgs`]).
+pub const MATMUL_MAX_TOKENS: u32 = 128;
+
+/// Columns of the weights that a matrix-matrix product converts to f32 at a
+/// time ([`MatmulArgs`]).
+pub const MATMUL_STRIP_COLUMNS: u32 = 64;
+
+/// First line, within the L2 scratchpad of each shire, of those used by a
+/// matrix-matrix product.
+pub const MATMUL_SCRATCHPAD_FIRST_LINE: u32 = 32768;
+
+/// Lines of the L2 scratchpad used by each Minion in a matrix-matrix
+/// product: [`MATMUL_STRIP_COLUMNS`] lines of converted weights,
+/// [`MATMUL_MAX_TOKENS`] lines of accumulators, and lines of constants.
+pub const MATMUL_SCRATCHPAD_LINES: u32 = 256;
+
+/// First scratchpad line of Minion `minion` of a shire in a matrix-matrix
+/// product, counted from the start of the scratchpad of that shire.
+pub const fn matmul_scratchpad_line(minion: u32) -> u32 {
+    MATMUL_SCRATCHPAD_FIRST_LINE + minion * MATMUL_SCRATCHPAD_LINES
+}
+
+/// Bytes of the workspace of a matrix-matrix product of `rows` split rows
+/// over `tokens` tokens with `splits` splits: one line of 16 partial sums
+/// for each row group, token and split, and none for an unsplit product.
+pub const fn matmul_workspace_bytes(rows: u32, tokens: u32, splits: u32) -> u64 {
+    if splits <= 1 {
+        return 0;
+    }
+    matmul_partial_offset(rows / DECODE_BLOCK, 0, 0, tokens, splits)
+}
+
+/// Byte offset, within the workspace of a matrix-matrix product, of the
+/// partial sums of split `split` for token `token` of split row group
+/// `group`, row groups being counted from the first split one. The lines of
+/// one row group and token are consecutive.
+pub const fn matmul_partial_offset(
+    group: u32,
+    token: u32,
+    split: u32,
+    tokens: u32,
+    splits: u32,
+) -> u64 {
+    ((group as u64 * tokens as u64 + token as u64) * splits as u64 + split as u64) * 64
+}
+
 /// Arguments of [`DECODE_OPERATOR_RMS_NORM`]: for each of `vectors`
 /// consecutive vectors `x` of `length` elements,
 /// `output[i] = x[i] / sqrt(mean(x^2) + epsilon) * weight[i]`, with one
@@ -573,8 +715,9 @@ const _: () = assert!(core::mem::size_of::<RmsNormArgs>() == 56);
 /// FLB counter of each shire at which the Minions of a cooperative
 /// [`DECODE_OPERATOR_RMS_NORM`] ([`RmsNormArgs`]), of a
 /// [`DECODE_OPERATOR_STREAM_NORM`] ([`StreamNormArgs`]), of a
-/// [`DECODE_OPERATOR_NGRAM_GATE`] ([`NgramGateArgs`]) or of a
-/// [`DECODE_OPERATOR_BLOCK_SELECT`] ([`BlockSelectArgs`]) meet. The last to arrive
+/// [`DECODE_OPERATOR_NGRAM_GATE`] ([`NgramGateArgs`]), of a
+/// [`DECODE_OPERATOR_BLOCK_SELECT`] ([`BlockSelectArgs`]) or of a
+/// [`DECODE_OPERATOR_MATMUL`] ([`MatmulArgs`]) meet. The last to arrive
 /// sends one credit to FCC [`BARRIER_FCC_RELEASE`] of every Minion of its
 /// shire, and each waits for that credit. The credit cannot be confused
 /// with a release of the device-wide barrier: that release follows the
@@ -668,11 +811,13 @@ unsafe impl DeviceArgs for RopeAppendArgs {}
 const _: () = assert!(core::mem::size_of::<RopeAppendArgs>() == 72);
 
 /// Arguments of [`DECODE_OPERATOR_SWIGLU`]:
-/// `output[i] = silu(gate[i]) up[i]`, with `gate` the first and `up` the
-/// second `length` elements of `gate_up` and `silu(x) = x / (1 + e^-x)`.
+/// `output[i] = silu(gate[i]) up[i]` for each of `vectors` vectors, with
+/// `gate` the first and `up` the second `length` elements of the part of
+/// `gate_up` of the vector and `silu(x) = x / (1 + e^-x)`.
 ///
-/// Line `l` of the output is computed by worker `l % (32 n_shires)`.
-/// `output` may equal `gate_up` (the result then replaces the gate half).
+/// Line `l` of the output, counted over all the vectors, is computed by
+/// worker `l % (32 n_shires)`. With one vector, `output` may equal `gate_up`
+/// (the result then replaces the gate half).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwigluArgs {
@@ -680,14 +825,16 @@ pub struct SwigluArgs {
     pub operator: u32,
     /// Participating shires.
     pub n_shires: u32,
-    /// Device address of the gate and up projections, `2 length` f32.
+    /// Device address of the gate and up projections, `2 length` f32 for
+    /// each vector in turn.
     pub gate_up: u64,
-    /// Device address of the output, `length` f32.
+    /// Device address of the output, `length` f32 for each vector in turn.
     pub output: u64,
-    /// Elements of the output; a nonzero multiple of [`DECODE_BLOCK`].
+    /// Elements of the output of one vector; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
     pub length: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Number of vectors; nonzero.
+    pub vectors: u32,
 }
 
 // SAFETY: repr(C), two u32, two u64 and two u32 fields, no padding.
@@ -2106,6 +2253,7 @@ const _: () = assert!(core::mem::size_of::<NgramInjectArgs>() <= PROGRAM_PHASE_B
 const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<BlockScoresArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<MatmulArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -2144,6 +2292,7 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_INDEX_APPEND
             | DECODE_OPERATOR_BLOCK_SCORES
             | DECODE_OPERATOR_BLOCK_SELECT
+            | DECODE_OPERATOR_MATMUL
     )
 }
 
@@ -2877,7 +3026,7 @@ mod tests {
             allowed,
             [
                 0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26
+                25, 26, 27
             ]
         );
         assert_eq!(
@@ -3164,6 +3313,33 @@ mod tests {
             assert_eq!(low, high);
             assert!(!low_high && high_high);
             assert_eq!(low, (2 * u64::from(cols) + 5) * 8 + u64::from(i));
+        }
+    }
+
+    #[test]
+    fn matmul_partial_sums_fill_the_workspace_and_the_scratchpad_is_partitioned() {
+        let (groups, tokens, splits) = (3, 5, 4);
+        let mut offset = 0;
+        for group in 0..groups {
+            for token in 0..tokens {
+                for split in 0..splits {
+                    assert_eq!(
+                        matmul_partial_offset(group, token, split, tokens, splits),
+                        offset
+                    );
+                    offset += 64;
+                }
+            }
+        }
+        assert_eq!(
+            matmul_workspace_bytes(groups * DECODE_BLOCK, tokens, splits),
+            offset
+        );
+        assert_eq!(matmul_workspace_bytes(groups * DECODE_BLOCK, tokens, 1), 0);
+        // 40960 lines of 64 bytes: the 2.5 MB of L2 scratchpad of a shire.
+        assert_eq!(matmul_scratchpad_line(MINIONS_PER_SHIRE), 40960);
+        const {
+            assert!(MATMUL_STRIP_COLUMNS + MATMUL_MAX_TOKENS < MATMUL_SCRATCHPAD_LINES);
         }
     }
 

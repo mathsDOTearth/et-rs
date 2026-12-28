@@ -138,12 +138,12 @@ pub(crate) const COLUMN_BYTES: usize = 32;
 const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
 /// Bit pattern of the f32 `2^-Q8_0_SCALE_EXPONENT_BIAS`, which removes the
 /// bias of the Q8_0 scales from a partial sum.
-const Q8_0_UNBIAS_BITS: u32 = (127 - Q8_0_SCALE_EXPONENT_BIAS) << 23;
+pub(crate) const Q8_0_UNBIAS_BITS: u32 = (127 - Q8_0_SCALE_EXPONENT_BIAS) << 23;
 /// Bytes of the weights of one group of four columns of a Q8_0 block: the
 /// low and the high rows.
 const Q8_0_COLUMNS_BYTES: usize = 64;
 /// Bytes of the scale block at the start of a Q8_0 block.
-const Q8_0_SCALE_BYTES: usize = 32;
+pub(crate) const Q8_0_SCALE_BYTES: usize = 32;
 
 /// Storage format of the weights of a matrix-vector product.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,7 +163,7 @@ pub enum WeightFormat {
 impl WeightFormat {
     /// The format of the weights of operator code `operator`, if it is a
     /// matrix-vector product.
-    fn of_operator(operator: u32) -> Option<Self> {
+    pub(crate) fn of_operator(operator: u32) -> Option<Self> {
         match operator {
             DECODE_OPERATOR_MATVEC_F16 => Some(WeightFormat::F16),
             DECODE_OPERATOR_MATVEC_Q8_0 => Some(WeightFormat::Q8_0),
@@ -174,7 +174,7 @@ impl WeightFormat {
     }
 
     /// Granularity of the columns and of the column splits.
-    fn columns_granularity(self) -> u32 {
+    pub(crate) fn columns_granularity(self) -> u32 {
         match self {
             WeightFormat::F16 => 16,
             WeightFormat::Q8_0 => Q8_0_BLOCK_COLUMNS,
@@ -186,7 +186,7 @@ impl WeightFormat {
     /// Byte offset of column `column` within the weights of row group
     /// `group` of a matrix of `cols` columns; `column` is a multiple of the
     /// granularity.
-    fn weights_offset(self, group: usize, column: usize, cols: usize) -> usize {
+    pub(crate) fn weights_offset(self, group: usize, column: usize, cols: usize) -> usize {
         match self {
             WeightFormat::F16 => (group * cols + column) * COLUMN_BYTES,
             WeightFormat::Q8_0 => {
@@ -873,7 +873,7 @@ unsafe fn accumulate_q8_0_block(
 /// `weights` must address 32 readable, 32-byte aligned bytes, and f28 hold
 /// no live value.
 #[inline(always)]
-unsafe fn load_q8_0_scale_block(weights: usize) {
+pub(crate) unsafe fn load_q8_0_scale_block(weights: usize) {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(
@@ -892,7 +892,7 @@ unsafe fn load_q8_0_scale_block(weights: usize) {
 /// f28 must hold a scale block; f14..f17 and f30, f31 must hold no live
 /// values.
 #[inline(always)]
-unsafe fn convert_q8_0_scales() {
+pub(crate) unsafe fn convert_q8_0_scales() {
     // SAFETY: as stated by the caller.
     unsafe {
         fp_asm!(

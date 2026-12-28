@@ -22,6 +22,9 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 - **`et-rs`**: the documentation of `LaunchTiming`. `start_ts` is the time at
   which the firmware fetched the batch of commands containing the launch, not
   its dispatch; the kernel is dispatched at `start_ts + wait_dur`.
+- **`et-rs`** (feature `emu`): the emulator transport reports the 32 compute
+  shires that it emulates, in place of shire 0 alone, so that
+  `Device::topology` admits kernels on several shires.
 
 ## [0.7.0] - 2026-12-18
 

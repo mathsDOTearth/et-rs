@@ -201,11 +201,17 @@ Complete; published 2026-12-28.
 
 ### Afterwards: prompt processing (milestone 8)
 
-- [ ] Matrix-matrix products over a batch of tokens (FMA16A32, IMA8A32), so
-      that each weight is read once for the batch, and prefill attention with
-      `seq_q < seq_kv` under causal masking. The operators above should
-      accept a token count from the outset, with one the only value supported
-      at first.
+- [x] Matrix-matrix products over a batch of up to 128 tokens
+      (`DECODE_OPERATOR_MATMUL`), so that each weight is read once for the
+      batch. The weights are converted to f32 once, in strips of 64 columns
+      held in the L2 scratchpad, and multiplied by TensorFMA32. FMA16A32 and
+      IMA8A32 are not used: they would round the activations to f16 or int8,
+      and their higher rate is of no use while the products are limited by
+      DRAM, which at 16 tokens the estimated demand of the f32 kernel still
+      exceeds severalfold. Verified in the emulator of the SDK (2026-12-28);
+      not yet measured on hardware.
+- [ ] Prefill attention with `seq_q < seq_kv` under causal masking, and the
+      other operators over a batch.
 
 ### Properties to preserve
 

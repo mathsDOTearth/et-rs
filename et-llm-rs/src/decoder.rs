@@ -1513,7 +1513,7 @@ impl OperatorIssuer<'_> {
                     2 * shape.feed_forward_length,
                     shape.embedding_length,
                 )?;
-                queue.swiglu(gate_up, gated, shape.feed_forward_length)?;
+                queue.swiglu(gate_up, gated, shape.feed_forward_length, 1)?;
                 queue.matvec(
                     down,
                     gated,
@@ -2517,7 +2517,7 @@ mod tests {
             block_select_args(32, shape, buffers, position)?;
             self.push(DecodeOperator::BlockSelect, None, buffers.selection)
         }
-        fn swiglu(&mut self, _: u64, output: u64, _: u32) -> Result<()> {
+        fn swiglu(&mut self, _: u64, output: u64, _: u32, _: u32) -> Result<()> {
             self.push(DecodeOperator::Swiglu, None, output)
         }
         fn route(&mut self, _: &RouterShape, _: u64, routing: u64) -> Result<()> {

@@ -8,6 +8,30 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+### Added
+
+- Matrix-matrix products over a batch of 1 to 128 tokens, in every weight
+  format of the matrix-vector products (`DECODE_OPERATOR_MATMUL`,
+  `MatmulArgs`, `DecodeLauncher::matmul`, `DecodeProgram::matmul`): each
+  weight is read from DRAM and converted to f32 once for the batch, and
+  multiplied by the activations of 16 tokens at a time with TensorFMA32. The
+  vectors of the tokens may lie at any stride of whole lines
+  (`TokenVectors`), and the addend may be absent, one vector for all tokens,
+  one per token, or the output. The products are split over their columns
+  under the policy of the matrix-vector products. Verified in the software
+  emulator of the SDK on 1, 2 and 4 shires; not yet run on hardware.
+- SwiGLU over the vectors of several tokens (`swiglu_vectors` of
+  `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
+  joins two programs.
+- The feature `emu`, with which the `decode` example runs in the software
+  emulator of the SDK, and an argument that selects the matrix-matrix
+  products and SwiGLU over several vectors.
+
+### Changed
+
+- `swiglu_args` takes a number of vectors, and `SwigluArgs::vectors` replaces
+  its reserved field. SwiGLU requires the `decode-rs` of this version.
+
 ## [0.12.0] - 2026-12-28
 
 Version 0.12.0, requiring the SDK crates at 0.7.0: the operators of Qwen 4,

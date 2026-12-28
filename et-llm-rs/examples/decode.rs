@@ -122,6 +122,12 @@
 //!   32768 positions;
 //! - the indexer and its attention as one program for each token of a
 //!   sequence, every stage checked as for the mixture;
+//! - matrix-matrix products over batches of 1 to 128 tokens in every weight
+//!   format, unsplit, split over columns and with whole row groups for the
+//!   complete rounds, with each kind of addend, with gaps between the
+//!   vectors, and two as one program; then their cycle counts per token on
+//!   shapes of a 0.8B-parameter and an 8B-parameter model at several prefetch
+//!   leads, against the matrix-vector product;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -130,9 +136,15 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
+//! With `matmul`, only the matrix-matrix products and SwiGLU over several
+//! vectors are run.
+//!
+//! Run in the software emulator of the SDK (small shapes on few shires; cycle
+//! counts are not those of the hardware):
+//!   cargo run --release -p et-llm-rs --features emu --example decode -- <decode-rs> 1 matmul
 
 use std::env;
 use std::time::Instant;
@@ -162,6 +174,32 @@ use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKer
 #[path = "support/attention_stages.rs"]
 mod attention_stages;
 use attention_stages::{STALL_CYCLES, polling_mode, print_stages, recorded_epoch};
+
+#[path = "support/matmul.rs"]
+mod matmul;
+use matmul::matmul_cases;
+
+/// The backend of the device: the hardware, or with the feature `emu` the
+/// software emulator of the SDK.
+#[cfg(not(feature = "emu"))]
+type Backend = et_soc1::transport::IoctlTransport;
+#[cfg(feature = "emu")]
+type Backend = et_soc1::transport::FfiTransport;
+
+/// Opens device 0.
+#[cfg(not(feature = "emu"))]
+fn open_device() -> Result<Device<Backend>> {
+    Device::open(0)
+}
+
+/// Boots the emulator of the SDK at `ET_SDK_PREFIX` (`/opt/et` by default),
+/// whose log files go to `sysemu-run` in the current directory.
+#[cfg(feature = "emu")]
+fn open_device() -> Result<Device<Backend>> {
+    let sdk_prefix = env::var("ET_SDK_PREFIX").unwrap_or_else(|_| "/opt/et".to_string());
+    std::fs::create_dir_all("sysemu-run").map_err(|e| Error::io("create run directory", e))?;
+    Device::open_emulator(sdk_prefix, "sysemu-run")
+}
 
 /// Absolute tolerance of each attention output, as in the `attention`
 /// example: every output is a convex combination of values in [-1, 1), and
@@ -297,8 +335,8 @@ impl XorShift {
 
 /// The test context: device, launcher and clock.
 struct Bench<'a> {
-    dev: &'a Device,
-    launcher: DecodeLauncher<'a, et_soc1::transport::IoctlTransport>,
+    dev: &'a Device<Backend>,
+    launcher: DecodeLauncher<'a, Backend>,
     clock_mhz: Option<u32>,
     n_shires: u32,
 }
@@ -352,10 +390,10 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments
         .next()
-        .expect("usage: decode <decode-rs> [n_shires]");
+        .expect("usage: decode <decode-rs> [n_shires] [matmul]");
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
-    let dev = Device::open(0)?;
+    let dev = open_device()?;
     let kernel = dev.load_kernel(&elf)?;
     let present = dev.topology()?.shire_mask;
     let n_shires = match arguments.next() {
@@ -369,6 +407,16 @@ fn main() -> Result<()> {
         n_shires,
     };
     println!("decode-rs on {n_shires} shires");
+    match arguments.next().as_deref() {
+        None => {}
+        Some("matmul") => {
+            let mut outcomes = Vec::new();
+            swiglu_batch_cases(&bench, &mut outcomes)?;
+            matmul_cases(&bench, &mut outcomes, cfg!(not(feature = "emu")))?;
+            return summary(&outcomes);
+        }
+        Some(other) => panic!("unknown group of cases {other:?}: only matmul may be selected"),
+    }
 
     let mut outcomes = vec![convert_probe(&bench)?];
 
@@ -718,8 +766,9 @@ fn main() -> Result<()> {
         ("swiglu 4864, in place", 4864, true),
         ("swiglu 16", 16, false),
     ] {
-        outcomes.push(swiglu_case(&bench, name, length, in_place)?);
+        outcomes.push(swiglu_case(&bench, name, length, 1, in_place)?);
     }
+    swiglu_batch_cases(&bench, &mut outcomes)?;
 
     // The recurrent layers of a 0.8B-parameter hybrid model (6144 channels
     // in rows of 8224 projections; 16 heads of 128), and ones with two value
@@ -1160,10 +1209,17 @@ fn main() -> Result<()> {
 
     sparse_attention_cases(&bench, &mut outcomes)?;
 
+    matmul_cases(&bench, &mut outcomes, true)?;
+
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);
     outcomes.push(unknown_operator_case(&bench, &kernel, n_shires));
 
+    summary(&outcomes)
+}
+
+/// Reports the number of failed cases, an error if there are any.
+fn summary(outcomes: &[bool]) -> Result<()> {
     let failed = outcomes.iter().filter(|&&passed| !passed).count();
     if failed == 0 {
         println!("All operators within tolerance.");
@@ -1886,8 +1942,22 @@ fn rms_norm_case(
     Ok(check.report(&bench.timing(&result, None)))
 }
 
-fn swiglu_case(bench: &Bench, name: &str, length: u32, in_place: bool) -> Result<bool> {
-    let elements = length as usize;
+/// SwiGLU over the vectors of several tokens.
+fn swiglu_batch_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()> {
+    for (name, length, vectors) in [("swiglu 3 x 16", 16, 3), ("swiglu 16 x 3584", 3584, 16)] {
+        outcomes.push(swiglu_case(bench, name, length, vectors, false)?);
+    }
+    Ok(())
+}
+
+fn swiglu_case(
+    bench: &Bench,
+    name: &str,
+    length: u32,
+    vectors: u32,
+    in_place: bool,
+) -> Result<bool> {
+    let elements = length as usize * vectors as usize;
     let mut generator = XorShift(0x94D0_49BB_1331_11EB ^ u64::from(length) ^ u64::from(in_place));
     let mut gate_up_host = generator.vector(2 * elements, 8.0);
     // Gates of magnitude 100, where 2^(-g log2 e) overflows (g < 0) or
@@ -1903,12 +1973,18 @@ fn swiglu_case(bench: &Bench, name: &str, length: u32, in_place: bool) -> Result
     };
     let result = bench
         .launcher
-        .swiglu(gate_up.addr(), output.addr(), length)?;
+        .swiglu_vectors(gate_up.addr(), output.addr(), length, vectors)?;
     let device = bench.dev.download(&output)?;
 
     let mut check = Check::new(name);
-    let (gates, ups) = gate_up_host.split_at(elements);
-    for (index, ((&gate, &up), &value)) in gates.iter().zip(ups).zip(&device).enumerate() {
+    // The gate and up halves of each vector are adjacent.
+    let pairs = gate_up_host
+        .chunks_exact(2 * length as usize)
+        .flat_map(|vector| {
+            let (gates, ups) = vector.split_at(length as usize);
+            gates.iter().zip(ups)
+        });
+    for (index, ((&gate, &up), &value)) in pairs.zip(&device).enumerate() {
         let (g, u) = (f64::from(gate), f64::from(up));
         let expected = g / (1.0 + (-g).exp()) * u;
         let tolerance = SWIGLU_RELATIVE_TOLERANCE * (g * u).abs() + 1e-30;

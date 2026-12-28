@@ -6,6 +6,7 @@ use et_llm::abi::{
     DECODE_BLOCK, decode_attention_chunks, decode_attention_scores_offset, decode_attention_worker,
 };
 use et_llm::decode::{HeadShape, decode_attention_chunk_blocks};
+use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, Result};
 
 /// Launches longer than this, in cycles, count as stalled; undisturbed
@@ -57,7 +58,10 @@ impl Extreme {
 /// The epoch that the latest attention of several chunks left in the first
 /// timing line of `workspace`, or `None` if the image does not record
 /// timings.
-pub fn recorded_epoch(dev: &Device, workspace: DeviceRegion) -> Result<Option<u64>> {
+pub fn recorded_epoch(
+    dev: &Device<impl Transport>,
+    workspace: DeviceRegion,
+) -> Result<Option<u64>> {
     let epoch = dev.download_slice::<u64>(workspace.addr, 1)?[0];
     Ok((1..=u64::from(u32::MAX)).contains(&epoch).then_some(epoch))
 }
@@ -75,7 +79,7 @@ pub fn polling_mode(epoch: u64) -> &'static str {
 /// launcher's policy, left in the workspace; only chunks of two or more
 /// blocks have room for them.
 pub fn print_stages(
-    dev: &Device,
+    dev: &Device<impl Transport>,
     workspace: DeviceRegion,
     shape: &HeadShape,
     positions: u32,

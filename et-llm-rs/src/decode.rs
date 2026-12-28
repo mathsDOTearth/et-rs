@@ -86,6 +86,15 @@
 //! on the position; they mark every position until more blocks are complete
 //! than an attention reads.
 //!
+//! # Batches of tokens
+//!
+//! [`DecodeLauncher::matmul`] applies one matrix to a batch of up to
+//! [`MATMUL_MAX_TOKENS`] vectors ([`TokenVectors`]), in any weight format.
+//! The matrix is read from memory once for the batch, whereas a sequence of
+//! matrix-vector products reads it once per vector; as those products are
+//! bounded by the memory bandwidth, the batch is the means of processing a
+//! prompt at a greater rate than a generation.
+//!
 //! # Weight formats
 //!
 //! A matrix is f16, packed from f32 by [`pack_f16_matrix`], or quantised,
@@ -137,30 +146,30 @@ use crate::abi::{
     DECODE_GATE_SIGMOID, DECODE_GATE_SILU, DECODE_OPERATOR_ATTENTION,
     DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT,
     DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
-    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
-    DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU,
-    DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE,
-    DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES,
-    DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs,
-    IndexAppendArgs, MATVEC_SLOT_BYTES, MatvecArgs, NgramGateArgs, NgramInjectArgs,
-    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
-    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
-    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs,
-    RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs,
-    StreamSumArgs, SwigluArgs, block_key_bytes, convolution_ring_row_offset,
-    decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
-    delta_rule_state_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
-    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matvec_splits,
-    matvec_workspace_bytes, ngram_gate_offset, program_args_bytes, program_phase_allowed,
-    program_phase_record_bytes, program_phase_record_offset, program_record_offset,
-    q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset, q6_k_factor_byte_offset,
-    q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset, q8_0_matrix_bytes,
-    q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
-    selection_block_length_allowed, selection_bytes,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
+    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
+    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_SLOT_BYTES, MatmulArgs,
+    MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES,
+    PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
+    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS,
+    RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs,
+    ShortConvolutionArgs, StreamNormArgs, StreamSumArgs, SwigluArgs, block_key_bytes,
+    convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
+    decode_attention_workspace_bytes, delta_rule_state_bytes, f16_bits_flushed_from_f32_bits,
+    f16_bits_from_f32_bits, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
+    kv_cache_f16_bytes, matmul_workspace_bytes, matvec_splits, matvec_workspace_bytes,
+    ngram_gate_offset, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
+    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
+    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1253,6 +1262,248 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
     })
 }
 
+/// The vectors of a batch of tokens in device memory: one vector per token at
+/// a constant stride.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenVectors {
+    /// Device address of the vector of the first token; 64-byte aligned.
+    pub address: u64,
+    /// Bytes from the vector of one token to that of the next; whole
+    /// 64-byte lines. Zero, admitted for an addend alone, applies one vector
+    /// to every token.
+    pub stride_bytes: u32,
+}
+
+impl TokenVectors {
+    /// Consecutive vectors of `length` f32 at `address`.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when `length` is not a nonzero multiple of
+    /// [`DECODE_BLOCK`] or a vector exceeds 4 GB.
+    pub fn packed(address: u64, length: u32) -> Result<Self> {
+        check_whole_lines("vector length", length)?;
+        let stride_bytes = length
+            .checked_mul(4)
+            .ok_or_else(|| limit(format!("a vector of {length} elements exceeds 4 GB")))?;
+        Ok(Self {
+            address,
+            stride_bytes,
+        })
+    }
+
+    /// One vector at `address` that applies to every token.
+    pub const fn shared(address: u64) -> Self {
+        Self {
+            address,
+            stride_bytes: 0,
+        }
+    }
+
+    /// The vectors from that of token `token` onwards; the same vector when it
+    /// is shared.
+    pub const fn from_token(self, token: u32) -> Self {
+        Self {
+            address: self.address + token as u64 * self.stride_bytes as u64,
+            ..self
+        }
+    }
+
+    /// The parts of the vectors that begin `bytes` after the start of each.
+    pub const fn offset(self, bytes: u64) -> Self {
+        Self {
+            address: self.address + bytes,
+            ..self
+        }
+    }
+
+    /// The memory from the first to the last vector, of `length` f32 each,
+    /// having checked that no two vectors share a line.
+    fn extent(self, name: &'static str, tokens: u32, length: u32) -> Result<Extent> {
+        let vector_bytes = u64::from(length) * 4;
+        let stride = u64::from(self.stride_bytes);
+        if !stride.is_multiple_of(u64::from(DECODE_BLOCK) * 4) || stride < vector_bytes {
+            return Err(limit(format!(
+                "{name} stride of {stride} bytes is not a multiple of 64 bytes of at least the \
+                 {vector_bytes} bytes of a vector"
+            )));
+        }
+        let bytes = u64::from(tokens - 1) * stride + vector_bytes;
+        Extent::new(name, self.address, bytes).check()
+    }
+}
+
+/// Arguments of an unsplit [`DECODE_OPERATOR_MATMUL`]: `output_t = W input_t
+/// + addend_t` for each token `t < tokens`, with `W` the `rows x cols` matrix
+/// `weights`. `addend` may equal `output` (an in-place residual addition) or
+/// be one vector for all tokens ([`TokenVectors::shared`], a bias).
+///
+/// # Errors
+/// [`Error::Limit`] when `n_shires` is outside `1..=63`, `tokens` is outside
+/// `1..=`[`MATMUL_MAX_TOKENS`], `rows` or `cols` is not a nonzero multiple of
+/// its granularity (see [`matvec_args`]), a stride is not of whole lines or
+/// is less than a vector (except that of a shared addend), a buffer is zero,
+/// unaligned or overflows, or the output overlaps another buffer, an
+/// identical addend excepted.
+pub fn matmul_args(
+    n_shires: u32,
+    weights: DeviceMatrix,
+    input: TokenVectors,
+    addend: Option<TokenVectors>,
+    output: TokenVectors,
+    shape: (u32, u32),
+    tokens: u32,
+) -> Result<MatmulArgs> {
+    let (rows, cols) = shape;
+    check_shires(n_shires)?;
+    check_whole_lines("rows", rows)?;
+    weights.format.check_columns("cols", cols)?;
+    if tokens == 0 || tokens > MATMUL_MAX_TOKENS {
+        return Err(limit(format!(
+            "tokens ({tokens}) must be from 1 to {MATMUL_MAX_TOKENS}"
+        )));
+    }
+    let weights_extent = Extent::new(
+        "weights",
+        weights.address,
+        weights.format.matrix_bytes(rows, cols),
+    )
+    .check()?;
+    let output_extent = output.extent("output", tokens, rows)?;
+    output_extent.check_disjoint(input.extent("input", tokens, cols)?)?;
+    output_extent.check_disjoint(weights_extent)?;
+    if let Some(addend) = addend {
+        if addend.stride_bytes == 0 {
+            Extent::new("addend", addend.address, u64::from(rows) * 4)
+                .check()?
+                .check_disjoint(output_extent)?;
+        } else if addend != output {
+            addend
+                .extent("addend", tokens, rows)?
+                .check_disjoint(output_extent)?;
+        }
+    }
+    Ok(MatmulArgs {
+        operator: DECODE_OPERATOR_MATMUL,
+        n_shires,
+        weights: weights.address,
+        input: input.address,
+        addend: addend.map_or(0, |addend| addend.address),
+        output: output.address,
+        workspace: 0,
+        weight_operator: weights.format.operator().code(),
+        rows,
+        cols,
+        tokens,
+        input_stride: input.stride_bytes,
+        addend_stride: addend.map_or(0, |addend| addend.stride_bytes),
+        output_stride: output.stride_bytes,
+        split_columns: cols,
+        whole_groups: 0,
+        prefetch_lead_bytes: 0,
+    })
+}
+
+/// `args` (from [`matmul_args`]) with the row groups after the first
+/// `whole_groups` divided into splits of `split_columns` columns, whose
+/// partial sums occupy `workspace`. A split of one, or whole row groups
+/// covering every row group, leaves `args` unsplit, without a workspace.
+///
+/// # Errors
+/// [`Error::Limit`] when `args.weight_operator` is not a matrix-vector
+/// product, `split_columns` is not a nonzero multiple of the format's
+/// [`columns_granularity`](MatrixFormat::columns_granularity),
+/// `whole_groups` exceeds the row groups, and, for more than one split, when
+/// the launch exceeds the [`BARRIER_MAX_SHIRES`] shires of a barrier or the
+/// workspace is zero, unaligned, smaller than [`matmul_workspace_bytes`] of
+/// the split row groups or overlaps a buffer of `args`.
+pub fn split_matmul_args(
+    args: MatmulArgs,
+    whole_groups: u32,
+    split_columns: u32,
+    workspace: DeviceRegion,
+) -> Result<MatmulArgs> {
+    let format = MatrixFormat::of_operator(args.weight_operator).ok_or_else(|| {
+        limit(format!(
+            "operator {} is not a matrix-vector product",
+            args.weight_operator
+        ))
+    })?;
+    format.check_columns("split columns", split_columns)?;
+    let groups = args.rows / DECODE_BLOCK;
+    if whole_groups > groups {
+        return Err(limit(format!(
+            "{whole_groups} whole row groups of {groups}"
+        )));
+    }
+    let split_columns = split_columns.min(args.cols);
+    let splits = matvec_splits(args.cols, split_columns);
+    if splits == 1 || whole_groups == groups {
+        return Ok(MatmulArgs {
+            split_columns: args.cols,
+            workspace: 0,
+            whole_groups: 0,
+            ..args
+        });
+    }
+    check_barrier_shires(args.n_shires)?;
+    let split_rows = args.rows - whole_groups * DECODE_BLOCK;
+    let required = matmul_workspace_bytes(split_rows, args.tokens, splits);
+    if workspace.size < required {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {required} bytes of {splits} splits of \
+             {split_rows} rows over {} tokens",
+            workspace.size, args.tokens
+        )));
+    }
+    let workspace_extent = Extent::new("workspace", workspace.addr, required).check()?;
+    let span = |stride: u32, length: u32| {
+        u64::from(args.tokens.saturating_sub(1)) * u64::from(stride) + u64::from(length) * 4
+    };
+    let mut buffers = vec![
+        Extent::new(
+            "weights",
+            args.weights,
+            format.matrix_bytes(args.rows, args.cols),
+        ),
+        Extent::new("input", args.input, span(args.input_stride, args.cols)),
+        Extent::new("output", args.output, span(args.output_stride, args.rows)),
+    ];
+    if args.addend != 0 {
+        buffers.push(Extent::new(
+            "addend",
+            args.addend,
+            span(args.addend_stride, args.rows),
+        ));
+    }
+    for buffer in buffers {
+        workspace_extent.check_disjoint(buffer)?;
+    }
+    Ok(MatmulArgs {
+        split_columns,
+        workspace: workspace.addr,
+        whole_groups,
+        ..args
+    })
+}
+
+/// Bytes of the workspace that a [`DecodeLauncher`] on `n_shires` shires
+/// allocates for split matrix-matrix products: one line for each token of a
+/// batch of [`MATMUL_MAX_TOKENS`] and each worker, which suffices for every
+/// split of [`MatvecSplitPolicy::Auto`] (at most one item per worker).
+pub fn matmul_split_workspace_capacity(n_shires: u32) -> u64 {
+    u64::from(n_shires)
+        * u64::from(MINIONS_PER_SHIRE)
+        * u64::from(MATMUL_MAX_TOKENS)
+        * CACHE_LINE as u64
+}
+
+/// Initial L2 prefetch lead of the weights in the matrix-matrix products of a
+/// [`DecodeLauncher`], in bytes (see [`MatmulArgs::prefetch_lead_bytes`]).
+/// The weights are read in strips of at most 2 KB, between which a worker
+/// computes for some thousands of cycles; a lead of two strips keeps the
+/// next one requested. Not yet measured.
+pub const DEFAULT_MATMUL_PREFETCH_LEAD_BYTES: u32 = 4096;
+
 /// Estimated cost of combining one published partial sum (a flag read and
 /// a line read from L3, each a few hundred cycles), in units of the time a
 /// worker takes to process one column of a row group. A policy constant of
@@ -1880,19 +2131,33 @@ pub fn rope_append_args(
     })
 }
 
-/// Arguments of [`DECODE_OPERATOR_SWIGLU`] over `length` outputs.
+/// Arguments of [`DECODE_OPERATOR_SWIGLU`] over `vectors` vectors of
+/// `length` outputs.
 ///
 /// # Errors
 /// [`Error::Limit`] when `n_shires` is outside `1..=63`, `length` is not a
-/// nonzero multiple of [`DECODE_BLOCK`], a buffer is zero, unaligned or
-/// overflows, or `output` overlaps `gate_up` other than at its gate half.
-pub fn swiglu_args(n_shires: u32, gate_up: u64, output: u64, length: u32) -> Result<SwigluArgs> {
+/// nonzero multiple of [`DECODE_BLOCK`], `vectors` is zero, the elements
+/// exceed `u32`, a buffer is zero, unaligned or overflows, or `output`
+/// overlaps `gate_up` other than at the gate half of a single vector.
+pub fn swiglu_args(
+    n_shires: u32,
+    gate_up: u64,
+    output: u64,
+    length: u32,
+    vectors: u32,
+) -> Result<SwigluArgs> {
     check_shires(n_shires)?;
     check_whole_lines("length", length)?;
-    let half_bytes = u64::from(length) * 4;
+    if vectors == 0 || length.checked_mul(vectors).is_none() {
+        return Err(limit(format!(
+            "{vectors} vectors of {length} elements: there must be at least one, and at most \
+             u32::MAX elements"
+        )));
+    }
+    let half_bytes = u64::from(length) * u64::from(vectors) * 4;
     let gate_up_extent = Extent::new("gate_up", gate_up, 2 * half_bytes).check()?;
     let output_extent = Extent::new("output", output, half_bytes).check()?;
-    if output != gate_up {
+    if output != gate_up || vectors != 1 {
         output_extent.check_disjoint(gate_up_extent)?;
     }
     Ok(SwigluArgs {
@@ -1901,7 +2166,7 @@ pub fn swiglu_args(n_shires: u32, gate_up: u64, output: u64, length: u32) -> Res
         gate_up,
         output,
         length,
-        reserved: 0,
+        vectors,
     })
 }
 
@@ -3405,6 +3670,8 @@ pub enum DecodeOperator {
     BlockScores,
     /// [`DECODE_OPERATOR_BLOCK_SELECT`].
     BlockSelect,
+    /// [`DECODE_OPERATOR_MATMUL`].
+    Matmul,
 }
 
 impl DecodeOperator {
@@ -3437,6 +3704,7 @@ impl DecodeOperator {
         DecodeOperator::IndexAppend,
         DecodeOperator::BlockScores,
         DecodeOperator::BlockSelect,
+        DecodeOperator::Matmul,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -3469,6 +3737,7 @@ impl DecodeOperator {
             DecodeOperator::IndexAppend => DECODE_OPERATOR_INDEX_APPEND,
             DecodeOperator::BlockScores => DECODE_OPERATOR_BLOCK_SCORES,
             DecodeOperator::BlockSelect => DECODE_OPERATOR_BLOCK_SELECT,
+            DecodeOperator::Matmul => DECODE_OPERATOR_MATMUL,
         }
     }
 
@@ -3502,6 +3771,7 @@ impl DecodeOperator {
             DecodeOperator::IndexAppend => "INDEX_APPEND",
             DecodeOperator::BlockScores => "BLOCK_SCORES",
             DecodeOperator::BlockSelect => "BLOCK_SELECT",
+            DecodeOperator::Matmul => "MATMUL",
         }
     }
 
@@ -3618,6 +3888,8 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     /// precedence over `matvec_split_policy`.
     matvec_split_overrides: RefCell<Vec<(u32, u32, MatvecSplitPolicy)>>,
     matvec_prefetch_lead_bytes: Cell<u32>,
+    matmul_workspace: DeviceRegion,
+    matmul_prefetch_lead_bytes: Cell<u32>,
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
     attention_split_policy: Cell<AttentionSplitPolicy>,
@@ -3661,6 +3933,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         // their place: each workspace is evicted once.
         let matvec_workspace = dev.alloc(matvec_split_workspace_capacity(n_shires))?;
         evict_region(dev, kernel, n_shires, matvec_workspace)?;
+        let matmul_workspace = dev.alloc(matmul_split_workspace_capacity(n_shires))?;
+        evict_region(dev, kernel, n_shires, matmul_workspace)?;
         let rms_norm_workspace = dev.alloc(rms_norm_workspace_bytes(n_shires))?;
         evict_region(dev, kernel, n_shires, rms_norm_workspace)?;
         // The record must read zero at its first use. Lines left at these
@@ -3678,6 +3952,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             matvec_split_overrides: RefCell::new(Vec::new()),
             matvec_prefetch_lead_bytes: Cell::new(0),
+            matmul_workspace,
+            matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
@@ -3846,6 +4122,19 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.matvec_prefetch_lead_bytes.set(lead_bytes);
     }
 
+    /// The L2 prefetch lead of the weights in subsequent matrix-matrix
+    /// products, in bytes (see [`MatmulArgs::prefetch_lead_bytes`]);
+    /// initially [`DEFAULT_MATMUL_PREFETCH_LEAD_BYTES`].
+    pub fn matmul_prefetch_lead_bytes(&self) -> u32 {
+        self.matmul_prefetch_lead_bytes.get()
+    }
+
+    /// Sets the L2 prefetch lead of the weights in subsequent matrix-matrix
+    /// products, in bytes; zero for none.
+    pub fn set_matmul_prefetch_lead_bytes(&self, lead_bytes: u32) {
+        self.matmul_prefetch_lead_bytes.set(lead_bytes);
+    }
+
     /// Columns of each split of a `rows x cols` product in `format` under
     /// its policy ([`matvec_split_policy_of`](Self::matvec_split_policy_of));
     /// `cols` when the product is unsplit.
@@ -3903,6 +4192,35 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             workspace: self.matvec_workspace,
         };
         split_matvec_args(args, split)
+    }
+
+    /// The arguments of a matrix-matrix product, split as a matrix-vector
+    /// product of its shape under the policy of
+    /// [`matvec_split_policy_of`](Self::matvec_split_policy_of), or unsplit
+    /// on more shires than a barrier serves.
+    fn matmul_launch_args(
+        &self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<MatmulArgs> {
+        let args = MatmulArgs {
+            prefetch_lead_bytes: self.matmul_prefetch_lead_bytes.get(),
+            ..matmul_args(self.n_shires, weights, input, addend, output, shape, tokens)?
+        };
+        if self.n_shires > BARRIER_MAX_SHIRES {
+            return Ok(args);
+        }
+        let (rows, cols) = shape;
+        split_matmul_args(
+            args,
+            self.matvec_whole_groups(rows, cols),
+            self.matvec_split_columns(weights.format, rows, cols),
+            self.matmul_workspace,
+        )
     }
 
     /// The whole row groups and the columns of each split of the product by
@@ -4052,6 +4370,30 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.launch(weights.format.operator(), &args)
     }
 
+    /// [`DECODE_OPERATOR_MATMUL`]: the product of the `(rows, cols)` matrix
+    /// `weights` with the vector of each of `tokens` tokens; see
+    /// [`matmul_args`] and [`split_matmul_args`]. The product is split over
+    /// its columns under the policy of the matrix-vector product of its
+    /// shape ([`matvec_split_policy_of`](Self::matvec_split_policy_of)).
+    ///
+    /// # Errors
+    /// As [`matmul_args`] and [`split_matmul_args`]; [`Error::Limit`] when a
+    /// split given by [`MatvecSplitPolicy::Columns`] needs more than the
+    /// launcher's workspace ([`matmul_split_workspace_capacity`]); launch and
+    /// transport errors.
+    pub fn matmul(
+        &self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<LaunchResult> {
+        let args = self.matmul_launch_args(weights, input, addend, output, shape, tokens)?;
+        self.launch(DecodeOperator::Matmul, &args)
+    }
+
     /// [`matvec`](Self::matvec) of the f16 matrix at `weights`
     /// ([`DECODE_OPERATOR_MATVEC_F16`]).
     ///
@@ -4167,14 +4509,28 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         )
     }
 
-    /// [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
+    /// [`DECODE_OPERATOR_SWIGLU`] of one vector; see [`swiglu_args`].
     ///
     /// # Errors
     /// As [`swiglu_args`]; launch and transport errors.
     pub fn swiglu(&self, gate_up: u64, output: u64, length: u32) -> Result<LaunchResult> {
+        self.swiglu_vectors(gate_up, output, length, 1)
+    }
+
+    /// [`DECODE_OPERATOR_SWIGLU`] of `vectors` vectors; see [`swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`swiglu_args`]; launch and transport errors.
+    pub fn swiglu_vectors(
+        &self,
+        gate_up: u64,
+        output: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<LaunchResult> {
         self.launch(
             DecodeOperator::Swiglu,
-            &swiglu_args(self.n_shires, gate_up, output, length)?,
+            &swiglu_args(self.n_shires, gate_up, output, length, vectors)?,
         )
     }
 
@@ -4652,6 +5008,29 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.matrices.clear();
     }
 
+    /// Moves the phases of `other`, a program of the same launcher, to the end
+    /// of this one.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] when the phases of both exceed
+    /// [`PROGRAM_MAX_PHASES`] or `other` belongs to another launcher; both
+    /// programs are then unchanged.
+    pub fn append(&mut self, other: &mut Self) -> Result<()> {
+        if !core::ptr::eq(self.launcher, other.launcher) {
+            return Err(limit("the programs belong to two launchers".to_owned()));
+        }
+        let phases = self.phases.len() + other.phases.len();
+        if phases > PROGRAM_MAX_PHASES as usize {
+            return Err(limit(format!(
+                "{phases} phases, of which a program holds at most {PROGRAM_MAX_PHASES}"
+            )));
+        }
+        self.phases.append(&mut other.phases);
+        self.operators.append(&mut other.operators);
+        self.matrices.append(&mut other.matrices);
+        Ok(())
+    }
+
     /// Launches the program and waits for its completion.
     ///
     /// # Errors
@@ -4726,6 +5105,31 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
             cols,
         };
         self.push(weights.format.operator(), &args, Some(matrix))
+    }
+
+    /// Appends [`DECODE_OPERATOR_MATMUL`]; see [`DecodeLauncher::matmul`].
+    ///
+    /// # Errors
+    /// As [`DecodeLauncher::matmul`], before launch; [`Error::Limit`] when
+    /// the program is full.
+    pub fn matmul(
+        &mut self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<()> {
+        let args = self
+            .launcher
+            .matmul_launch_args(weights, input, addend, output, shape, tokens)?;
+        let matrix = MatrixShape {
+            format: weights.format,
+            rows: shape.0,
+            cols: shape.1,
+        };
+        self.push(DecodeOperator::Matmul, &args, Some(matrix))
     }
 
     /// Appends [`DECODE_OPERATOR_MATVEC_F16`] of the f16 matrix at
@@ -4818,12 +5222,28 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::RopeAppend, &args, None)
     }
 
-    /// Appends [`DECODE_OPERATOR_SWIGLU`]; see [`swiglu_args`].
+    /// Appends [`DECODE_OPERATOR_SWIGLU`] of one vector; see
+    /// [`swiglu_args`].
     ///
     /// # Errors
     /// As [`swiglu_args`]; [`Error::Limit`] when the program is full.
     pub fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
-        let args = swiglu_args(self.launcher.n_shires, gate_up, output, length)?;
+        self.swiglu_vectors(gate_up, output, length, 1)
+    }
+
+    /// Appends [`DECODE_OPERATOR_SWIGLU`] of `vectors` vectors; see
+    /// [`swiglu_args`].
+    ///
+    /// # Errors
+    /// As [`swiglu_args`]; [`Error::Limit`] when the program is full.
+    pub fn swiglu_vectors(
+        &mut self,
+        gate_up: u64,
+        output: u64,
+        length: u32,
+        vectors: u32,
+    ) -> Result<()> {
+        let args = swiglu_args(self.launcher.n_shires, gate_up, output, length, vectors)?;
         self.push(DecodeOperator::Swiglu, &args, None)
     }
 
@@ -5161,7 +5581,7 @@ pub(crate) trait OperatorQueue {
         position: u32,
     ) -> Result<()>;
 
-    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()>;
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()>;
 
     fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()>;
 
@@ -5316,8 +5736,8 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
             .map(drop)
     }
 
-    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
-        DecodeLauncher::swiglu(*self, gate_up, output, length).map(drop)
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {
+        DecodeLauncher::swiglu_vectors(*self, gate_up, output, length, vectors).map(drop)
     }
 
     fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
@@ -5513,8 +5933,8 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         DecodeProgram::rope_append(self, shape, style, rotated_dimensions, buffers, position)
     }
 
-    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32) -> Result<()> {
-        DecodeProgram::swiglu(self, gate_up, output, length)
+    fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {
+        DecodeProgram::swiglu_vectors(self, gate_up, output, length, vectors)
     }
 
     fn route(&mut self, shape: &RouterShape, logits: u64, routing: u64) -> Result<()> {
@@ -5756,7 +6176,7 @@ mod tests {
         ] {
             phases.push(slot(&MatvecArgs { operator, ..matvec }));
         }
-        phases.push(slot(&swiglu_args(1, BASE, BASE, 64).unwrap()));
+        phases.push(slot(&swiglu_args(1, BASE, BASE, 64, 1).unwrap()));
         phases.push(slot(&RoutedMatvecArgs {
             operator: DECODE_OPERATOR_ROUTED_MATVEC,
             n_shires: 1,
@@ -6341,7 +6761,7 @@ mod tests {
             phase_record: BASE + 0x40000,
         };
         let header_bytes = header.as_bytes().len();
-        let swiglu = swiglu_args(2, BASE + 0x10000, BASE + 0x20000, 32).unwrap();
+        let swiglu = swiglu_args(2, BASE + 0x10000, BASE + 0x20000, 32, 1).unwrap();
         let evict = evict_args(2, BASE + 0x30000, 4096).unwrap();
         let mut phases = [[0_u8; PROGRAM_PHASE_BYTES]; 2];
         phases[0][..32].copy_from_slice(swiglu.as_bytes());
@@ -7189,6 +7609,126 @@ mod tests {
     }
 
     #[test]
+    fn matmul_arguments_are_validated() {
+        let (rows, cols, tokens) = (64, 96, 5);
+        let weights = DeviceMatrix::f16(BASE);
+        let input = TokenVectors::packed(BASE + 0x10000, cols).unwrap();
+        let output = TokenVectors::packed(BASE + 0x20000, rows).unwrap();
+        let args = |input, addend, output, tokens| {
+            matmul_args(2, weights, input, addend, output, (rows, cols), tokens)
+        };
+        let valid = args(input, Some(output), output, tokens).unwrap();
+        assert_eq!(
+            (valid.input_stride, valid.addend_stride, valid.output_stride),
+            (384, 256, 256)
+        );
+        assert_eq!((valid.split_columns, valid.workspace), (cols, 0));
+        let shared = TokenVectors::shared(BASE + 0x30000);
+        assert_eq!(
+            args(input, Some(shared), output, tokens)
+                .unwrap()
+                .addend_stride,
+            0
+        );
+        assert!(args(input, None, output, MATMUL_MAX_TOKENS).is_ok());
+        assert!(is_limit(args(input, None, output, 0)));
+        assert!(is_limit(args(input, None, output, MATMUL_MAX_TOKENS + 1)));
+        // Neither the input nor the output admits a shared vector, nor a
+        // stride that is less than a vector or not of whole lines.
+        assert!(is_limit(args(
+            TokenVectors::shared(input.address),
+            None,
+            output,
+            2
+        )));
+        assert!(is_limit(args(
+            input,
+            None,
+            TokenVectors::shared(output.address),
+            2
+        )));
+        for stride_bytes in [320, 400] {
+            let input = TokenVectors {
+                stride_bytes,
+                ..input
+            };
+            assert!(is_limit(args(input, None, output, tokens)));
+        }
+        // The vector of the last token reaches into the output.
+        let near = TokenVectors {
+            address: output.address - 4 * 384,
+            ..input
+        };
+        assert!(args(near, None, output, 4).is_ok());
+        assert!(is_limit(args(near, None, output, 5)));
+        // An addend within the output is not the output itself.
+        let within = TokenVectors::shared(output.address);
+        assert!(is_limit(args(input, Some(within), output, tokens)));
+    }
+
+    #[test]
+    fn matmul_splits_require_a_sufficient_disjoint_workspace() {
+        let (rows, cols, tokens) = (64, 96, 5);
+        let args = |n_shires| {
+            matmul_args(
+                n_shires,
+                DeviceMatrix::f16(BASE),
+                TokenVectors::packed(BASE + 0x10000, cols).unwrap(),
+                None,
+                TokenVectors::packed(BASE + 0x20000, rows).unwrap(),
+                (rows, cols),
+                tokens,
+            )
+            .unwrap()
+        };
+        let workspace = DeviceRegion {
+            addr: BASE + 0x30000,
+            size: matmul_workspace_bytes(rows - 16, tokens, 3),
+        };
+        assert_eq!(workspace.size, 3 * 5 * 3 * 64);
+        let split = split_matmul_args(args(2), 1, 32, workspace).unwrap();
+        assert_eq!(
+            (split.whole_groups, split.split_columns, split.workspace),
+            (1, 32, workspace.addr)
+        );
+        // One split, or no split row group, uses no workspace.
+        for (whole_groups, split_columns) in [(0, 96), (0, 128), (4, 32)] {
+            let whole = split_matmul_args(args(2), whole_groups, split_columns, workspace);
+            assert_eq!(whole.unwrap(), args(2));
+        }
+        assert!(is_limit(split_matmul_args(args(2), 0, 32, workspace)));
+        assert!(is_limit(split_matmul_args(args(2), 5, 32, workspace)));
+        assert!(is_limit(split_matmul_args(args(2), 1, 24, workspace)));
+        assert!(is_limit(split_matmul_args(args(33), 1, 32, workspace)));
+        let last_output_line = DeviceRegion {
+            addr: BASE + 0x20000 + 5 * 256 - 64,
+            ..workspace
+        };
+        assert!(is_limit(split_matmul_args(
+            args(2),
+            1,
+            32,
+            last_output_line
+        )));
+    }
+
+    #[test]
+    fn matmul_capacity_covers_the_automatic_splits() {
+        for n_shires in [1, 8, 32] {
+            for format in [MatrixFormat::F16, MatrixFormat::Q8_0, MatrixFormat::Q4_K] {
+                for (rows, cols) in [(256, 1024), (1024, 4096), (4864, 768), (17408, 1024)] {
+                    let split_rows = rows - matvec_whole_groups(rows, n_shires) * DECODE_BLOCK;
+                    let splits = matvec_splits(cols, format.split_columns(rows, cols, n_shires));
+                    assert!(
+                        matmul_workspace_bytes(split_rows, MATMUL_MAX_TOKENS, splits)
+                            <= matmul_split_workspace_capacity(n_shires)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn split_arguments_require_an_epoch_and_a_disjoint_workspace() {
         let (rows, cols) = (64, 96);
         let (weights, input, output) = (BASE, BASE + 0x10000, BASE + 0x20000);
@@ -7665,9 +8205,14 @@ mod tests {
 
     #[test]
     fn swiglu_allows_output_over_the_gate_half_only() {
-        assert!(swiglu_args(1, BASE, BASE, 64).is_ok());
-        assert!(swiglu_args(1, BASE, BASE + 0x1000, 64).is_ok());
-        assert!(is_limit(swiglu_args(1, BASE, BASE + 256, 64)));
+        assert!(swiglu_args(1, BASE, BASE, 64, 1).is_ok());
+        assert!(swiglu_args(1, BASE, BASE + 0x1000, 64, 1).is_ok());
+        assert!(is_limit(swiglu_args(1, BASE, BASE + 256, 64, 1)));
+        // Several vectors admit no output in place.
+        assert!(is_limit(swiglu_args(1, BASE, BASE, 64, 2)));
+        assert!(is_limit(swiglu_args(1, BASE, BASE + 0x1000, 64, 0)));
+        assert!(swiglu_args(1, BASE, BASE + 0x400, 64, 2).is_ok());
+        assert!(is_limit(swiglu_args(1, BASE, BASE + 0x400, 64, 3)));
     }
 
     #[test]

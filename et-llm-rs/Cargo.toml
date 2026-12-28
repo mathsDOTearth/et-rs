@@ -25,6 +25,9 @@ path = "src/lib.rs"
 default = ["host"]
 # Host launchers (`et_llm::attention`, `et_llm::decode`), built on the et-rs driver.
 host = ["dep:et-rs"]
+# The software emulator of the SDK as the device of the `decode` example; needs
+# the SDK and CMake, as the feature of et-rs does.
+emu = ["host", "et-rs/emu"]
 
 [dependencies]
 et-abi = { path = "../et-abi", version = "0.7.0" }
@@ -61,5 +64,6 @@ name = "attention_timing"
 path = "examples/attention_timing.rs"
 required-features = ["host"]
 
+# Not all features: `emu` needs the SDK.
 [package.metadata.docs.rs]
-all-features = true
+features = ["host"]

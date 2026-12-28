@@ -10,7 +10,7 @@
 //! The emulator boots firmware in a spawned `sys_emu` process when the transport
 //! is created, which takes appreciable wall-clock time.
 
-use super::{DmaHostBuffer, DramInfo, PoppedResponse, Transport};
+use super::{DeviceConfig, DmaHostBuffer, DramInfo, PoppedResponse, Transport};
 use crate::error::{Error, Result};
 use std::ffi::{CString, c_char, c_int, c_long, c_void};
 use std::path::Path;
@@ -68,6 +68,10 @@ unsafe extern "C" {
 /// The driver-descriptor DMA flag bit, mirrored so the shim can be told when a
 /// command carries host addresses. Matches [`crate::proto::desc_flags::DMA`].
 const DESC_FLAG_DMA: u8 = crate::proto::desc_flags::DMA;
+
+/// The compute shires of the emulated device: shires 0 to 31 of the 33 that
+/// the shim enables (`kMinionShiresMask`), shire 32 being the master shire.
+const COMPUTE_SHIRE_MASK: u64 = 0xFFFF_FFFF;
 
 /// A [`Transport`] over the software emulator's device-layer backend.
 ///
@@ -144,6 +148,15 @@ impl Transport for FfiTransport {
                     as u16,
             })
         }
+    }
+
+    /// The configuration that the shim gives the emulator, whose device layer
+    /// is not queried.
+    fn device_config(&self) -> Result<DeviceConfig> {
+        Ok(DeviceConfig {
+            shire_mask: COMPUTE_SHIRE_MASK,
+            cache_line: et_abi::CACHE_LINE as u32,
+        })
     }
 
     fn fw_update(&self, image: &[u8]) -> Result<()> {
