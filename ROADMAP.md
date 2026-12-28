@@ -166,7 +166,7 @@ cycle).
 
 ### 0.12.0: Qwen 4 (milestone 7)
 
-Complete but for publication (2026-12-28).
+Complete; published 2026-12-28.
 
 - [x] The residual stream of 4 branches: normalisation of each branch, a
       gating bottleneck of rank 256, their mean, and the weighted addition of
