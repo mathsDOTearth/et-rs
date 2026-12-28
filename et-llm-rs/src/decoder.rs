@@ -161,14 +161,16 @@ use et_soc1::{Device, DeviceBuffer, DeviceRegion, Result};
 
 use crate::abi::{
     DECODE_BLOCK, MATMUL_MAX_TOKENS, PROGRAM_MAX_PHASES, ROUTING_BYTES, ROUTING_SCALES_OFFSET,
+    attention_batch_workspace_bytes,
 };
 use crate::decode::{
-    BatchOperator, BlockSelectBuffers, ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher,
-    DecodeOperator, DecodeProgram, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation,
-    GateNorm, HeadShape, IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape,
-    NgramConvolution, NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal,
-    PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatmulBuffers,
-    RouterShape, StreamAddend, StreamNormBuffers, TokenVectors, check_whole_lines, limit,
+    AttentionBatchBuffers, BatchOperator, BlockSelectBuffers, ConvolutionShape,
+    DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram, DeltaRuleBuffers,
+    DeltaRuleShape, DeviceMatrix, GateActivation, GateNorm, HeadShape, IndexAppendBuffers,
+    IndexerShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution, NgramGateBuffers,
+    NgramInjectBuffers, OperatorQueue, PhaseTotal, PositionSelection, RopeAppendBuffers, RopeStyle,
+    RoutedCombination, RoutedMatmulBuffers, RouterShape, StreamAddend, StreamNormBuffers,
+    TokenVectors, attention_batch_tokens, check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -808,8 +810,9 @@ pub struct MixtureActivations {
     pub routing: DeviceBuffer<u32>,
 }
 
-/// Activation buffers of the block indexers. The projections are held for each
-/// token of a batch; the other buffers serve one token after another.
+/// Activation buffers of the block indexers. The projections and the masks are
+/// held for each token of a batch; the other buffers serve one token after
+/// another.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexerActivations {
     /// The key projection, then the query projection: `key_length` and
@@ -822,7 +825,7 @@ pub struct IndexerActivations {
     /// bytes.
     pub scores: DeviceRegion,
     /// Masks of the positions chosen, [`IndexerShape::selection_bytes`]
-    /// bytes.
+    /// bytes for each token of a batch.
     pub selection: DeviceRegion,
 }
 
@@ -897,6 +900,26 @@ pub struct DecoderActivations {
     pub logits: DeviceBuffer<f32>,
     /// Workspace of the attention operator.
     pub workspace: DeviceRegion,
+    /// Workspace of the attention over a batch; `None` for a capacity of one
+    /// token. Where it does not hold a whole batch, the attention is issued
+    /// for as many tokens at a time as it holds.
+    pub batch_workspace: Option<DeviceRegion>,
+}
+
+/// Bytes above which the scores of an attention over a batch are not
+/// allocated for the whole batch at the full context.
+const BATCH_SCORE_BYTES: u64 = 64 << 20;
+
+/// Bytes of the workspace of an attention of `heads` over a batch of up to
+/// `batch_capacity` tokens: those of the whole batch at the full context, or
+/// if its scores exceed [`BATCH_SCORE_BYTES`], of the tokens whose scores do
+/// not, one at least.
+fn batch_workspace_bytes(heads: &HeadShape, batch_capacity: u32) -> u64 {
+    let bytes = |tokens| {
+        attention_batch_workspace_bytes(heads.query_heads, heads.head_dim, heads.context, tokens)
+    };
+    let score_bytes = BATCH_SCORE_BYTES.max(bytes(1) - bytes(0));
+    bytes(batch_capacity).min(bytes(0).saturating_add(score_bytes))
 }
 
 impl DecoderActivations {
@@ -917,6 +940,9 @@ impl DecoderActivations {
         // earlier process may be written back over the partial results of a
         // split attention.
         launcher.evict_workspace(activations.workspace)?;
+        if let Some(workspace) = activations.batch_workspace {
+            launcher.evict_workspace(workspace)?;
+        }
         Ok(activations)
     }
 
@@ -951,7 +977,7 @@ impl DecoderActivations {
                     .alloc_array(tokens * (indexer.key_length as usize + query_elements))?,
                 rotated_query: dev.alloc_array(query_elements)?,
                 scores: dev.alloc(indexer.selection_bytes())?,
-                selection: dev.alloc(indexer.selection_bytes())?,
+                selection: dev.alloc(indexer.selection_bytes() * u64::from(batch_capacity))?,
             });
         }
         let residual_length = shape.residual_length() as usize;
@@ -972,6 +998,11 @@ impl DecoderActivations {
             });
         }
         let workspace = dev.alloc(shape.heads.attention_workspace_bytes())?;
+        let batch_workspace = if batch_capacity > 1 {
+            Some(dev.alloc(batch_workspace_bytes(&shape.heads, batch_capacity))?)
+        } else {
+            None
+        };
         // The gate projection of an attention has the length of its output.
         let mut qkv_length = shape.heads.qkv_elements() + shape.heads.query_elements();
         let mut mixed_length = shape.heads.query_elements();
@@ -993,6 +1024,7 @@ impl DecoderActivations {
             ngram: ngram_activations,
             logits: dev.alloc_array(shape.vocabulary_size as usize)?,
             workspace,
+            batch_workspace,
         })
     }
 }
@@ -2045,30 +2077,53 @@ impl OperatorIssuer<'_> {
             Some(indexer) => Some(self.issue_index_projections(queue, indexer, tokens)?),
             None => None,
         };
-        // The caches hold the keys and values of the whole batch; each
-        // attention reads those up to its own position.
-        for token in 0..tokens {
-            let position = position + token;
-            let selection = match layer.indexer.as_ref().zip(index_keys) {
-                Some((indexer, keys)) => {
-                    let key = keys.from_token(token).address;
-                    Some(self.issue_selection(queue, indexer, key, position)?)
+        // The positions that each token attends to, in one selection after
+        // another.
+        let mut selection = None;
+        if let Some((indexer, keys)) = layer.indexer.as_ref().zip(index_keys) {
+            for token in 0..tokens {
+                let key = keys.from_token(token).address;
+                let selected =
+                    self.issue_selection(queue, indexer, key, position + token, token)?;
+                selection.get_or_insert(selected);
+            }
+        }
+        match activations.batch_workspace.filter(|_| tokens > 1) {
+            Some(workspace) => {
+                // The caches hold the keys and values of the whole batch;
+                // each token reads those up to its own position.
+                let buffers = AttentionBatchBuffers {
+                    query: qkv,
+                    key_cache: layer.key_cache,
+                    value_cache: layer.value_cache,
+                    output: mixed,
+                    workspace,
+                    selection,
+                };
+                let most = attention_batch_tokens(heads, position + tokens, workspace.size).max(1);
+                for first in (0..tokens).step_by(most as usize) {
+                    queue.attention_batch(
+                        heads,
+                        position + first + 1,
+                        shape.attention_scale,
+                        &buffers.from_token(heads, first),
+                        most.min(tokens - first),
+                    )?;
                 }
-                None => None,
-            };
-            queue.attention(
+            }
+            None => queue.attention(
                 heads,
                 position + 1,
                 shape.attention_scale,
                 &DecodeAttentionBuffers {
-                    query: qkv.from_token(token).address,
+                    query: qkv.address,
                     key_cache: layer.key_cache,
                     value_cache: layer.value_cache,
-                    output: mixed.from_token(token).address,
+                    output: mixed.address,
                     workspace: activations.workspace,
                     selection,
                 },
-            )?;
+            )?,
         }
         if layer.output_gate.is_some() {
             let gate = BatchOperator::Gate {
@@ -2119,8 +2174,8 @@ impl OperatorIssuer<'_> {
     }
 
     /// Issues to `queue` the operators of the block indexer `layer` for the
-    /// token at `position`, from its projections at `key` to the selection,
-    /// which it returns. They are the same at every position, also where all
+    /// token `token` of a batch, at `position`, from its projections at `key`
+    /// to its selection, which it returns. They are the same at every position, also where all
     /// blocks are chosen.
     fn issue_selection<Q: OperatorQueue>(
         &self,
@@ -2128,12 +2183,14 @@ impl OperatorIssuer<'_> {
         layer: &IndexerLayer,
         key: u64,
         position: u32,
+        token: u32,
     ) -> Result<PositionSelection> {
         let shape = self.shape;
         let (Some(indexer), Some(buffers)) = (&shape.indexer, &self.activations.indexer) else {
             unreachable!("the shapes of the layers are checked on construction");
         };
         let rotated_query = buffers.rotated_query.addr();
+        let masks = buffers.selection.addr + u64::from(token) * indexer.selection_bytes();
         queue.index_append(
             indexer,
             shape.rope_style,
@@ -2155,12 +2212,12 @@ impl OperatorIssuer<'_> {
             rotated_query,
             block_keys: layer.block_keys,
             scores: buffers.scores.addr,
-            selection: buffers.selection.addr,
+            selection: masks,
         };
         queue.block_scores(indexer, &select, position)?;
         queue.block_select(indexer, &select, position)?;
         Ok(PositionSelection {
-            masks: buffers.selection.addr,
+            masks,
             block_length: indexer.block_length,
         })
     }
@@ -3049,6 +3106,29 @@ mod tests {
             let selection = buffers.selection.map(|selection| selection.masks);
             self.push(DecodeOperator::Attention, selection, buffers.output)
         }
+        fn attention_batch(
+            &mut self,
+            shape: &HeadShape,
+            first_positions: u32,
+            scale: f32,
+            buffers: &AttentionBatchBuffers,
+            tokens: u32,
+        ) -> Result<()> {
+            crate::decode::attention_batch_args(
+                32,
+                shape,
+                first_positions,
+                scale,
+                buffers,
+                tokens,
+            )?;
+            let selection = buffers.selection.map(|selection| selection.masks);
+            self.push(
+                DecodeOperator::AttentionBatch,
+                selection,
+                buffers.output.address,
+            )
+        }
     }
 
     /// The operators of one token, with logits, of a model of two attention
@@ -3289,9 +3369,7 @@ mod tests {
     }
 
     /// A batch has the operators of one token, each for all tokens except those
-    /// of the logits, apart from the attention, the products of the experts and
-    /// the injections, which are issued once per token, their outputs one vector
-    /// apart.
+    /// of the logits, apart from the injections, which are issued once per token.
     #[test]
     fn a_batch_shares_its_products() {
         const TOKENS: usize = 3;
@@ -3389,21 +3467,23 @@ mod tests {
                     outputs(&single_layers, operator).len()
                 );
             }
-            for operator in [
-                DecodeOperator::Attention,
-                DecodeOperator::NgramGate,
-                DecodeOperator::NgramInject,
-            ] {
+            for operator in [DecodeOperator::NgramGate, DecodeOperator::NgramInject] {
                 assert_eq!(
                     outputs(&batch_layers, operator).len(),
                     TOKENS * outputs(&single_layers, operator).len(),
                     "{operator:?}"
                 );
             }
-            let mixed = outputs(&batch_layers, DecodeOperator::Attention);
+            assert!(outputs(&batch_layers, DecodeOperator::Attention).is_empty());
+            let attentions = outputs(&batch_layers, DecodeOperator::AttentionBatch);
             assert_eq!(
-                mixed[..TOKENS],
-                [0, 1, 2].map(|token| activations.mixed.addr() + token * 896 * 4)
+                attentions.len(),
+                outputs(&single_layers, DecodeOperator::Attention).len()
+            );
+            assert!(
+                attentions
+                    .iter()
+                    .all(|&output| output == activations.mixed.addr())
             );
         }
     }

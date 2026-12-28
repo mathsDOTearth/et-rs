@@ -83,7 +83,7 @@
 //! Task `j < c` finishes query block `j`, then visits key blocks
 //! `n - 1 - j` down to `c` of query block `n - 1 - j` with `m`, `l` and `OT`
 //! held in its published region, *publishes*: writes the region back to L3,
-//! then writes a flag line holding the launch epoch and writes it back.
+//! then raises a flag, the launch epoch, in L3.
 //!
 //! Both parts of a divided query block hold a finite `m` for every query:
 //! the combining part contains no masked entry, and the published part
@@ -152,7 +152,7 @@ use et_llm::abi::{
 
 #[path = "../polling.rs"]
 mod polling;
-use polling::pause_before_next_poll;
+use polling::{pause_before_next_poll, raise_flag};
 
 kernel_entry!();
 
@@ -491,8 +491,8 @@ unsafe fn finish(
 }
 
 /// Makes the published `OT`, `m` and `l` of `workspace` visible in L3, then
-/// raises its flag: writes `epoch` and writes the flag line back to L3.
-/// Each write-back completes before the next store issues, so a reader that
+/// raises its flag, the value `epoch`, in L3.
+/// The write-back completes before the flag is raised, so a reader that
 /// observes the flag in L3 finds the published lines there.
 ///
 /// # Safety
@@ -505,8 +505,7 @@ unsafe fn publish(workspace: &Workspace, head_dim: usize, epoch: u32) {
             workspace.published_output,
             Workspace::published_bytes(head_dim),
         );
-        write_volatile(workspace.flag as *mut u32, epoch);
-        cache_writeback_to(CacheDest::L3, workspace.flag, LINE);
+        raise_flag(workspace.flag, epoch);
     }
 }
 

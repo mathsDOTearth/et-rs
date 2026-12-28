@@ -37,7 +37,7 @@
 //!
 //! With one chunk the item writes `o FRCP(l)` to the output. Otherwise it
 //! publishes `m`, `l` and `o` in its record, writes the record back to L3
-//! and then raises the record's flag (the launch epoch, also written back to
+//! and then raises the record's flag (the launch epoch, written in
 //! L3). When every item of the worker has been published, the worker of item
 //! `(h, c)` combines output lines `r = c, c + S, ..` of head `h`: it polls
 //! the flags of the `S` records of the head in L3, invalidates the lines it
@@ -88,6 +88,23 @@
 //! `o`, whose weight in the combination is zero; a minimum of `-inf` would
 //! give the difference of two infinities there.
 //!
+//! # Batches of tokens
+//!
+//! `DECODE_OPERATOR_ATTENTION_BATCH` ([`attention_batch`]) computes these
+//! attentions for each token `t` of a batch, over `n_t = first_positions + t`
+//! positions, in one phase. An item is then a query head, a chunk and a
+//! token, dealt in contiguous ranges of the order (key/value head, chunk,
+//! token, query head of the group) by `et_llm::abi::AttentionBatchItems`, so
+//! that a shire reads the keys and values of few chunks and holds them in L2
+//! for the items of many tokens. Items, records and combinations are computed
+//! by the same functions as those of one token, with a score region and
+//! records for each query head of each token. Without a selection, a worker
+//! invalidates the keys and values of a chunk once, to the positions of the
+//! last token, before the first of its items that read them, and not for each
+//! item.
+//!
+//! # Registers
+//!
 //! Registers of an item: scores f0..f3 (two accumulator pairs, for even and
 //! odd dimensions), keys f4..f7, broadcast queries f8, f9; output of four
 //! lines f0..f7 (a pair per line), or of one line f0..f3 (two pairs, for even
@@ -108,20 +125,24 @@ use et_kernel::simd::{
 };
 use et_kernel::timestamp;
 use et_llm::abi::{
+    ATTENTION_BATCH_RECORDS, AttentionBatchArgs, AttentionBatchItems,
     DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
     DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
-    DECODE_CACHE_F16, DECODE_CACHE_F32, DecodeAttentionArgs, DecodeAttentionItems,
-    decode_attention_chunks, decode_attention_record_lines, decode_attention_record_offset,
-    decode_attention_scores_offset, selection_block_length_allowed, selection_mask_offset,
+    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_OPERATOR_ATTENTION, DecodeAttentionArgs,
+    DecodeAttentionItems, MATMUL_MAX_TOKENS, attention_batch_record_offset,
+    attention_batch_scores_offset, decode_attention_chunks, decode_attention_record_lines,
+    decode_attention_record_offset, decode_attention_scores_offset, selection_block_length_allowed,
+    selection_mask_offset,
 };
 
 use crate::isa::{LineBuffer, fp_asm, reduce_lanes_ps};
 #[cfg(not(feature = "attention-timing"))]
 use crate::polling::pause_before_next_poll;
+use crate::polling::raise_flag;
 use crate::prefetch::RollingPrefetch;
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
-    whole_lines,
+    line_strides, whole_lines,
 };
 
 /// Bit pattern of f32 negative infinity.
@@ -136,10 +157,9 @@ const BLOCK: usize = DECODE_BLOCK as usize;
 /// row.
 const TILE_LINES: usize = 4;
 
-/// `DECODE_OPERATOR_ATTENTION`: the items of this worker, then, when the
-/// positions form more than one chunk, the output lines it combines.
-pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
-    let valid = args.n_shires != 0
+/// Whether `args` are such as the launcher issues, but for the epoch.
+fn arguments_allowed(args: &DecodeAttentionArgs) -> bool {
+    args.n_shires != 0
         && args.kv_heads != 0
         && args.query_heads != 0
         && args.query_heads.is_multiple_of(args.kv_heads)
@@ -159,9 +179,32 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         && line_aligned(args.workspace)
         && (args.selection == 0
             || (line_aligned(args.selection)
-                && selection_block_length_allowed(args.selection_block_length)));
+                && selection_block_length_allowed(args.selection_block_length)))
+}
+
+/// The workspace of the items of one query head, of one token.
+#[derive(Clone, Copy)]
+struct HeadWorkspace {
+    /// Address of the head's score region: that of the score of position 0.
+    scores: usize,
+    /// Address of the record of chunk 0, which those of the further chunks
+    /// follow.
+    records: usize,
+}
+
+impl HeadWorkspace {
+    /// Address of the record of chunk `chunk`.
+    #[inline(always)]
+    fn record(&self, chunk: u32, head_dim: u32) -> usize {
+        self.records + chunk as usize * decode_attention_record_lines(head_dim) as usize * LINE
+    }
+}
+
+/// `DECODE_OPERATOR_ATTENTION`: the items of this worker, then, when the
+/// positions form more than one chunk, the output lines it combines.
+pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
     let chunks = decode_attention_chunks(args.positions, args.chunk_blocks);
-    if !valid || (chunks > 1 && args.epoch == 0) {
+    if !arguments_allowed(args) || (chunks > 1 && args.epoch == 0) {
         return STATUS_BAD_ARGUMENTS;
     }
     if worker.shire >= args.n_shires {
@@ -175,15 +218,21 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
         args.kv_heads,
         args.n_shires,
     );
+    let workspace = |head| HeadWorkspace {
+        scores: args.workspace as usize
+            + decode_attention_scores_offset(head, args.head_dim, args.context) as usize,
+        records: args.workspace as usize
+            + decode_attention_record_offset(head, 0, args.head_dim, args.context) as usize,
+    };
     for (head, chunk) in items.clone() {
         // SAFETY: the launcher validated the buffers for the shape and
         // format; the item's lines of the score region, its record and, with
         // one chunk, the head's output belong to this worker alone.
         unsafe {
             if args.cache_format == DECODE_CACHE_F16 {
-                attend_one_chunk::<true>(args, head, chunk, chunks);
+                attend_one_chunk::<true>(args, workspace(head), head, chunk, chunks, false);
             } else {
-                attend_one_chunk::<false>(args, head, chunk, chunks);
+                attend_one_chunk::<false>(args, workspace(head), head, chunk, chunks, false);
             }
         }
     }
@@ -196,12 +245,204 @@ pub fn decode_attention(args: &DecodeAttentionArgs, worker: Worker) -> i64 {
             // SAFETY: as above; the output lines `chunk, chunk + chunks, ..`
             // of the head are combined by this worker alone, and every record
             // is published by its own worker without waiting.
-            if !unsafe { combine_output_lines(args, head, chunk, chunks) } {
+            if !unsafe { combine_output_lines(args, workspace(head), head, chunk, chunks) } {
                 return STATUS_COMBINE_TIMEOUT;
             }
         }
     }
     0
+}
+
+/// The arguments of the attention of token `token` of a batch alone. The
+/// offsets of its workspace are not those of `DecodeAttentionArgs`.
+fn token_arguments(args: &AttentionBatchArgs, token: u32) -> DecodeAttentionArgs {
+    let selection = if args.selection == 0 {
+        0
+    } else {
+        args.selection + u64::from(token) * u64::from(args.selection_stride)
+    };
+    DecodeAttentionArgs {
+        operator: DECODE_OPERATOR_ATTENTION,
+        n_shires: args.n_shires,
+        query: args.query + u64::from(token) * u64::from(args.query_stride),
+        key_cache: args.key_cache,
+        value_cache: args.value_cache,
+        output: args.output + u64::from(token) * u64::from(args.output_stride),
+        workspace: args.workspace,
+        query_heads: args.query_heads,
+        kv_heads: args.kv_heads,
+        head_dim: args.head_dim,
+        positions: args.first_positions + token,
+        context: args.context,
+        scale_log2_bits: args.scale_log2_bits,
+        chunk_blocks: args.chunk_blocks,
+        epoch: args.epoch,
+        prefetch_lead_bytes: args.prefetch_lead_bytes,
+        cache_format: args.cache_format,
+        prefetch_scope: args.prefetch_scope,
+        value_prefetch: args.value_prefetch,
+        selection,
+        selection_block_length: args.selection_block_length,
+        reserved: 0,
+    }
+}
+
+/// `DECODE_OPERATOR_ATTENTION_BATCH`: the items of this worker, of every
+/// token, then the output lines it combines of the tokens whose positions
+/// form more than one chunk.
+pub fn attention_batch(args: &AttentionBatchArgs, worker: Worker) -> i64 {
+    if args.tokens == 0
+        || args.tokens > MATMUL_MAX_TOKENS
+        || args.first_positions.checked_add(args.tokens - 1).is_none()
+        || !line_strides(&[args.query_stride, args.output_stride, args.selection_stride])
+        || u64::from(args.output_stride)
+            < u64::from(args.query_heads) * u64::from(args.head_dim) * 4
+        || args.first_positions == 0
+        || !arguments_allowed(&token_arguments(args, args.tokens - 1))
+    {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    let last_positions = args.first_positions + args.tokens - 1;
+    let chunks = decode_attention_chunks(last_positions, args.chunk_blocks);
+    let records = u64::from(args.tokens) * u64::from(args.query_heads) * u64::from(chunks);
+    if records > u64::from(u32::MAX)
+        || (chunks > 1 && (args.epoch == 0 || records > u64::from(ATTENTION_BATCH_RECORDS)))
+    {
+        return STATUS_BAD_ARGUMENTS;
+    }
+    if worker.shire >= args.n_shires {
+        return 0;
+    }
+    let items = AttentionBatchItems::new(
+        worker.shire,
+        worker.minion,
+        chunks,
+        args.tokens,
+        args.query_heads,
+        args.kv_heads,
+        args.n_shires,
+    );
+    let workspace = |token: u32, head: u32| {
+        let region = token * args.query_heads + head;
+        // Without a split no record is used, and `region` may exceed them.
+        let record = if chunks == 1 { 0 } else { region * chunks };
+        HeadWorkspace {
+            scores: args.workspace as usize
+                + attention_batch_scores_offset(region, args.head_dim, last_positions) as usize,
+            records: args.workspace as usize
+                + attention_batch_record_offset(record, args.head_dim) as usize,
+        }
+    };
+    let group = args.query_heads / args.kv_heads;
+    // The key/value head and chunk whose keys and values this worker has
+    // invalidated, those of the positions of every token.
+    let mut invalidated = None;
+    for item in items.clone() {
+        let token_args = token_arguments(args, item.token);
+        let token_chunks = decode_attention_chunks(token_args.positions, args.chunk_blocks);
+        if item.chunk >= token_chunks {
+            continue;
+        }
+        let pair = (item.query_head / group, item.chunk);
+        let whole_chunks = args.selection == 0;
+        if whole_chunks && invalidated != Some(pair) {
+            // SAFETY: the launcher validated the caches, which no hart writes
+            // during the operator.
+            unsafe { invalidate_chunk(args, pair.0, pair.1, last_positions, chunks) };
+            invalidated = Some(pair);
+        }
+        let head_workspace = workspace(item.token, item.query_head);
+        // SAFETY: as in `decode_attention`: the item's scores, record and,
+        // with one chunk, output belong to this worker alone.
+        unsafe {
+            if args.cache_format == DECODE_CACHE_F16 {
+                attend_one_chunk::<true>(
+                    &token_args,
+                    head_workspace,
+                    item.query_head,
+                    item.chunk,
+                    token_chunks,
+                    whole_chunks,
+                );
+            } else {
+                attend_one_chunk::<false>(
+                    &token_args,
+                    head_workspace,
+                    item.query_head,
+                    item.chunk,
+                    token_chunks,
+                    whole_chunks,
+                );
+            }
+        }
+    }
+    if chunks == 1 {
+        return 0;
+    }
+    let output_lines = args.head_dim / DECODE_BLOCK;
+    for item in items {
+        let token_args = token_arguments(args, item.token);
+        let token_chunks = decode_attention_chunks(token_args.positions, args.chunk_blocks);
+        if token_chunks > 1 && item.chunk < token_chunks && item.chunk < output_lines {
+            let head_workspace = workspace(item.token, item.query_head);
+            // SAFETY: as in `decode_attention`.
+            let combined = unsafe {
+                combine_output_lines(
+                    &token_args,
+                    head_workspace,
+                    item.query_head,
+                    item.chunk,
+                    token_chunks,
+                )
+            };
+            if !combined {
+                return STATUS_COMBINE_TIMEOUT;
+            }
+        }
+    }
+    0
+}
+
+/// Invalidates the keys and values of chunk `chunk`, of `chunks` chunks of
+/// `positions` positions, of key/value head `kv_head`.
+///
+/// # Safety
+/// The caches of `args` must be valid for its shape and format, and hold no
+/// line written by this shire and not written back.
+unsafe fn invalidate_chunk(
+    args: &AttentionBatchArgs,
+    kv_head: u32,
+    chunk: u32,
+    positions: u32,
+    chunks: u32,
+) {
+    let element_bytes = if args.cache_format == DECODE_CACHE_F16 {
+        2
+    } else {
+        4
+    };
+    let row_bytes = args.head_dim as usize * element_bytes;
+    let all_blocks = (positions as usize).div_ceil(BLOCK);
+    let chunk_blocks = if chunks == 1 {
+        all_blocks
+    } else {
+        args.chunk_blocks as usize
+    };
+    let first = chunk as usize * chunk_blocks * BLOCK;
+    let end = first + chunk_blocks * BLOCK;
+    let cache_row = kv_head as usize * args.context as usize + first;
+    // SAFETY: per the caller. The keys lie in whole blocks, the values in
+    // rows, both of `row_bytes` for each position.
+    unsafe {
+        cache_invalidate(
+            args.key_cache as usize + cache_row * row_bytes,
+            (end.min(all_blocks * BLOCK) - first) * row_bytes,
+        );
+        cache_invalidate(
+            args.value_cache as usize + cache_row * row_bytes,
+            (end.min(positions as usize) - first) * row_bytes,
+        );
+    }
 }
 
 /// The positions of one chunk that an item attends to, relative to the first
@@ -330,19 +571,23 @@ impl Attended {
 
 /// Computes chunk `chunk` of query head `head`, of `chunks` chunks: with
 /// one chunk, the head's output; otherwise the chunk's record, published
-/// under the launch epoch. The caches hold f16 elements if `F16`, f32
-/// otherwise.
+/// under the launch epoch. The scores and record lie in `workspace`, not at
+/// offsets from that of `args`. The caches hold f16 elements if `F16`, f32
+/// otherwise; their lines are invalidated unless `caches_invalidated`.
 ///
 /// # Safety
-/// The buffers of `args` must be valid for its shape and format, and no
-/// other hart may
-/// access the chunk's lines of the head's score region, its record or, with
-/// one chunk, the head's output.
+/// The buffers of `args` and `workspace` must be valid for the shape and
+/// format, and no other hart may access the chunk's lines of the head's score
+/// region, its record or, with one chunk, the head's output. With
+/// `caches_invalidated`, this hart must have invalidated the chunk's keys and
+/// values during the operator.
 unsafe fn attend_one_chunk<const F16: bool>(
     args: &DecodeAttentionArgs,
+    workspace: HeadWorkspace,
     head: u32,
     chunk: u32,
     chunks: u32,
+    caches_invalidated: bool,
 ) {
     let head_dim = args.head_dim as usize;
     let context = args.context as usize;
@@ -398,9 +643,7 @@ unsafe fn attend_one_chunk<const F16: bool>(
     } else {
         0
     };
-    let scores = args.workspace as usize
-        + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
-        + first_position * 4;
+    let scores = workspace.scores + first_position * 4;
     let mut line_buffer = LineBuffer::new();
     #[cfg(feature = "attention-timing")]
     let delay = timing::delay_late_chunk(args.epoch, chunk, chunks);
@@ -416,14 +659,20 @@ unsafe fn attend_one_chunk<const F16: bool>(
         let first_positions = attended.position_run(0);
         let mut run = first_blocks.clone();
         while let Some(run_blocks) = run {
-            cache_invalidate(
-                keys + run_blocks.start * block_key_bytes,
-                run_blocks.len() * block_key_bytes,
-            );
+            if !caches_invalidated {
+                cache_invalidate(
+                    keys + run_blocks.start * block_key_bytes,
+                    run_blocks.len() * block_key_bytes,
+                );
+            }
             cache_invalidate(scores + run_blocks.start * LINE, run_blocks.len() * LINE);
             run = attended.block_run(run_blocks.end);
         }
-        let mut run = first_positions.clone();
+        let mut run = if caches_invalidated {
+            None
+        } else {
+            first_positions.clone()
+        };
         while let Some(run_positions) = run {
             cache_invalidate(
                 values + run_positions.start * value_row_bytes,
@@ -563,8 +812,7 @@ unsafe fn attend_one_chunk<const F16: bool>(
             frcp_ps(21);
             (args.output as usize + head as usize * row_bytes, 0)
         } else {
-            let record = args.workspace as usize
-                + decode_attention_record_offset(head, chunk, args.head_dim, args.context) as usize;
+            let record = workspace.record(chunk, args.head_dim);
             store_ps(20, record);
             store_ps(21, record + HIGH_HALF);
             (record + LINE, record)
@@ -666,8 +914,7 @@ unsafe fn attend_one_chunk<const F16: bool>(
             cache_writeback_to(CacheDest::L3, record, flag - record);
             #[cfg(feature = "attention-timing")]
             let recorded = timestamp();
-            write_volatile(flag as *mut u32, args.epoch);
-            cache_writeback_to(CacheDest::L3, flag, LINE);
+            raise_flag(flag, args.epoch);
             #[cfg(feature = "attention-timing")]
             {
                 let published = timestamp();
@@ -690,26 +937,25 @@ unsafe fn attend_one_chunk<const F16: bool>(
 }
 
 /// Combines output lines `first_line, first_line + chunks, ..` of query head
-/// `head` from the records of its `chunks` chunks, and writes them to the
-/// output. Returns `false` if a flag does not hold the launch epoch within
+/// `head` from the records of its `chunks` chunks in `workspace`, and writes
+/// them to the output. Returns `false` if a flag does not hold the launch epoch within
 /// the timeout of [`polling`](crate::polling).
 ///
 /// # Safety
-/// The buffers of `args` must be valid for its shape, the output lines must
+/// The buffers of `args` and `workspace` must be valid for the shape, the
+/// output lines must
 /// be written by no other hart, and every record of the head must be
 /// published, without waiting, by its own worker.
 unsafe fn combine_output_lines(
     args: &DecodeAttentionArgs,
+    workspace: HeadWorkspace,
     head: u32,
     first_line: u32,
     chunks: u32,
 ) -> bool {
     let output_lines = (args.head_dim / DECODE_BLOCK) as usize;
     let record_lines = decode_attention_record_lines(args.head_dim) as usize;
-    let record = |chunk: u32| {
-        args.workspace as usize
-            + decode_attention_record_offset(head, chunk, args.head_dim, args.context) as usize
-    };
+    let record = |chunk: u32| workspace.record(chunk, args.head_dim);
     let output = args.output as usize + head as usize * args.head_dim as usize * 4;
     let lines = (first_line as usize..output_lines).step_by(chunks as usize);
 
@@ -792,9 +1038,7 @@ unsafe fn combine_output_lines(
             if args.chunk_blocks >= 2
                 && first_block + 2 <= (args.positions as usize).div_ceil(BLOCK)
             {
-                let scores = args.workspace as usize
-                    + decode_attention_scores_offset(head, args.head_dim, args.context) as usize
-                    + first_block * LINE;
+                let scores = workspace.scores + first_block * LINE;
                 timing::store(scores + LINE, waits.finish());
             }
         }

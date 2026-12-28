@@ -237,9 +237,10 @@ Complete; published 2026-12-28.
       the emulator to the operators for one token at a time, on one shire and on
       two, and on aifoundry3 (9e2cb52, 32 shires); the decoder uses them. For
       32 tokens the operators on model shapes take 2.5 to 16 times fewer cycles
-      than one phase per token, and the delta rule 2.2 times fewer. Batches of 32 tokens now evaluate prompts at 504.8
-      tokens/s with Qwen2.5 0.5B, 438.9 with Qwen3.5 0.8B and 69.2 with Qwen 4;
-      batches of 64 at 578.6, 487.1 and 74.1.
+      than one phase per token, and the delta rule 2.2 times fewer. With them,
+      batches of 32 tokens evaluate prompts at 504.8 tokens/s with Qwen2.5
+      0.5B, 438.9 with Qwen3.5 0.8B and 69.2 with Qwen 4; batches of 64 at
+      578.6, 487.1 and 74.1.
 - [x] The products of routed experts over a batch, grouped by expert
       (`DECODE_OPERATOR_ROUTED_MATMUL`, 2026-12-28): 49 % of the phase cycles
       of Qwen 4 at batches of 32 tokens before it. Each row group of each
@@ -247,9 +248,28 @@ Complete; published 2026-12-28.
       matrix; a sum over the slots is formed from partial sums in the
       workspace of the matrix-matrix products, after a device-wide barrier.
       The roadmap of et-llama has the measured number of tokens that share an
-      expert. Verified in the emulator on one shire and on two; not yet
-      measured on hardware.
-- [ ] Attention over a batch, including `seq_q < seq_kv` under causal masking.
+      expert. Verified in the emulator on one shire and on two, and on
+      aifoundry3 (b6f8c07, 32 shires). With 8 matrices of 256 for each token,
+      the cycles for one token and the factor by which those per token fall:
+
+      | Q4_K products of the slots | One token | 16 tokens | 32 tokens | 64 tokens |
+      |----------------------------|-----------|-----------|-----------|-----------|
+      | 1024 x 2048, concatenated  | 147 k     | 2.1       | 3.2       | 5.1       |
+      | 2048 x 512, summed         | 108 k     | 2.3       | 3.7       | 5.7       |
+
+      Qwen 4 evaluates a prompt at 92.4 tokens/s in batches of 32 tokens, 106.1
+      of 64 and 116.4 of 128, against 14.5 of one.
+- [x] Attention over a batch in one phase (`DECODE_OPERATOR_ATTENTION_BATCH`,
+      2026-12-28), each token over the cached positions up to its own, which
+      covers queries appended to an existing cache (`seq_q < seq_kv`). It was
+      49 % of the phase cycles of Qwen2.5 at batches of 64 tokens before it,
+      22 % of those of Qwen3.5 and 7 % of those of Qwen 4. Consecutive items share
+      their keys and values, which each worker invalidates once, so that they
+      are read from L2 for all but the first tokens. Verified in the emulator
+      on one shire and on two; not yet measured on hardware. The division of
+      the positions is chosen by the number of workers left idle, and is to be
+      settled by the cycle counts of the `attention` cases of the `decode`
+      example.
 
 ### Properties to preserve
 

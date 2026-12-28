@@ -51,6 +51,9 @@
 //! those that the record names in a [`MatrixArray`]; and SCALED_SWIGLU
 //! applies the weights ([`DecodeLauncher::route`],
 //! [`DecodeLauncher::routed_matvec`], [`DecodeLauncher::scaled_swiglu`]).
+//! ATTENTION_BATCH computes the attentions of a batch of tokens in one phase,
+//! each token over the positions up to its own
+//! ([`DecodeLauncher::attention_batch`]).
 //! ROUTED_MATMUL forms the products of ROUTED_MATVEC for a batch of tokens,
 //! reading each expert once for all the tokens that use it
 //! ([`DecodeLauncher::routed_matmul`]).
@@ -142,39 +145,40 @@ use std::mem::offset_of;
 use et_abi::MINIONS_PER_SHIRE;
 
 use crate::abi::{
-    BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES, BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs,
-    BlockScoresArgs, BlockSelectArgs, ConvertF16Args, DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
-    DECODE_ATTENTION_PREFETCH_FIRST_HEAD, DECODE_ATTENTION_VALUES_WITH_OUTPUT,
-    DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK, DECODE_CACHE_F16, DECODE_CACHE_F32,
-    DECODE_GATE_SIGMOID, DECODE_GATE_SILU, DECODE_OPERATOR_ATTENTION,
-    DECODE_OPERATOR_BARRIER_PROBE, DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT,
-    DECODE_OPERATOR_CONVERT_F16, DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT,
-    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL,
-    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
-    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
-    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC,
-    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
-    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
-    DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
-    DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS,
-    MATVEC_SLOT_BYTES, MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
-    PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES,
-    Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
-    Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS,
-    ROUTED_MATMUL_CONCATENATE, ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES,
-    ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs,
-    ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs,
-    SwigluArgs, block_key_bytes, convolution_ring_row_offset, decode_attention_chunks,
-    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, delta_rule_state_bytes,
-    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matmul_workspace_bytes,
-    matvec_splits, matvec_workspace_bytes, ngram_gate_offset, program_args_bytes,
-    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
-    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
-    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
-    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
-    selection_block_length_allowed, selection_bytes,
+    ATTENTION_BATCH_RECORDS, AttentionBatchArgs, BARRIER_MAX_SHIRES, BARRIER_PROBE_EXCHANGE_BYTES,
+    BARRIER_PROBE_RECORD_BYTES, BarrierProbeArgs, BlockScoresArgs, BlockSelectArgs, ConvertF16Args,
+    DECODE_ATTENTION_PREFETCH_EVERY_HEAD, DECODE_ATTENTION_PREFETCH_FIRST_HEAD,
+    DECODE_ATTENTION_VALUES_WITH_OUTPUT, DECODE_ATTENTION_VALUES_WITH_SCORES, DECODE_BLOCK,
+    DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_GATE_SIGMOID, DECODE_GATE_SILU,
+    DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_ATTENTION_BATCH, DECODE_OPERATOR_BARRIER_PROBE,
+    DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT, DECODE_OPERATOR_CONVERT_F16,
+    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
+    DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL, DECODE_OPERATOR_MATVEC_F16,
+    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
+    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
+    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
+    DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
+    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
+    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
+    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
+    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_SLOT_BYTES, MatmulArgs,
+    MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES,
+    PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
+    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, ROUTED_MATMUL_CONCATENATE,
+    ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs,
+    RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs, ScaledSiluArgs,
+    ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs, SwigluArgs,
+    attention_batch_workspace_bytes, block_key_bytes, convolution_ring_row_offset,
+    decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
+    delta_rule_state_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes,
+    matmul_workspace_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
+    program_args_bytes, program_phase_allowed, program_phase_record_bytes,
+    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
+    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
+    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
+    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -3517,12 +3521,7 @@ pub fn decode_attention_args(
             shape.context
         )));
     }
-    let scale_log2 = scale * core::f32::consts::LOG2_E;
-    if scale == 0.0 || !scale_log2.is_finite() {
-        return Err(limit(format!(
-            "scale ({scale}) must be finite and nonzero, also after multiplication by log2(e)"
-        )));
-    }
+    let scale_log2_bits = attention_scale_bits(scale)?;
     let required = shape.attention_workspace_bytes();
     if buffers.workspace.size < required {
         return Err(limit(format!(
@@ -3538,28 +3537,9 @@ pub fn decode_attention_args(
         Extent::new("output", buffers.output, query_bytes).check()?,
         Extent::new("workspace", buffers.workspace.addr, required).check()?,
     ];
-    for (index, first) in extents.iter().enumerate() {
-        for second in &extents[index + 1..] {
-            first.check_disjoint(*second)?;
-        }
-    }
-    let (selection, selection_block_length) = match buffers.selection {
-        Some(selection) => {
-            if !selection_block_length_allowed(selection.block_length) {
-                return Err(limit(format!(
-                    "block_length of the selection ({}) must be 2, 4, 8 or 16",
-                    selection.block_length
-                )));
-            }
-            let bytes = selection_bytes(shape.context, selection.block_length);
-            let masks = Extent::new("selection", selection.masks, bytes).check()?;
-            for extent in extents {
-                masks.check_disjoint(extent)?;
-            }
-            (selection.masks, selection.block_length)
-        }
-        None => (0, 0),
-    };
+    check_pairwise_disjoint(&extents)?;
+    let (selection, selection_block_length, _) =
+        check_selection(shape, buffers.selection, 1, &extents)?;
     Ok(DecodeAttentionArgs {
         operator: DECODE_OPERATOR_ATTENTION,
         n_shires,
@@ -3573,7 +3553,7 @@ pub fn decode_attention_args(
         head_dim: shape.head_dim,
         positions,
         context: shape.context,
-        scale_log2_bits: scale_log2.to_bits(),
+        scale_log2_bits,
         chunk_blocks: 0,
         epoch: 0,
         prefetch_lead_bytes: 0,
@@ -3586,19 +3566,73 @@ pub fn decode_attention_args(
     })
 }
 
+/// Bit pattern of `scale log2(e)`, the scale of the scores of an attention.
+fn attention_scale_bits(scale: f32) -> Result<u32> {
+    let scale_log2 = scale * core::f32::consts::LOG2_E;
+    if scale == 0.0 || !scale_log2.is_finite() {
+        return Err(limit(format!(
+            "scale ({scale}) must be finite and nonzero, also after multiplication by log2(e)"
+        )));
+    }
+    Ok(scale_log2.to_bits())
+}
+
+/// Checks that no two of `extents` overlap.
+fn check_pairwise_disjoint(extents: &[Extent]) -> Result<()> {
+    for (index, first) in extents.iter().enumerate() {
+        for second in &extents[index + 1..] {
+            first.check_disjoint(*second)?;
+        }
+    }
+    Ok(())
+}
+
+/// The address, block length and bytes of the first of the consecutive
+/// selections of `tokens` tokens, all zero without a selection, having
+/// checked that they do not overlap `extents`.
+fn check_selection(
+    shape: &HeadShape,
+    selection: Option<PositionSelection>,
+    tokens: u32,
+    extents: &[Extent],
+) -> Result<(u64, u32, u32)> {
+    let Some(PositionSelection {
+        masks,
+        block_length,
+    }) = selection
+    else {
+        return Ok((0, 0, 0));
+    };
+    if !selection_block_length_allowed(block_length) {
+        return Err(limit(format!(
+            "block_length of the selection ({block_length}) must be 2, 4, 8 or 16"
+        )));
+    }
+    let bytes = selection_bytes(shape.context, block_length);
+    let extent = Extent::new("selection", masks, bytes * u64::from(tokens)).check()?;
+    for other in extents {
+        extent.check_disjoint(*other)?;
+    }
+    let stride = u32::try_from(bytes)
+        .map_err(|_| limit(format!("a selection of {bytes} bytes exceeds 4 GB")))?;
+    Ok((masks, block_length, stride))
+}
+
 /// How [`DecodeLauncher::attention`] divides the positions of an attention
 /// among workers (see [`DecodeAttentionArgs`]). Further policies may be added
 /// in minor releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttentionSplitPolicy {
-    /// [`decode_attention_chunk_blocks`].
+    /// [`decode_attention_chunk_blocks`], or for a batch of tokens
+    /// [`attention_batch_chunk_blocks`].
     #[default]
     Auto,
     /// No split: one worker per query head, as in et-llm 0.6.
     Unsplit,
     /// Chunks of this many blocks of [`DECODE_BLOCK`] positions; zero for
-    /// no split.
+    /// no split. For a batch of tokens the chunks are longer where the
+    /// records would exceed the workspace ([`split_attention_batch_args`]).
     ChunkBlocks(u32),
 }
 
@@ -3734,6 +3768,220 @@ pub fn split_decode_attention_args(
     })
 }
 
+/// Device buffers of [`DECODE_OPERATOR_ATTENTION_BATCH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionBatchBuffers {
+    /// Rotated queries, [`HeadShape::query_elements`] f32 for each token.
+    pub query: TokenVectors,
+    /// This layer's key cache, which holds the keys of the whole batch.
+    pub key_cache: u64,
+    /// This layer's value cache, which holds the values of the whole batch.
+    pub value_cache: u64,
+    /// Outputs, [`HeadShape::query_elements`] f32 for each token.
+    pub output: TokenVectors,
+    /// Workspace of at least [`attention_batch_workspace_bytes`] bytes. As
+    /// for [`DecodeAttentionBuffers::workspace`], it may be reused by
+    /// launches that do not run concurrently, and is to be evicted once
+    /// before its first use. It must not be shared with
+    /// [`DecodeLauncher::attention`] or with another head dimension.
+    pub workspace: DeviceRegion,
+    /// The positions attended to by the first token, as
+    /// [`DecodeAttentionBuffers::selection`]; the selections of the later
+    /// tokens follow, each of [`selection_bytes`] bytes.
+    pub selection: Option<PositionSelection>,
+}
+
+impl AttentionBatchBuffers {
+    /// The buffers of the tokens from `token` onwards, with caches of `shape`.
+    pub const fn from_token(self, shape: &HeadShape, token: u32) -> Self {
+        Self {
+            query: self.query.from_token(token),
+            output: self.output.from_token(token),
+            selection: match self.selection {
+                Some(selection) => Some(PositionSelection {
+                    masks: selection.masks
+                        + token as u64 * selection_bytes(shape.context, selection.block_length),
+                    ..selection
+                }),
+                None => None,
+            },
+            ..self
+        }
+    }
+}
+
+/// Greatest number of tokens, at most [`MATMUL_MAX_TOKENS`], of an attention
+/// over a batch whose last token attends to `last_positions` positions, with a
+/// workspace of `workspace_bytes`; zero if it does not hold those of one token.
+pub fn attention_batch_tokens(shape: &HeadShape, last_positions: u32, workspace_bytes: u64) -> u32 {
+    let bytes = |tokens| {
+        attention_batch_workspace_bytes(shape.query_heads, shape.head_dim, last_positions, tokens)
+    };
+    let token_bytes = (bytes(1) - bytes(0)).max(1);
+    (workspace_bytes.saturating_sub(bytes(0)) / token_bytes).min(u64::from(MATMUL_MAX_TOKENS))
+        as u32
+}
+
+/// Arguments of [`DECODE_OPERATOR_ATTENTION_BATCH`] for `tokens` tokens, the
+/// first over cache positions `0 .. first_positions` and each later one over
+/// one more, with scores scaled by `scale`. The positions form one chunk; see
+/// [`split_attention_batch_args`].
+///
+/// # Errors
+/// As [`decode_attention_args`], for the positions of the last token and the
+/// buffers of every token; [`Error::Limit`] when `tokens` is outside
+/// `1..=`[`MATMUL_MAX_TOKENS`] or the vectors of the tokens overlap.
+pub fn attention_batch_args(
+    n_shires: u32,
+    shape: &HeadShape,
+    first_positions: u32,
+    scale: f32,
+    buffers: &AttentionBatchBuffers,
+    tokens: u32,
+) -> Result<AttentionBatchArgs> {
+    check_shires(n_shires)?;
+    shape.validate()?;
+    if tokens == 0 || tokens > MATMUL_MAX_TOKENS {
+        return Err(limit(format!(
+            "tokens ({tokens}) must be from 1 to {MATMUL_MAX_TOKENS}"
+        )));
+    }
+    let last_positions = first_positions.saturating_add(tokens - 1);
+    if first_positions == 0 || last_positions > shape.context {
+        return Err(limit(format!(
+            "positions {first_positions}..={last_positions} of the tokens must be in 1..={}",
+            shape.context
+        )));
+    }
+    let scale_log2_bits = attention_scale_bits(scale)?;
+    let required =
+        attention_batch_workspace_bytes(shape.query_heads, shape.head_dim, last_positions, tokens);
+    if buffers.workspace.size < required {
+        return Err(limit(format!(
+            "workspace of {} bytes is smaller than the {required} bytes required by {tokens} \
+             tokens",
+            buffers.workspace.size
+        )));
+    }
+    let extents = [
+        buffers
+            .query
+            .extent("query", tokens, shape.query_elements())?,
+        Extent::new("key_cache", buffers.key_cache, shape.cache_bytes()).check()?,
+        Extent::new("value_cache", buffers.value_cache, shape.cache_bytes()).check()?,
+        buffers
+            .output
+            .extent("output", tokens, shape.query_elements())?,
+        Extent::new("workspace", buffers.workspace.addr, required).check()?,
+    ];
+    check_pairwise_disjoint(&extents)?;
+    let (selection, selection_block_length, selection_stride) =
+        check_selection(shape, buffers.selection, tokens, &extents)?;
+    Ok(AttentionBatchArgs {
+        operator: DECODE_OPERATOR_ATTENTION_BATCH,
+        n_shires,
+        query: buffers.query.address,
+        key_cache: buffers.key_cache,
+        value_cache: buffers.value_cache,
+        output: buffers.output.address,
+        workspace: buffers.workspace.addr,
+        selection,
+        query_heads: shape.query_heads,
+        kv_heads: shape.kv_heads,
+        head_dim: shape.head_dim,
+        first_positions,
+        context: shape.context,
+        tokens,
+        scale_log2_bits,
+        chunk_blocks: 0,
+        epoch: 0,
+        prefetch_lead_bytes: 0,
+        cache_format: shape.cache_format.code(),
+        prefetch_scope: DECODE_ATTENTION_PREFETCH_EVERY_HEAD,
+        value_prefetch: DECODE_ATTENTION_VALUES_WITH_SCORES,
+        selection_block_length,
+        query_stride: buffers.query.stride_bytes,
+        output_stride: buffers.output.stride_bytes,
+        selection_stride,
+        reserved: 0,
+    })
+}
+
+/// Fewest blocks of a chunk that [`attention_batch_chunk_blocks`] gives.
+const ATTENTION_BATCH_LEAST_CHUNK_BLOCKS: u32 = 4;
+
+/// Blocks of [`DECODE_BLOCK`] positions in each chunk of an attention of
+/// `query_heads` query heads over a batch of `tokens` tokens, the last of
+/// which attends to `last_positions` positions, on `n_shires` shires, or zero
+/// for no split. The positions are divided only where the tokens and query
+/// heads are fewer than the workers, into the most chunks for which no worker
+/// receives a second item, each of at least 4 blocks.
+pub fn attention_batch_chunk_blocks(
+    query_heads: u32,
+    last_positions: u32,
+    tokens: u32,
+    n_shires: u32,
+) -> u32 {
+    let blocks = last_positions.div_ceil(DECODE_BLOCK);
+    let workers = u64::from(n_shires) * u64::from(MINIONS_PER_SHIRE);
+    let attentions = (u64::from(query_heads) * u64::from(tokens)).max(1);
+    let chunks = (workers / attentions)
+        .min(u64::from(ATTENTION_BATCH_RECORDS) / attentions)
+        .min(u64::from(blocks / ATTENTION_BATCH_LEAST_CHUNK_BLOCKS))
+        .max(1) as u32;
+    if chunks == 1 {
+        0
+    } else {
+        blocks.div_ceil(chunks)
+    }
+}
+
+/// `args` (from [`attention_batch_args`]) with the positions divided into
+/// chunks of `chunk_blocks` blocks of [`DECODE_BLOCK`] positions, or of the
+/// fewest blocks above that for which the workspace holds the records of
+/// every chunk; as [`split_decode_attention_args`].
+///
+/// # Errors
+/// [`Error::Limit`] when `args.operator` is not
+/// [`DECODE_OPERATOR_ATTENTION_BATCH`], or the positions form more than one
+/// chunk and `epoch` is zero.
+pub fn split_attention_batch_args(
+    args: AttentionBatchArgs,
+    chunk_blocks: u32,
+    epoch: u32,
+) -> Result<AttentionBatchArgs> {
+    if args.operator != DECODE_OPERATOR_ATTENTION_BATCH {
+        return Err(limit(format!(
+            "operator {} is not an attention over a batch",
+            args.operator
+        )));
+    }
+    let last_positions = args.first_positions + args.tokens - 1;
+    let most_chunks = (u64::from(ATTENTION_BATCH_RECORDS)
+        / (u64::from(args.query_heads) * u64::from(args.tokens)))
+    .max(1) as u32;
+    let chunk_blocks = if chunk_blocks == 0 {
+        0
+    } else {
+        chunk_blocks.max(last_positions.div_ceil(DECODE_BLOCK).div_ceil(most_chunks))
+    };
+    if decode_attention_chunks(last_positions, chunk_blocks) <= 1 {
+        return Ok(AttentionBatchArgs {
+            chunk_blocks: 0,
+            epoch: 0,
+            ..args
+        });
+    }
+    if epoch == 0 {
+        return Err(limit("a split attention requires a nonzero epoch".into()));
+    }
+    Ok(AttentionBatchArgs {
+        chunk_blocks,
+        epoch,
+        ..args
+    })
+}
+
 /// Arguments of [`DECODE_OPERATOR_EVICT`] over `bytes` bytes at `address`.
 ///
 /// # Errors
@@ -3816,6 +4064,7 @@ const fn phase_epoch_offset(operator: u32) -> Option<usize> {
             Some(offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch))
         }
         DECODE_OPERATOR_ATTENTION => Some(offset_of!(DecodeAttentionArgs, epoch)),
+        DECODE_OPERATOR_ATTENTION_BATCH => Some(offset_of!(AttentionBatchArgs, epoch)),
         _ => None,
     }
 }
@@ -3895,6 +4144,8 @@ pub enum DecodeOperator {
     Matmul,
     /// [`DECODE_OPERATOR_ROUTED_MATMUL`].
     RoutedMatmul,
+    /// [`DECODE_OPERATOR_ATTENTION_BATCH`].
+    AttentionBatch,
 }
 
 impl DecodeOperator {
@@ -3929,6 +4180,7 @@ impl DecodeOperator {
         DecodeOperator::BlockSelect,
         DecodeOperator::Matmul,
         DecodeOperator::RoutedMatmul,
+        DecodeOperator::AttentionBatch,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -3963,6 +4215,7 @@ impl DecodeOperator {
             DecodeOperator::BlockSelect => DECODE_OPERATOR_BLOCK_SELECT,
             DecodeOperator::Matmul => DECODE_OPERATOR_MATMUL,
             DecodeOperator::RoutedMatmul => DECODE_OPERATOR_ROUTED_MATMUL,
+            DecodeOperator::AttentionBatch => DECODE_OPERATOR_ATTENTION_BATCH,
         }
     }
 
@@ -3998,6 +4251,7 @@ impl DecodeOperator {
             DecodeOperator::BlockSelect => "BLOCK_SELECT",
             DecodeOperator::Matmul => "MATMUL",
             DecodeOperator::RoutedMatmul => "ROUTED_MATMUL",
+            DecodeOperator::AttentionBatch => "ATTENTION_BATCH",
         }
     }
 
@@ -5234,6 +5488,57 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         split_decode_attention_args(args, chunk_blocks, next_launch_epoch())
     }
 
+    /// As [`attention_launch_args`](Self::attention_launch_args), for a batch.
+    fn attention_batch_launch_args(&self, args: AttentionBatchArgs) -> Result<AttentionBatchArgs> {
+        let args = AttentionBatchArgs {
+            prefetch_lead_bytes: self.attention_prefetch_lead_bytes.get(),
+            prefetch_scope: self.attention_prefetch_scope.get().code(),
+            value_prefetch: self.attention_value_prefetch.get().code(),
+            ..args
+        };
+        let chunk_blocks = match self.attention_split_policy.get() {
+            AttentionSplitPolicy::Auto => attention_batch_chunk_blocks(
+                args.query_heads,
+                args.first_positions + args.tokens - 1,
+                args.tokens,
+                self.n_shires,
+            ),
+            AttentionSplitPolicy::Unsplit => 0,
+            AttentionSplitPolicy::ChunkBlocks(chunk_blocks) => chunk_blocks,
+        };
+        split_attention_batch_args(args, chunk_blocks, next_launch_epoch())
+    }
+
+    /// [`DECODE_OPERATOR_ATTENTION_BATCH`]: the attention of
+    /// [`attention`](Self::attention) for each of `tokens` tokens, the first
+    /// over `first_positions` positions and each later one over one more; see
+    /// [`attention_batch_args`]. The split policy, the prefetch lead and its
+    /// options are those of [`attention`](Self::attention).
+    ///
+    /// # Errors
+    /// As [`attention_batch_args`]; launch and transport errors.
+    pub fn attention_batch(
+        &self,
+        shape: &HeadShape,
+        first_positions: u32,
+        scale: f32,
+        buffers: &AttentionBatchBuffers,
+        tokens: u32,
+    ) -> Result<LaunchResult> {
+        let args = attention_batch_args(
+            self.n_shires,
+            shape,
+            first_positions,
+            scale,
+            buffers,
+            tokens,
+        )?;
+        self.launch(
+            DecodeOperator::AttentionBatch,
+            &self.attention_batch_launch_args(args)?,
+        )
+    }
+
     /// [`DECODE_OPERATOR_EVICT`]; see [`evict_args`]. Run once over every
     /// weight buffer after it is uploaded: the operators read weights
     /// without invalidating them.
@@ -5888,6 +6193,26 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::Attention, &args, None)
     }
 
+    /// Appends [`DECODE_OPERATOR_ATTENTION_BATCH`]; see
+    /// [`DecodeLauncher::attention_batch`].
+    ///
+    /// # Errors
+    /// As [`attention_batch_args`]; [`Error::Limit`] when the program is
+    /// full.
+    pub fn attention_batch(
+        &mut self,
+        shape: &HeadShape,
+        first_positions: u32,
+        scale: f32,
+        buffers: &AttentionBatchBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        let n_shires = self.launcher.n_shires;
+        let args = attention_batch_args(n_shires, shape, first_positions, scale, buffers, tokens)?;
+        let args = self.launcher.attention_batch_launch_args(args)?;
+        self.push(DecodeOperator::AttentionBatch, &args, None)
+    }
+
     /// Appends [`DECODE_OPERATOR_EVICT`]; see [`evict_args`].
     ///
     /// # Errors
@@ -5998,6 +6323,15 @@ pub(crate) trait OperatorQueue {
         positions: u32,
         scale: f32,
         buffers: &DecodeAttentionBuffers,
+    ) -> Result<()>;
+
+    fn attention_batch(
+        &mut self,
+        shape: &HeadShape,
+        first_positions: u32,
+        scale: f32,
+        buffers: &AttentionBatchBuffers,
+        tokens: u32,
     ) -> Result<()>;
 }
 
@@ -6134,6 +6468,18 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
     ) -> Result<()> {
         DecodeLauncher::attention(*self, shape, positions, scale, buffers).map(drop)
     }
+
+    fn attention_batch(
+        &mut self,
+        shape: &HeadShape,
+        first_positions: u32,
+        scale: f32,
+        buffers: &AttentionBatchBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeLauncher::attention_batch(*self, shape, first_positions, scale, buffers, tokens)
+            .map(drop)
+    }
 }
 
 impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
@@ -6268,6 +6614,17 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
     ) -> Result<()> {
         DecodeProgram::attention(self, shape, positions, scale, buffers)
     }
+
+    fn attention_batch(
+        &mut self,
+        shape: &HeadShape,
+        first_positions: u32,
+        scale: f32,
+        buffers: &AttentionBatchBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeProgram::attention_batch(self, shape, first_positions, scale, buffers, tokens)
+    }
 }
 
 #[cfg(test)]
@@ -6368,6 +6725,9 @@ mod tests {
             matrices: 2,
             reserved: 0,
         }));
+        let (batch_shape, batch_buffers) = attention_batch_fixture();
+        let batch = attention_batch_args(1, &batch_shape, 33, 0.125, &batch_buffers, 32).unwrap();
+        phases.push(slot(&split_attention_batch_args(batch, 1, 7).unwrap()));
         let header = ProgramArgs {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 1,
@@ -6388,6 +6748,7 @@ mod tests {
                     let offset = match index {
                         0 => offset_of!(DecodeAttentionArgs, epoch),
                         7 => offset_of!(RoutedMatvecArgs, product) + offset_of!(MatvecArgs, epoch),
+                        8 => offset_of!(AttentionBatchArgs, epoch),
                         _ => offset_of!(MatvecArgs, epoch),
                     };
                     let epoch = u32::from_ne_bytes(sent[offset..offset + 4].try_into().unwrap());
@@ -6399,7 +6760,7 @@ mod tests {
                 assert_eq!(sent, phase, "phase {index}");
             }
         }
-        assert_eq!(epochs.len(), 1 + 2 * 6);
+        assert_eq!(epochs.len(), 1 + 2 * 7);
     }
 
     /// The down projections of the experts of Qwen3.6 and a split of their
@@ -8651,6 +9012,169 @@ mod tests {
             epsilon: f32::NAN,
         });
         assert!(is_limit(build(invalid, BASE, 1)));
+    }
+
+    /// A shape and buffers of attentions of up to 32 tokens over 64 positions.
+    fn attention_batch_fixture() -> (HeadShape, AttentionBatchBuffers) {
+        let shape = HeadShape {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 128,
+            context: 64,
+            cache_format: KvCacheFormat::F16,
+        };
+        let vectors = |address| TokenVectors {
+            address,
+            stride_bytes: 8 * 128 * 4 + 64,
+        };
+        let buffers = AttentionBatchBuffers {
+            query: vectors(BASE),
+            key_cache: BASE + 0x10_0000,
+            value_cache: BASE + 0x20_0000,
+            output: vectors(BASE + 0x30_0000),
+            workspace: DeviceRegion {
+                addr: BASE + 0x100_0000,
+                size: attention_batch_workspace_bytes(8, 128, 64, 32),
+            },
+            selection: None,
+        };
+        (shape, buffers)
+    }
+
+    #[test]
+    fn attention_batches_validate_every_token() {
+        let (shape, buffers) = attention_batch_fixture();
+        let build = |first_positions, scale, buffers: &_, tokens| {
+            attention_batch_args(4, &shape, first_positions, scale, buffers, tokens)
+        };
+        let args = build(33, 0.125, &buffers, 32).unwrap();
+        assert_eq!(args.operator, DecodeOperator::AttentionBatch.code());
+        assert_eq!((args.first_positions, args.tokens), (33, 32));
+        assert_eq!((args.query_stride, args.output_stride), (4160, 4160));
+        assert_eq!((args.selection, args.selection_stride), (0, 0));
+        assert_eq!((args.chunk_blocks, args.epoch), (0, 0));
+
+        // No token, too many, or a last one beyond the context.
+        for (first_positions, tokens) in [(0, 1), (1, 0), (1, 129), (34, 32), (65, 1)] {
+            assert!(is_limit(build(first_positions, 0.125, &buffers, tokens)));
+        }
+        assert!(is_limit(build(u32::MAX, 0.125, &buffers, 2)));
+        for scale in [0.0, f32::NAN, f32::INFINITY] {
+            assert!(is_limit(build(1, scale, &buffers, 1)));
+        }
+
+        // The workspace holds the scores of every token.
+        let mut small = buffers;
+        small.workspace.size -= 4;
+        assert!(is_limit(build(33, 0.125, &small, 32)));
+        assert!(build(33, 0.125, &small, 31).is_ok());
+
+        // Only the last token reaches the key cache.
+        let mut overlapping = buffers;
+        overlapping.query.address = buffers.key_cache - 31 * 4160;
+        assert!(build(1, 0.125, &overlapping, 31).is_ok());
+        assert!(is_limit(build(1, 0.125, &overlapping, 32)));
+        // Vectors closer together than their length.
+        let mut dense = buffers;
+        dense.output.stride_bytes = 4032;
+        assert!(is_limit(build(1, 0.125, &dense, 2)));
+    }
+
+    #[test]
+    fn attention_batches_select_positions_for_each_token() {
+        let (shape, buffers) = attention_batch_fixture();
+        let select = |masks, block_length| AttentionBatchBuffers {
+            selection: Some(PositionSelection {
+                masks,
+                block_length,
+            }),
+            ..buffers
+        };
+        // One line of masks holds the 64 positions in blocks of four.
+        let masks = BASE + 0x80_0000;
+        let selected = select(masks, 4);
+        let args = attention_batch_args(4, &shape, 33, 0.125, &selected, 32).unwrap();
+        assert_eq!(
+            (
+                args.selection,
+                args.selection_block_length,
+                args.selection_stride
+            ),
+            (masks, 4, 64)
+        );
+        // The selection of the last token would lie within the key cache.
+        let near = select(buffers.key_cache - 31 * 64, 4);
+        assert!(attention_batch_args(4, &shape, 33, 0.125, &near, 31).is_ok());
+        assert!(is_limit(attention_batch_args(
+            4, &shape, 33, 0.125, &near, 32
+        )));
+        assert!(is_limit(attention_batch_args(
+            4,
+            &shape,
+            33,
+            0.125,
+            &select(masks, 3),
+            32
+        )));
+
+        // The later tokens of a batch are a batch themselves.
+        let rest = selected.from_token(&shape, 5);
+        let rest = attention_batch_args(4, &shape, 38, 0.125, &rest, 27).unwrap();
+        assert_eq!(rest.query, args.query + 5 * 4160);
+        assert_eq!(rest.output, args.output + 5 * 4160);
+        assert_eq!(rest.selection, args.selection + 5 * 64);
+        assert_eq!(rest.key_cache, args.key_cache);
+    }
+
+    #[test]
+    fn attention_batches_fill_their_workspace() {
+        let (shape, buffers) = attention_batch_fixture();
+        let bytes = buffers.workspace.size;
+        assert_eq!(attention_batch_tokens(&shape, 64, bytes), 32);
+        assert_eq!(attention_batch_tokens(&shape, 64, bytes - 1), 31);
+        assert_eq!(attention_batch_tokens(&shape, 16, bytes), 128);
+        assert_eq!(attention_batch_tokens(&shape, 64, 0), 0);
+        assert_eq!(attention_batch_tokens(&shape, 64, u64::MAX), 128);
+    }
+
+    #[test]
+    fn attention_batches_split_only_with_workers_to_spare() {
+        // 14 heads of 32 tokens leave half of 1024 workers idle.
+        assert_eq!(attention_batch_chunk_blocks(14, 512, 32, 32), 16);
+        assert_eq!(attention_batch_chunk_blocks(14, 512, 64, 32), 0);
+        assert_eq!(attention_batch_chunk_blocks(14, 512, 32, 1), 0);
+        // Chunks of at least four blocks.
+        assert_eq!(attention_batch_chunk_blocks(8, 128, 2, 32), 4);
+        assert_eq!(attention_batch_chunk_blocks(8, 112, 2, 32), 0);
+        assert_eq!(attention_batch_chunk_blocks(8, 2048, 32, 32), 32);
+    }
+
+    #[test]
+    fn split_attention_batches_fit_their_records() {
+        let (shape, buffers) = attention_batch_fixture();
+        let args = attention_batch_args(4, &shape, 33, 0.125, &buffers, 32).unwrap();
+        // 8 heads of 32 tokens admit 16 chunks, the 4 blocks at most 4.
+        let split = split_attention_batch_args(args, 1, 7).unwrap();
+        assert_eq!((split.chunk_blocks, split.epoch), (1, 7));
+        assert!(is_limit(split_attention_batch_args(args, 1, 0)));
+        for chunk_blocks in [0, 4] {
+            let whole = split_attention_batch_args(args, chunk_blocks, 7).unwrap();
+            assert_eq!((whole.chunk_blocks, whole.epoch), (0, 0));
+        }
+        // 128 blocks of 16 heads and 32 tokens: 8 chunks at most.
+        let many = AttentionBatchArgs {
+            query_heads: 16,
+            first_positions: 2017,
+            context: 2048,
+            ..args
+        };
+        let split = split_attention_batch_args(many, 1, 7).unwrap();
+        assert_eq!(split.chunk_blocks, 16);
+        let other = AttentionBatchArgs {
+            operator: DECODE_OPERATOR_MATMUL,
+            ..args
+        };
+        assert!(is_limit(split_attention_batch_args(other, 1, 7)));
     }
 
     #[test]

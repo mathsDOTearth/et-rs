@@ -71,7 +71,7 @@
 //! format. The worker of a split `s > 0` publishes its partial sums, f0
 //! and f1, to the workspace slot of the group (indexed from the first
 //! split group), writes the slot back to L3 and then raises the slot's
-//! flag (the launch epoch, also written back to L3). The worker of split
+//! flag (the launch epoch, written in L3). The worker of split
 //! 0 computes its own partial sums, then, for `s = 1, 2, ..`, polls the
 //! flag of slot `s` in L3, invalidates the slot and adds it, and finally
 //! adds the addend and writes the output line. A worker computes its whole
@@ -106,7 +106,7 @@
 //! prefetched data are read-only weights, and a prefetch still in flight
 //! at the end of the launch moves unchanged data.
 
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::read_volatile;
 
 use et_kernel::cache::{
     CacheDest, cache_invalidate, cache_invalidate_to, cache_writeback, cache_writeback_to,
@@ -123,7 +123,7 @@ use et_llm::abi::{
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
 use crate::kquant::{q4_k_partial_sums, q6_k_partial_sums};
-use crate::polling::pause_before_next_poll;
+use crate::polling::{pause_before_next_poll, raise_flag};
 use crate::prefetch::RollingPrefetch;
 use crate::{
     HIGH_HALF, LINE, STATUS_BAD_ARGUMENTS, STATUS_COMBINE_TIMEOUT, Worker, line_aligned,
@@ -584,8 +584,8 @@ impl Product<'_> {
     }
 
     /// Writes f0 and f1 to the slot of `(split_group, split)` and makes the slot
-    /// visible in L3, then raises its flag. Each write-back completes before
-    /// the next store issues, so a reader that observes the flag in L3 finds
+    /// visible in L3, then raises its flag. The write-back completes before
+    /// the flag is raised, so a reader that observes the flag in L3 finds
     /// the partial sums there.
     ///
     /// # Safety
@@ -597,8 +597,7 @@ impl Product<'_> {
             store_ps(0, slot);
             store_ps(1, slot + HIGH_HALF);
             cache_writeback_to(CacheDest::L3, slot, LINE);
-            write_volatile((slot + LINE) as *mut u32, self.args.epoch);
-            cache_writeback_to(CacheDest::L3, slot + LINE, LINE);
+            raise_flag(slot + LINE, self.args.epoch);
         }
     }
 

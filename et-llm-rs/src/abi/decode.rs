@@ -193,6 +193,11 @@
 //! which is a row of the second operand of TensorFMA32; the first operand is
 //! the token vectors as they lie in memory.
 //!
+//! [`DECODE_OPERATOR_ATTENTION_BATCH`] computes the attentions of a batch of
+//! tokens in one phase ([`AttentionBatchArgs`]). The work is divided by
+//! key/value head and chunk of the positions before it is divided by token,
+//! so that the workers of a shire share the keys and values that they read.
+//!
 //! [`DECODE_OPERATOR_ROUTED_MATMUL`] applies the experts that the routing
 //! records of a batch select ([`RoutedMatmulArgs`]). The work is divided by
 //! expert rather than by token, so that the weights of an expert are read
@@ -301,8 +306,11 @@ pub const DECODE_OPERATOR_MATMUL: u32 = 27;
 /// Products of a batch of tokens with the matrices that the routing record of
 /// each token selects, grouped by matrix ([`RoutedMatmulArgs`]).
 pub const DECODE_OPERATOR_ROUTED_MATMUL: u32 = 28;
+/// Attention of a batch of consecutive tokens over the key/value cache, each
+/// token over the positions up to its own ([`AttentionBatchArgs`]).
+pub const DECODE_OPERATOR_ATTENTION_BATCH: u32 = 29;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 29;
+pub const DECODE_OPERATORS: u32 = 30;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -1969,6 +1977,113 @@ pub struct DecodeAttentionArgs {
 unsafe impl DeviceArgs for DecodeAttentionArgs {}
 const _: () = assert!(core::mem::size_of::<DecodeAttentionArgs>() == 112);
 
+/// Arguments of [`DECODE_OPERATOR_ATTENTION_BATCH`]: for each token `t <
+/// tokens`, the attention of [`DecodeAttentionArgs`] over the cache positions
+/// `0 .. first_positions + t`.
+///
+/// The caches hold the keys and values of the whole batch beforehand; a token
+/// does not read those of the tokens after it. The output of a token is, bit
+/// for bit, that of [`DECODE_OPERATOR_ATTENTION`] with the same
+/// `chunk_blocks`, whatever the other tokens of the batch.
+///
+/// # Work items
+/// The positions form the chunks of [`DecodeAttentionArgs`]: `S` chunks
+/// ([`decode_attention_chunks`]) for the last token, and `S_t <= S` for token
+/// `t`. An item is a query head, a chunk and a token. The items are numbered
+/// by key/value head, then chunk, then token, then query head of the group,
+/// and each worker takes a contiguous range of them
+/// ([`AttentionBatchItems`]): the ranges differ in length by at most one
+/// item, and a shire reads the keys and values of as few pairs of a key/value
+/// head and a chunk as the division allows. The items of the chunks `S_t ..
+/// S` of token `t` are empty.
+///
+/// The arithmetic of an item, the records of a token with several chunks and
+/// their combination are those of [`DecodeAttentionArgs`]. Every worker
+/// publishes all of its items before it waits for any flag.
+///
+/// # Workspace
+/// First [`ATTENTION_BATCH_RECORDS`] records
+/// ([`attention_batch_record_offset`]), then the scores of every token and
+/// query head ([`attention_batch_scores_offset`]). The offsets of the flags
+/// of the records depend on `head_dim` alone, so that a flag is overwritten
+/// only by another flag; launches with a different `head_dim` must not share
+/// a workspace.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionBatchArgs {
+    /// [`DECODE_OPERATOR_ATTENTION_BATCH`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the rotated queries of the first token,
+    /// `query_heads head_dim` f32.
+    pub query: u64,
+    /// Device address of the layer's key cache.
+    pub key_cache: u64,
+    /// Device address of the layer's value cache.
+    pub value_cache: u64,
+    /// Device address of the output of the first token, `query_heads
+    /// head_dim` f32.
+    pub output: u64,
+    /// Device address of the workspace,
+    /// [`attention_batch_workspace_bytes`] bytes.
+    pub workspace: u64,
+    /// Device address of the selection of the first token, as
+    /// [`DecodeAttentionArgs::selection`]; zero to attend to all of the
+    /// positions.
+    pub selection: u64,
+    /// Query heads; a nonzero multiple of `kv_heads`.
+    pub query_heads: u32,
+    /// Key/value heads; nonzero.
+    pub kv_heads: u32,
+    /// Head dimension; a nonzero multiple of [`DECODE_BLOCK`].
+    pub head_dim: u32,
+    /// Cache positions attended to by the first token; nonzero. Each later
+    /// token attends to one more than its predecessor, the last to at most
+    /// `context`.
+    pub first_positions: u32,
+    /// Capacity of the caches in positions; a nonzero multiple of
+    /// [`DECODE_BLOCK`].
+    pub context: u32,
+    /// Tokens of the batch, from 1 to [`MATMUL_MAX_TOKENS`].
+    pub tokens: u32,
+    /// Bit pattern of the f32 `scale log2(e)`.
+    pub scale_log2_bits: u32,
+    /// As [`DecodeAttentionArgs::chunk_blocks`]. With more than one chunk,
+    /// `tokens query_heads S` is at most [`ATTENTION_BATCH_RECORDS`].
+    pub chunk_blocks: u32,
+    /// Launch epoch, distinct from that of the previous use of the
+    /// workspace; nonzero when there is more than one chunk.
+    pub epoch: u32,
+    /// As [`DecodeAttentionArgs::prefetch_lead_bytes`].
+    pub prefetch_lead_bytes: u32,
+    /// [`DECODE_CACHE_F32`] or [`DECODE_CACHE_F16`].
+    pub cache_format: u32,
+    /// As [`DecodeAttentionArgs::prefetch_scope`], for the items of each
+    /// token.
+    pub prefetch_scope: u32,
+    /// As [`DecodeAttentionArgs::value_prefetch`].
+    pub value_prefetch: u32,
+    /// Tokens of a block of the selections
+    /// ([`selection_block_length_allowed`]); zero without selections.
+    pub selection_block_length: u32,
+    /// Bytes from the queries of one token to those of the next; a multiple
+    /// of 64.
+    pub query_stride: u32,
+    /// Bytes from the output of one token to that of the next; a multiple of
+    /// 64 and at least the bytes of an output.
+    pub output_stride: u32,
+    /// Bytes from the selection of one token to that of the next; a multiple
+    /// of 64.
+    pub selection_stride: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, six u64 and eighteen u32 fields, no padding.
+unsafe impl DeviceArgs for AttentionBatchArgs {}
+const _: () = assert!(core::mem::size_of::<AttentionBatchArgs>() == 128);
+
 /// Arguments of [`DECODE_OPERATOR_EVICT`]: every launched shire evicts
 /// `[address, address + bytes)` from its L1 and L2 caches and from L3, its
 /// Minions taking contiguous shares of the range. Run once over the weights
@@ -2457,6 +2572,7 @@ const _: () = assert!(core::mem::size_of::<BlockScoresArgs>() <= PROGRAM_PHASE_B
 const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<MatmulArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RoutedMatmulArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<AttentionBatchArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -2497,6 +2613,7 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_BLOCK_SELECT
             | DECODE_OPERATOR_MATMUL
             | DECODE_OPERATOR_ROUTED_MATMUL
+            | DECODE_OPERATOR_ATTENTION_BATCH
     )
 }
 
@@ -3109,6 +3226,122 @@ impl Iterator for DecodeAttentionItems {
     }
 }
 
+/// Records in the workspace of [`DECODE_OPERATOR_ATTENTION_BATCH`]: the
+/// greatest number of items of a batch whose positions form several chunks.
+pub const ATTENTION_BATCH_RECORDS: u32 = 4096;
+
+/// Byte offset, within the workspace of [`DECODE_OPERATOR_ATTENTION_BATCH`],
+/// of record `record`. The record of chunk `c` of query head `h` of token `t`
+/// is `(t query_heads + h) S + c`, with `S` the chunks of the last token.
+pub const fn attention_batch_record_offset(record: u32, head_dim: u32) -> u64 {
+    record as u64 * decode_attention_record_lines(head_dim) as u64 * 64
+}
+
+/// Bytes of the scores of one query head of one token in the workspace of
+/// [`DECODE_OPERATOR_ATTENTION_BATCH`], for a batch whose last token attends
+/// to `last_positions` positions.
+pub const fn attention_batch_score_bytes(last_positions: u32) -> u64 {
+    last_positions.div_ceil(DECODE_BLOCK) as u64 * 64
+}
+
+/// Byte offset, within the workspace of [`DECODE_OPERATOR_ATTENTION_BATCH`],
+/// of the scores of region `region`, that of query head `h` of token `t`
+/// being `t query_heads + h`; the scores of position `p` lie at `4 p` from
+/// it.
+pub const fn attention_batch_scores_offset(region: u32, head_dim: u32, last_positions: u32) -> u64 {
+    attention_batch_record_offset(ATTENTION_BATCH_RECORDS, head_dim)
+        + region as u64 * attention_batch_score_bytes(last_positions)
+}
+
+/// Bytes of the workspace of [`DECODE_OPERATOR_ATTENTION_BATCH`] for `tokens`
+/// tokens, the last of which attends to `last_positions` positions;
+/// `u64::MAX` if the count overflows.
+pub const fn attention_batch_workspace_bytes(
+    query_heads: u32,
+    head_dim: u32,
+    last_positions: u32,
+    tokens: u32,
+) -> u64 {
+    (tokens as u64 * query_heads as u64)
+        .saturating_mul(attention_batch_score_bytes(last_positions))
+        .saturating_add(attention_batch_record_offset(
+            ATTENTION_BATCH_RECORDS,
+            head_dim,
+        ))
+}
+
+/// One item of [`DECODE_OPERATOR_ATTENTION_BATCH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionBatchItem {
+    /// Query head.
+    pub query_head: u32,
+    /// Chunk of the positions.
+    pub chunk: u32,
+    /// Token of the batch.
+    pub token: u32,
+}
+
+/// The items of [`DECODE_OPERATOR_ATTENTION_BATCH`] that belong to one
+/// worker, in ascending order: with `N = kv_heads S tokens group` items and
+/// `W = 32 n_shires` workers, worker `w = 32 shire + minion` takes the items
+/// `w N / W .. (w + 1) N / W`, rounded down, those of consecutive tokens and
+/// query heads for one key/value head and chunk after another.
+#[derive(Clone, Debug)]
+pub struct AttentionBatchItems {
+    group: u32,
+    chunks: u32,
+    tokens: u32,
+    next: u32,
+    end: u32,
+}
+
+impl AttentionBatchItems {
+    /// The items of Minion `minion` of shire `shire`, when the positions of
+    /// the last token form `chunks` chunks. `query_heads`, `kv_heads`,
+    /// `chunks`, `tokens` and `n_shires` must be nonzero, `query_heads` a
+    /// multiple of `kv_heads`, `query_heads chunks tokens` less than 2^32,
+    /// `shire` below `n_shires` and `minion` below 32.
+    pub const fn new(
+        shire: u32,
+        minion: u32,
+        chunks: u32,
+        tokens: u32,
+        query_heads: u32,
+        kv_heads: u32,
+        n_shires: u32,
+    ) -> Self {
+        let items = query_heads as u64 * chunks as u64 * tokens as u64;
+        let workers = n_shires as u64 * MINIONS_PER_SHIRE as u64;
+        let worker = shire as u64 * MINIONS_PER_SHIRE as u64 + minion as u64;
+        Self {
+            group: query_heads / kv_heads,
+            chunks,
+            tokens,
+            next: (worker * items / workers) as u32,
+            end: ((worker + 1) * items / workers) as u32,
+        }
+    }
+}
+
+impl Iterator for AttentionBatchItems {
+    type Item = AttentionBatchItem;
+
+    fn next(&mut self) -> Option<AttentionBatchItem> {
+        if self.next >= self.end {
+            return None;
+        }
+        let item = self.next;
+        self.next += 1;
+        let (row, head_in_group) = (item / self.group, item % self.group);
+        let (pair, token) = (row / self.tokens, row % self.tokens);
+        Some(AttentionBatchItem {
+            query_head: pair / self.chunks * self.group + head_in_group,
+            chunk: pair % self.chunks,
+            token,
+        })
+    }
+}
+
 /// Index of the 32-bit word, and the half within it (`false` for the low
 /// half), that holds element `(row, column)` of an f16 matrix of `cols`
 /// columns in the layout of the tensor modes of
@@ -3230,7 +3463,7 @@ mod tests {
             allowed,
             [
                 0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         assert_eq!(
@@ -3773,6 +4006,69 @@ mod tests {
         for block_length in [0, 1, 3, 6, 12, 32] {
             assert!(!selection_block_length_allowed(block_length));
         }
+    }
+
+    #[test]
+    fn attention_batch_items_are_dealt_once_in_equal_ranges() {
+        for (query_heads, kv_heads) in [(14, 2), (4, 4), (64, 1), (32, 8)] {
+            for (chunks, tokens, n_shires) in [(1, 1, 1), (3, 5, 2), (2, 32, 32), (1, 128, 32)] {
+                let mut counts = std::collections::HashMap::new();
+                let mut lengths = Vec::new();
+                let mut pairs_of_shires = 0;
+                for shire in 0..n_shires {
+                    let mut pairs = std::collections::HashSet::new();
+                    for minion in 0..MINIONS_PER_SHIRE {
+                        let items: Vec<_> = AttentionBatchItems::new(
+                            shire,
+                            minion,
+                            chunks,
+                            tokens,
+                            query_heads,
+                            kv_heads,
+                            n_shires,
+                        )
+                        .collect();
+                        lengths.push(items.len());
+                        for item in items {
+                            assert!(item.query_head < query_heads);
+                            assert!(item.chunk < chunks && item.token < tokens);
+                            *counts
+                                .entry((item.query_head, item.chunk, item.token))
+                                .or_insert(0) += 1;
+                            pairs.insert((item.query_head / (query_heads / kv_heads), item.chunk));
+                        }
+                    }
+                    pairs_of_shires += pairs.len();
+                }
+                assert_eq!(counts.len() as u32, query_heads * chunks * tokens);
+                assert!(counts.values().all(|&count| count == 1));
+                let (least, most) = (lengths.iter().min(), lengths.iter().max());
+                assert!(most.unwrap() - least.unwrap() <= 1);
+                // Contiguous ranges: each further shire adds at most one pair
+                // that another shire also reads.
+                assert!((pairs_of_shires as u32) < kv_heads * chunks + n_shires);
+            }
+        }
+    }
+
+    #[test]
+    fn attention_batch_scores_follow_the_records() {
+        let (query_heads, head_dim, last_positions, tokens) = (14, 64, 33, 5);
+        let records = attention_batch_record_offset(ATTENTION_BATCH_RECORDS, head_dim);
+        assert_eq!(records, 4096 * 6 * 64);
+        assert_eq!(
+            attention_batch_scores_offset(0, head_dim, last_positions),
+            records
+        );
+        assert_eq!(attention_batch_score_bytes(last_positions), 3 * 64);
+        assert_eq!(
+            attention_batch_scores_offset(tokens * query_heads, head_dim, last_positions),
+            attention_batch_workspace_bytes(query_heads, head_dim, last_positions, tokens)
+        );
+        assert_eq!(
+            attention_batch_workspace_bytes(u32::MAX, 16, u32::MAX, 128),
+            u64::MAX
+        );
     }
 
     #[test]

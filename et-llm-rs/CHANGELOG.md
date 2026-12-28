@@ -27,21 +27,33 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   step, and `Decoder::with_batch_capacity`, which sizes the activations for it.
   The products of the model are matrix-matrix products over the batch, those of
   routed experts included; SwiGLU and the operators of `BatchOperator` are each
-  one phase for all the tokens. Attention, the selection of its positions and
-  the injection of an n-gram embedding run once per token. The logits are those
-  of the last token. Verified in the emulator through et-llama. On aifoundry3,
-  before the products of routed experts were evaluated for a batch, batches of
-  32 tokens raised the prompt rate of Qwen2.5 0.5B from 102.0 to 504.8
-  tokens/s, of Qwen3.5 0.8B from 77.3 to 438.9, and of Qwen 4 35B-A3B from 14.4
-  to 69.2.
+  one phase for all the tokens, as is attention. The selection of the positions
+  of a sparse attention and the injection of an n-gram embedding run once per
+  token. The logits are those of the last token. Verified in the emulator
+  through et-llama. On aifoundry3, with attention still computed once per token,
+  batches of 32 tokens raised the prompt rate of Qwen2.5 0.5B from 102.0 to
+  504.8 tokens/s, of Qwen3.5 0.8B from 77.3 to 438.9, and of Qwen 4 35B-A3B
+  from 14.5 to 92.4; batches of 128 raised that of Qwen 4 to 116.4.
+- Attention of a batch of 1 to 128 consecutive tokens in one phase, each token
+  over the positions up to its own (`DECODE_OPERATOR_ATTENTION_BATCH`,
+  `AttentionBatchArgs`, `AttentionBatchBuffers`, `attention_batch` of
+  `DecodeLauncher` and `DecodeProgram`), after the keys and values of the whole
+  batch have been written. The work is divided by key/value head and chunk of
+  the positions before it is divided by token, so that a shire reads few of
+  the keys and values and reuses them for many tokens. The outputs equal those
+  of `attention` with the same division of the positions, bit for bit.
+  `attention_batch_tokens` gives the number of tokens that a workspace admits.
+  Verified in the emulator.
 - Products of a batch of 1 to 128 tokens with the matrices that their routing
   records select (`DECODE_OPERATOR_ROUTED_MATMUL`, `RoutedMatmulArgs`,
   `RoutedMatmulBuffers`, `routed_matmul` of `DecodeLauncher` and
-  `DecodeProgram`, `DecodeLauncher::routed_matmul_tokens`), concatenated or summed over the slots
-  as those of `routed_matvec`. The tokens are grouped by matrix, so that the
+  `DecodeProgram`, `DecodeLauncher::routed_matmul_tokens`), concatenated or
+  summed over the slots as those of `routed_matvec`. The tokens are grouped by matrix, so that the
   weights of a matrix are read once for all the tokens that name it. The
   indices of a record must be distinct; a launch with a repeated index fails.
-  Verified in the emulator.
+  On aifoundry3 the products of the experts of Qwen 4 take 3.2 to 3.7 times
+  fewer cycles per token for 32 tokens than for one, and 5.1 to 5.7 times
+  fewer for 64.
 - `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
   RMS normalisation, the rotation of a token's queries and keys with the
   addition to the caches, the router, the scaled SwiGLU, the normalisation and
@@ -56,8 +68,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 - The feature `emu`, with which the `decode` example runs in the software
   emulator of the SDK, and an argument that selects the matrix-matrix
   products and SwiGLU over several vectors (`matmul`), the products of a batch
-  with the matrices of its routing records (`routed`) or the operators over a
-  batch of tokens (`batch`).
+  with the matrices of its routing records (`routed`), the operators over a
+  batch of tokens (`batch`) or the attentions of a batch (`attention`).
 
 ### Changed
 
@@ -74,6 +86,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `ScaledSiluArgs`, `ShortConvolutionArgs`, `DeltaRuleArgs` and `GateArgs`. They
   require the `decode-rs` of this version, which rejects a count of zero. The
   functions that construct them are unchanged, and give those of one token.
+- The flags with which a Minion announces a partial result to another
+  (attention divided over positions, products split over columns, and
+  `attention-rs`) are raised by a global atomic swap in L3 instead of a store
+  and a write-back. A reader that polled the flag could evict its unmodified copy
+  while the L1 cache of the writer held the new value. No data was lost, but the
+  coherence checker of the emulator ended the run.
 
 ## [0.12.0] - 2026-12-28
 

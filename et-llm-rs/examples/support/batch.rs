@@ -1,9 +1,10 @@
 //! Operators over a batch of tokens of the `decode` example.
 //!
 //! Each case runs an operator as a program of one phase for each token and then
-//! as one launch for all the tokens, from the same initial memory, and requires every word of that memory
-//! to be identical afterwards: the outputs, the caches and states, the inputs,
-//! and the gaps between the vectors, which hold NaN. The results for one token
+//! as one launch for all the tokens, from the same initial memory, and requires
+//! every word of that memory to be identical afterwards: the outputs, the
+//! caches and states, the inputs, and the gaps between the vectors, which hold
+//! NaN. The results for one token
 //! are compared with references of the host by the other cases.
 
 use et_llm::abi::{DECODE_BLOCK, ROUTING_BYTES};
@@ -12,7 +13,7 @@ use et_llm::decode::{
     HeadShape, KvCacheFormat, RopeAppendBuffers, RopeStyle, RouterShape, StreamAddend,
     StreamNormBuffers, TokenVectors,
 };
-use et_soc1::{DeviceRegion, Result};
+use et_soc1::{DeviceRegion, LaunchResult, Result};
 
 use super::{Bench, Check, DELTA_NET_EPSILON, XorShift, conventional_rope_table};
 
@@ -22,11 +23,11 @@ pub const TOKEN_COUNTS: [u32; 5] = [1, 2, 5, 33, 128];
 
 /// Tokens of the cases over the shapes of models, the default prompt batch of
 /// et-llama.
-const MODEL_TOKENS: u32 = 32;
+pub(super) const MODEL_TOKENS: u32 = 32;
 
 /// Runs of each form of a case over the shape of a model; the median of the
 /// cycles is reported.
-const TIMING_REPEATS: usize = 3;
+pub(super) const TIMING_REPEATS: usize = 3;
 
 /// Added to the mean squares of the normalisations.
 const EPSILON: f32 = 1e-6;
@@ -34,34 +35,34 @@ const EPSILON: f32 = 1e-6;
 /// The memory of a case: the operands one after another, each on a 64-byte
 /// boundary and followed by at least one line of NaN, by which a write beyond
 /// an operand is detected.
-struct Operands {
+pub(super) struct Operands {
     contents: Vec<f32>,
     /// Ranges of elements that must hold no NaN after a run.
     results: Vec<(usize, usize)>,
-    generator: XorShift,
+    pub(super) generator: XorShift,
 }
 
 /// An operand: its first element within the memory of the case.
 #[derive(Clone, Copy)]
-struct Operand(usize);
+pub(super) struct Operand(usize);
 
 impl Operand {
     /// The device address, the memory of the case being at `base`.
-    fn at(self, base: u64) -> u64 {
+    pub(super) fn at(self, base: u64) -> u64 {
         base + 4 * self.0 as u64
     }
 }
 
 /// Vectors of the tokens at a stride of whole lines.
 #[derive(Clone, Copy)]
-struct Strided {
+pub(super) struct Strided {
     first: Operand,
     stride_bytes: u32,
 }
 
 impl Strided {
     /// The vectors from that of `token` onwards.
-    fn from(self, base: u64, token: u32) -> TokenVectors {
+    pub(super) fn from(self, base: u64, token: u32) -> TokenVectors {
         TokenVectors {
             address: self.first.at(base),
             stride_bytes: self.stride_bytes,
@@ -71,7 +72,7 @@ impl Strided {
 }
 
 impl Operands {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self {
             contents: Vec::new(),
             results: Vec::new(),
@@ -79,8 +80,13 @@ impl Operands {
         }
     }
 
+    /// The initial memory.
+    pub(super) fn contents(&self) -> &[f32] {
+        &self.contents
+    }
+
     /// Appends `values`.
-    fn push(&mut self, values: &[f32]) -> Operand {
+    pub(super) fn push(&mut self, values: &[f32]) -> Operand {
         let line = DECODE_BLOCK as usize;
         let first = self.contents.len();
         self.contents.extend_from_slice(values);
@@ -105,7 +111,7 @@ impl Operands {
     /// Appends a vector of `elements` for each of `tokens` tokens, with
     /// `gap_lines` lines of NaN after each: random values within `range`, or
     /// without a range results to be written.
-    fn strided(
+    pub(super) fn strided(
         &mut self,
         tokens: u32,
         elements: u32,
@@ -141,6 +147,34 @@ impl Operands {
         repeats: usize,
         operator: impl Fn(u64, u32) -> BatchOperator,
     ) -> Result<bool> {
+        self.compare_launches(
+            bench,
+            &format!("batch {name}, {tokens} tokens"),
+            tokens,
+            repeats,
+            |base| {
+                let mut program = bench.launcher.program();
+                for token in 0..tokens {
+                    program.batch(&operator(base, token), 1)?;
+                }
+                program.run()
+            },
+            |base| bench.launcher.batch(&operator(base, 0), tokens),
+        )
+    }
+
+    /// Runs `singly`, a phase for each token, and `together`, one phase for
+    /// all `tokens`, each given the address of the memory, `repeats` times
+    /// each, and compares the memory after the runs.
+    pub(super) fn compare_launches(
+        &self,
+        bench: &Bench,
+        name: &str,
+        tokens: u32,
+        repeats: usize,
+        singly: impl Fn(u64) -> Result<LaunchResult>,
+        together: impl Fn(u64) -> Result<LaunchResult>,
+    ) -> Result<bool> {
         let memory = bench.dev.upload(&self.contents)?;
         let bytes = 4 * self.contents.len() as u64;
         let run = |is_batch: bool| -> Result<(Vec<f32>, u64)> {
@@ -149,19 +183,14 @@ impl Operands {
             bench.launcher.evict(memory.addr(), bytes)?;
             bench.dev.write_buffer(&memory, &self.contents)?;
             let result = if is_batch {
-                bench.launcher.batch(&operator(memory.addr(), 0), tokens)?
+                together(memory.addr())?
             } else {
-                let mut program = bench.launcher.program();
-                for token in 0..tokens {
-                    program.batch(&operator(memory.addr(), token), 1)?;
-                }
-                program.run()?
+                singly(memory.addr())?
             };
             Ok((bench.dev.download(&memory)?, result.timing.execute_dur))
         };
 
-        let name = format!("batch {name}, {tokens} tokens");
-        let mut check = Check::new(name.as_str());
+        let mut check = Check::new(name);
         let mut single_cycles = Vec::with_capacity(repeats);
         let mut batch_cycles = Vec::with_capacity(repeats);
         for _ in 0..repeats {

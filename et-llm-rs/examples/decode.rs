@@ -139,6 +139,11 @@
 //!   caches and states must equal, bit for bit, those of a phase for each
 //!   token, with the cycle counts per token of both on the shapes of a
 //!   0.8B-parameter and a 35B-parameter model;
+//! - the attentions of a batch of 1 to 128 tokens in one phase, whose outputs
+//!   must equal, bit for bit, those of a phase for each token, for several
+//!   divisions of the positions and prefetches, in both cache formats, with
+//!   and without a selection; then the cycle counts per token on the shapes
+//!   of three models for several divisions and prefetch leads;
 //! - a routing record that names a matrix beyond the array, and an unknown
 //!   operator code, both of which the kernel must reject with a nonzero
 //!   status.
@@ -147,14 +152,15 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens]]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens]]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
 //! vectors are run; with `routed`, only the products of a batch with the
 //! matrices of its routing records; with `batch`, only the operators over a
-//! batch of tokens. For the latter two the small shapes are run for `tokens`
-//! tokens alone if that number is given.
+//! batch of tokens; with `attention`, only the attentions of a batch. For the
+//! latter three the small shapes are run for `tokens` tokens alone if that
+//! number is given.
 //!
 //! Run in the software emulator of the SDK (small shapes on few shires; cycle
 //! counts are not those of the hardware):
@@ -184,6 +190,10 @@ use et_llm::decode::{
     q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
+
+#[path = "support/attention_batch.rs"]
+mod attention_batch;
+use attention_batch::attention_batch_cases;
 
 #[path = "support/attention_stages.rs"]
 mod attention_stages;
@@ -410,9 +420,10 @@ impl Bench<'_> {
 
 fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
-    let elf_path = arguments
-        .next()
-        .expect("usage: decode <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens]]");
+    let elf_path = arguments.next().expect(
+        "usage: decode <decode-rs> [n_shires] \
+             [matmul | routed [tokens] | batch [tokens] | attention [tokens]]",
+    );
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
     let dev = open_device()?;
@@ -461,8 +472,23 @@ fn main() -> Result<()> {
             }
             return summary(&outcomes);
         }
+        Some("attention") => {
+            let mut outcomes = Vec::new();
+            let models = cfg!(not(feature = "emu"));
+            match arguments.next() {
+                Some(text) => {
+                    let tokens = text.parse().expect("tokens must be a u32");
+                    attention_batch_cases(&bench, &mut outcomes, &[tokens], models)?;
+                }
+                None => attention_batch_cases(&bench, &mut outcomes, &TOKEN_COUNTS, models)?,
+            }
+            return summary(&outcomes);
+        }
         Some(other) => {
-            panic!("unknown group of cases {other:?}: matmul, routed or batch may be selected")
+            panic!(
+                "unknown group of cases {other:?}: matmul, routed, batch or attention may be \
+                 selected"
+            )
         }
     }
 
@@ -1260,6 +1286,7 @@ fn main() -> Result<()> {
     matmul_cases(&bench, &mut outcomes, true)?;
     routed_cases(&bench, &mut outcomes, &ROUTED_TOKEN_COUNTS, true)?;
     batch_cases(&bench, &mut outcomes, &TOKEN_COUNTS, true)?;
+    attention_batch_cases(&bench, &mut outcomes, &TOKEN_COUNTS, true)?;
 
     // Launches that must fail, last.
     outcomes.push(routed_index_case(&bench)?);
