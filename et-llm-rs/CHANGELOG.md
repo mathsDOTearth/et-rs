@@ -18,8 +18,18 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   vectors of the tokens may lie at any stride of whole lines
   (`TokenVectors`), and the addend may be absent, one vector for all tokens,
   one per token, or the output. The products are split over their columns
-  under the policy of the matrix-vector products. Verified in the software
-  emulator of the SDK on 1, 2 and 4 shires; not yet run on hardware.
+  under the policy of the matrix-vector products. On aifoundry3 (32 shires) a
+  product for 16 tokens takes 7.8 to 12.1 times fewer cycles per token than the
+  matrix-vector product, and one for 32 tokens 10.1 to 19.5 times fewer,
+  depending on the format and shape, with the default prefetch lead of 2048
+  bytes (`DEFAULT_MATMUL_PREFETCH_LEAD_BYTES`).
+- `Decoder::step_batch`: the evaluation of several tokens of a prompt in one
+  step, and `Decoder::with_batch_capacity`, which sizes the activations for it.
+  The products of the model, except those of routed experts, are matrix-matrix
+  products over the batch, as is SwiGLU a single phase; the other operators run
+  once per token. The logits are those of the last token. Verified in the
+  emulator through et-llama, for models of the structure of Qwen3.5, Qwen3.6
+  and Qwen 4; not yet run on hardware.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.
@@ -29,6 +39,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ### Changed
 
+- `DeltaNetShape::ring_rows`: the number of rows of the ring of a Gated
+  DeltaNet layer, previously `convolution_length`. A batch of `n` tokens
+  requires at least `convolution_length + n - 1`.
+- `DecoderActivations::batch_capacity`, and the parameter `batch_capacity` of
+  `DecoderActivations::alloc`.
 - `swiglu_args` takes a number of vectors, and `SwigluArgs::vectors` replaces
   its reserved field. SwiGLU requires the `decode-rs` of this version.
 

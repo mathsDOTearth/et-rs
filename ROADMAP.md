@@ -208,8 +208,25 @@ Complete; published 2026-12-28.
       IMA8A32 are not used: they would round the activations to f16 or int8,
       and their higher rate is of no use while the products are limited by
       DRAM, which at 16 tokens the estimated demand of the f32 kernel still
-      exceeds severalfold. Verified in the emulator of the SDK (2026-12-28);
-      not yet measured on hardware.
+      exceeds severalfold. Measured on aifoundry3 (2026-12-28, 3e848d3,
+      prefetch lead 2048 bytes), as the cycles of the matrix-vector product
+      and the factor by which those per token fall:
+
+      | Product           | Matvec | 16 tokens | 32 tokens | 64 tokens |
+      |-------------------|--------|-----------|-----------|-----------|
+      | 1024 x 1024 Q8_0  | 60 k   | 11.3      | 17.8      | 23.6      |
+      | 7168 x 1024 Q8_0  | 115 k  | 10.2      | 14.6      | 18.3      |
+      | 1024 x 3584 Q8_0  | 83 k   | 10.6      | 16.1      | 21.3      |
+      | 1024 x 1024 F16   | 69 k   | 12.1      | 19.5      | 26.6      |
+      | 4096 x 4096 Q4_K  | 142 k  | 7.8       | 10.6      | 13.0      |
+      | 1024 x 4096 Q6_K  | 85 k   | 10.1      | 15.0      | 20.0      |
+
+      A further 16 tokens of the 7168 x 1024 product cost about 73 k cycles,
+      against about 14 k of TensorFMA32 alone: beyond 16 tokens the kernel,
+      and not DRAM, limits the rate, which leaves room for improvement.
+- [x] The decoder over a batch (`Decoder::step_batch`): the products and SwiGLU
+      for all tokens, the other operators once per token. Verified in the
+      emulator through et-llama (2026-12-28); not yet measured on hardware.
 - [ ] Prefill attention with `seq_q < seq_kv` under causal masking, and the
       other operators over a batch.
 

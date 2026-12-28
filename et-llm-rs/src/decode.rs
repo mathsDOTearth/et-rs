@@ -1500,9 +1500,11 @@ pub fn matmul_split_workspace_capacity(n_shires: u32) -> u64 {
 /// Initial L2 prefetch lead of the weights in the matrix-matrix products of a
 /// [`DecodeLauncher`], in bytes (see [`MatmulArgs::prefetch_lead_bytes`]).
 /// The weights are read in strips of at most 2 KB, between which a worker
-/// computes for some thousands of cycles; a lead of two strips keeps the
-/// next one requested. Not yet measured.
-pub const DEFAULT_MATMUL_PREFETCH_LEAD_BYTES: u32 = 4096;
+/// computes for some thousands of cycles; a lead of one strip keeps the next
+/// one requested. On aifoundry3 (32 shires, 2026-12-28), of leads of 0, 2, 4
+/// and 8 KB, it was the fastest or within a few percent of it for 16 tokens
+/// in each of six matrix shapes, and close to the fastest for 32 and 64.
+pub const DEFAULT_MATMUL_PREFETCH_LEAD_BYTES: u32 = 2048;
 
 /// Estimated cost of combining one published partial sum (a flag read and
 /// a line read from L3, each a few hundred cycles), in units of the time a
@@ -5572,6 +5574,16 @@ pub(crate) trait OperatorQueue {
         cols: u32,
     ) -> Result<()>;
 
+    fn matmul(
+        &mut self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<()>;
+
     fn rope_append(
         &mut self,
         shape: &HeadShape,
@@ -5722,6 +5734,18 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         cols: u32,
     ) -> Result<()> {
         DecodeLauncher::matvec(*self, weights, input, addend, output, rows, cols).map(drop)
+    }
+
+    fn matmul(
+        &mut self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeLauncher::matmul(*self, weights, input, addend, output, shape, tokens).map(drop)
     }
 
     fn rope_append(
@@ -5920,6 +5944,18 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         cols: u32,
     ) -> Result<()> {
         DecodeProgram::matvec(self, weights, input, addend, output, rows, cols)
+    }
+
+    fn matmul(
+        &mut self,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        addend: Option<TokenVectors>,
+        output: TokenVectors,
+        shape: (u32, u32),
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeProgram::matmul(self, weights, input, addend, output, shape, tokens)
     }
 
     fn rope_append(

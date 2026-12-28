@@ -35,7 +35,7 @@ const TOKEN_COUNTS: [u32; 8] = [1, 4, 5, 16, 17, 20, 32, 128];
 const TIMING_REPEATS: usize = 3;
 
 /// Prefetch leads compared by the timing cases, in bytes.
-const TIMING_LEADS: [u32; 4] = [0, 2048, DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, 8192];
+const TIMING_LEADS: [u32; 4] = [0, DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, 4096, 8192];
 
 /// The relative error bound of a product over `cols` columns: one f32
 /// accumulation over the columns, the partial sums of the splits, the
