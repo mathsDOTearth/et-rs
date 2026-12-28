@@ -235,9 +235,20 @@ Complete; published 2026-12-28.
       (`BatchOperator`, 2026-12-28): one device-wide barrier for all the tokens,
       and the work of all of them divided between the workers. Bit-identical in
       the emulator to the operators for one token at a time, on one shire and on
-      two; the decoder uses them. Not yet measured on hardware.
-- [ ] The products of routed experts over a batch, grouped by expert: 31 % of
-      the phase cycles of Qwen 4 at batches of 32 tokens.
+      two, and on aifoundry3 (9e2cb52, 32 shires); the decoder uses them. For
+      32 tokens the operators on model shapes take 2.5 to 16 times fewer cycles
+      than one phase per token, and the delta rule 2.2 times fewer. Batches of 32 tokens now evaluate prompts at 504.8
+      tokens/s with Qwen2.5 0.5B, 438.9 with Qwen3.5 0.8B and 69.2 with Qwen 4;
+      batches of 64 at 578.6, 487.1 and 74.1.
+- [x] The products of routed experts over a batch, grouped by expert
+      (`DECODE_OPERATOR_ROUTED_MATMUL`, 2026-12-28): 49 % of the phase cycles
+      of Qwen 4 at batches of 32 tokens before it. Each row group of each
+      distinct matrix is one item, computed for every token that names the
+      matrix; a sum over the slots is formed from partial sums in the
+      workspace of the matrix-matrix products, after a device-wide barrier.
+      The roadmap of et-llama has the measured number of tokens that share an
+      expert. Verified in the emulator on one shire and on two; not yet
+      measured on hardware.
 - [ ] Attention over a batch, including `seq_q < seq_kv` under causal masking.
 
 ### Properties to preserve

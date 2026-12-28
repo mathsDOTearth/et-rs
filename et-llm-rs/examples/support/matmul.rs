@@ -16,7 +16,7 @@ use super::{
 
 /// The addend of a matrix-matrix product.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchAddend {
+pub enum BatchAddend {
     None,
     /// One vector for every token, as for a bias.
     Shared,
@@ -40,7 +40,7 @@ const TIMING_LEADS: [u32; 4] = [0, DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, 4096, 819
 /// The relative error bound of a product over `cols` columns: one f32
 /// accumulation over the columns, the partial sums of the splits, the
 /// rounding of a K-quant weight and the addend.
-fn matmul_bound(cols: u32, splits: u32) -> f64 {
+pub fn matmul_bound(cols: u32, splits: u32) -> f64 {
     f64::from(cols + splits + 4) * F32_UNIT_ROUNDOFF
 }
 
@@ -130,7 +130,7 @@ pub fn matmul_cases(bench: &Bench, outcomes: &mut Vec<bool>, timing: bool) -> Re
 
 /// Vectors of `length` elements for each token, `gap` elements apart, the
 /// gaps holding NaN.
-fn spaced(vectors: &[Vec<f32>], gap: usize) -> Vec<f32> {
+pub fn spaced(vectors: &[Vec<f32>], gap: usize) -> Vec<f32> {
     let mut spaced = Vec::new();
     for vector in vectors {
         spaced.extend_from_slice(vector);

@@ -51,6 +51,9 @@
 //! those that the record names in a [`MatrixArray`]; and SCALED_SWIGLU
 //! applies the weights ([`DecodeLauncher::route`],
 //! [`DecodeLauncher::routed_matvec`], [`DecodeLauncher::scaled_swiglu`]).
+//! ROUTED_MATMUL forms the products of ROUTED_MATVEC for a batch of tokens,
+//! reading each expert once for all the tokens that use it
+//! ([`DecodeLauncher::routed_matmul`]).
 //!
 //! # Residuals of several streams
 //!
@@ -150,26 +153,28 @@ use crate::abi::{
     DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
     DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
     DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
-    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
-    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
-    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_SLOT_BYTES, MatmulArgs,
-    MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES,
-    PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
-    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_BYTES, ROUTING_SLOTS,
-    RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs,
-    ShortConvolutionArgs, StreamNormArgs, StreamSumArgs, SwigluArgs, block_key_bytes,
-    convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
-    decode_attention_workspace_bytes, delta_rule_state_bytes, f16_bits_flushed_from_f32_bits,
-    f16_bits_from_f32_bits, f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes,
-    kv_cache_f16_bytes, matmul_workspace_bytes, matvec_splits, matvec_workspace_bytes,
-    ngram_gate_offset, program_args_bytes, program_phase_allowed, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
-    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
-    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
-    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC,
+    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
+    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
+    DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
+    DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS,
+    MATVEC_SLOT_BYTES, MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
+    PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES,
+    Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
+    Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS,
+    ROUTED_MATMUL_CONCATENATE, ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES,
+    ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs,
+    ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs,
+    SwigluArgs, block_key_bytes, convolution_ring_row_offset, decode_attention_chunks,
+    decode_attention_pairs_per_shire, decode_attention_workspace_bytes, delta_rule_state_bytes,
+    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
+    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matmul_workspace_bytes,
+    matvec_splits, matvec_workspace_bytes, ngram_gate_offset, program_args_bytes,
+    program_phase_allowed, program_phase_record_bytes, program_phase_record_offset,
+    program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes, q4_k_quant_byte_offset,
+    q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset, q6_k_scale_byte_offset,
+    q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset, rms_norm_workspace_bytes,
+    selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -1812,14 +1817,7 @@ pub fn routed_matvec_args(
     let composite = combination.composite(weights, slots)?;
     check_whole_lines("matrix rows", weights.rows)?;
     format.check_columns("matrix columns", weights.columns)?;
-    let matrix_bytes = format.matrix_bytes(weights.rows, weights.columns);
-    if !weights.stride.is_multiple_of(CACHE_LINE as u64) || weights.stride < matrix_bytes {
-        return Err(limit(format!(
-            "stride of {} bytes must be a multiple of {CACHE_LINE} and at least the \
-             {matrix_bytes} bytes of a matrix",
-            weights.stride
-        )));
-    }
+    check_matrix_stride(weights)?;
     if combination == RoutedCombination::Sum
         && slots > 1
         && (split.whole_groups != 0
@@ -1868,6 +1866,198 @@ pub fn routed_matvec_args(
         matrices: weights.count,
         reserved: 0,
     })
+}
+
+/// The buffers of a routed product over a batch of tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedMatmulBuffers {
+    /// Device address of the routing records written by
+    /// [`DECODE_OPERATOR_ROUTE`], [`ROUTING_BYTES`] bytes for each token in
+    /// turn.
+    pub routing: u64,
+    /// Inputs, each one f32 for each column of the composite.
+    pub input: TokenVectors,
+    /// Addends, each one f32 for each row of the composite; `None` for zero.
+    pub addend: Option<TokenVectors>,
+    /// Outputs, each one f32 for each row of the composite.
+    pub output: TokenVectors,
+}
+
+impl RoutedMatmulBuffers {
+    /// The buffers of the tokens from `token` onwards.
+    pub const fn from_token(self, token: u32) -> Self {
+        Self {
+            routing: self.routing + token as u64 * ROUTING_BYTES,
+            input: self.input.from_token(token),
+            addend: match self.addend {
+                Some(addend) => Some(addend.from_token(token)),
+                None => None,
+            },
+            output: self.output.from_token(token),
+        }
+    }
+
+    /// The buffers of the first token, for a [`routed_matvec_args`].
+    pub const fn first(self) -> RoutedMatvecBuffers {
+        RoutedMatvecBuffers {
+            routing: self.routing,
+            input: self.input.address,
+            addend: match self.addend {
+                Some(addend) => Some(addend.address),
+                None => None,
+            },
+            output: self.output.address,
+        }
+    }
+}
+
+/// Greatest number of tokens, at most [`MATMUL_MAX_TOKENS`], of a routed
+/// product over a batch on `n_shires` shires with a workspace of
+/// `workspace_bytes`. Only the sum of several matrices uses the workspace; the
+/// number is zero for one that does not fit for a single token, or on more
+/// shires than a barrier serves.
+pub fn routed_matmul_tokens(
+    n_shires: u32,
+    weights: &MatrixArray,
+    slots: u32,
+    combination: RoutedCombination,
+    workspace_bytes: u64,
+) -> u32 {
+    let token_bytes = matmul_workspace_bytes(weights.rows, 1, slots);
+    if combination == RoutedCombination::Concatenate || token_bytes == 0 {
+        return MATMUL_MAX_TOKENS;
+    }
+    if n_shires > BARRIER_MAX_SHIRES {
+        return 0;
+    }
+    (workspace_bytes / token_bytes).min(u64::from(MATMUL_MAX_TOKENS)) as u32
+}
+
+/// Arguments of [`DECODE_OPERATOR_ROUTED_MATMUL`]: for each of `tokens`
+/// tokens, the product by the composite of the matrices of `weights` named by
+/// the first `slots` indices of its routing record. The sum of several
+/// matrices uses `workspace`.
+///
+/// # Errors
+/// As [`RoutedCombination::composite`], and as [`matmul_args`] for the
+/// composite; [`Error::Limit`] when the array has more than
+/// [`ROUTED_MATMUL_MAX_MATRICES`] matrices, when its stride is not a multiple
+/// of 64 or is less than the bytes of a matrix, when the array or the routing
+/// records are zero, unaligned, overflow or overlap the output, and, for the
+/// sum of several matrices, when `tokens` exceeds [`routed_matmul_tokens`] or
+/// the workspace is zero, unaligned or overlaps another buffer.
+pub fn routed_matmul_args(
+    n_shires: u32,
+    weights: &MatrixArray,
+    slots: u32,
+    combination: RoutedCombination,
+    buffers: &RoutedMatmulBuffers,
+    workspace: DeviceRegion,
+    tokens: u32,
+) -> Result<RoutedMatmulArgs> {
+    let format = weights.matrix.format;
+    let composite = combination.composite(weights, slots)?;
+    check_shires(n_shires)?;
+    check_whole_lines("matrix rows", weights.rows)?;
+    format.check_columns("matrix columns", weights.columns)?;
+    if weights.count > ROUTED_MATMUL_MAX_MATRICES {
+        return Err(limit(format!(
+            "an array of {} matrices exceeds the {ROUTED_MATMUL_MAX_MATRICES} of a routed \
+             matrix-matrix product",
+            weights.count
+        )));
+    }
+    if tokens == 0 || tokens > MATMUL_MAX_TOKENS {
+        return Err(limit(format!(
+            "tokens ({tokens}) must be from 1 to {MATMUL_MAX_TOKENS}"
+        )));
+    }
+    check_matrix_stride(weights)?;
+    let RoutedMatmulBuffers {
+        routing,
+        input,
+        addend,
+        output,
+    } = *buffers;
+    let output_extent = output.extent("output", tokens, u64::from(composite.rows))?;
+    let mut read_only = vec![
+        Extent::new("weights", weights.matrix.address, weights.bytes()).check()?,
+        Extent::new("routing", routing, u64::from(tokens) * ROUTING_BYTES).check()?,
+        input.extent("input", tokens, u64::from(composite.cols))?,
+    ];
+    if let Some(addend) = addend.filter(|&addend| addend != output) {
+        let length = u64::from(composite.rows);
+        read_only.push(if addend.stride_bytes == 0 {
+            Extent::new("addend", addend.address, length * 4).check()?
+        } else {
+            addend.extent("addend", tokens, length)?
+        });
+    }
+    for &extent in &read_only {
+        output_extent.check_disjoint(extent)?;
+    }
+    // The sum of one matrix is its product.
+    let sum = combination == RoutedCombination::Sum && slots > 1;
+    if sum {
+        check_barrier_shires(n_shires)?;
+        let required = matmul_workspace_bytes(weights.rows, tokens, slots);
+        if workspace.size < required {
+            return Err(limit(format!(
+                "workspace of {} bytes is smaller than the {required} bytes of {slots} routed \
+                 matrices of {} rows over {tokens} tokens",
+                workspace.size, weights.rows
+            )));
+        }
+        let workspace_extent = Extent::new("workspace", workspace.addr, required).check()?;
+        workspace_extent.check_disjoint(output_extent)?;
+        for extent in read_only {
+            workspace_extent.check_disjoint(extent)?;
+        }
+    }
+    Ok(RoutedMatmulArgs {
+        operator: DECODE_OPERATOR_ROUTED_MATMUL,
+        n_shires,
+        weights: weights.matrix.address,
+        input: input.address,
+        addend: addend.map_or(0, |addend| addend.address),
+        output: output.address,
+        workspace: if sum { workspace.addr } else { 0 },
+        routing,
+        matrix_stride: weights.stride,
+        matrix_rows: weights.rows,
+        matrix_columns: weights.columns,
+        matrices: weights.count,
+        slots,
+        tokens,
+        weight_operator: format.operator().code(),
+        combination: if sum {
+            ROUTED_MATMUL_SUM
+        } else {
+            ROUTED_MATMUL_CONCATENATE
+        },
+        input_stride: input.stride_bytes,
+        addend_stride: addend.map_or(0, |addend| addend.stride_bytes),
+        output_stride: output.stride_bytes,
+        prefetch_lead_bytes: 0,
+        reserved: 0,
+    })
+}
+
+/// Checks that the matrices of `weights` lie at whole lines and do not
+/// overlap.
+fn check_matrix_stride(weights: &MatrixArray) -> Result<()> {
+    let matrix_bytes = weights
+        .matrix
+        .format
+        .matrix_bytes(weights.rows, weights.columns);
+    if !weights.stride.is_multiple_of(CACHE_LINE as u64) || weights.stride < matrix_bytes {
+        return Err(limit(format!(
+            "stride of {} bytes must be a multiple of {CACHE_LINE} and at least the \
+             {matrix_bytes} bytes of a matrix",
+            weights.stride
+        )));
+    }
+    Ok(())
 }
 
 /// The selection that [`DECODE_OPERATOR_ROUTE`] makes.
@@ -3703,6 +3893,8 @@ pub enum DecodeOperator {
     BlockSelect,
     /// [`DECODE_OPERATOR_MATMUL`].
     Matmul,
+    /// [`DECODE_OPERATOR_ROUTED_MATMUL`].
+    RoutedMatmul,
 }
 
 impl DecodeOperator {
@@ -3736,6 +3928,7 @@ impl DecodeOperator {
         DecodeOperator::BlockScores,
         DecodeOperator::BlockSelect,
         DecodeOperator::Matmul,
+        DecodeOperator::RoutedMatmul,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -3769,6 +3962,7 @@ impl DecodeOperator {
             DecodeOperator::BlockScores => DECODE_OPERATOR_BLOCK_SCORES,
             DecodeOperator::BlockSelect => DECODE_OPERATOR_BLOCK_SELECT,
             DecodeOperator::Matmul => DECODE_OPERATOR_MATMUL,
+            DecodeOperator::RoutedMatmul => DECODE_OPERATOR_ROUTED_MATMUL,
         }
     }
 
@@ -3803,6 +3997,7 @@ impl DecodeOperator {
             DecodeOperator::BlockScores => "BLOCK_SCORES",
             DecodeOperator::BlockSelect => "BLOCK_SELECT",
             DecodeOperator::Matmul => "MATMUL",
+            DecodeOperator::RoutedMatmul => "ROUTED_MATMUL",
         }
     }
 
@@ -4300,6 +4495,31 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         Ok(args)
     }
 
+    /// The arguments of a routed product over a batch, with the launcher's
+    /// workspace and prefetch lead of matrix-matrix products.
+    fn routed_matmul_launch_args(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<RoutedMatmulArgs> {
+        let workspace = self.matmul_workspace;
+        Ok(RoutedMatmulArgs {
+            prefetch_lead_bytes: self.matmul_prefetch_lead_bytes.get(),
+            ..routed_matmul_args(
+                self.n_shires,
+                weights,
+                slots,
+                combination,
+                buffers,
+                workspace,
+                tokens,
+            )?
+        })
+    }
+
     /// An empty program of operators on the launcher's shires.
     pub fn program(&self) -> DecodeProgram<'_, 'a, Tr> {
         DecodeProgram {
@@ -4618,6 +4838,38 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     ) -> Result<LaunchResult> {
         let args = self.routed_product_args(weights, slots, combination, buffers)?;
         self.launch(DecodeOperator::RoutedMatvec, &args)
+    }
+
+    /// Greatest number of tokens of one [`routed_matmul`](Self::routed_matmul)
+    /// with the workspace of this launcher; see [`routed_matmul_tokens`].
+    pub fn routed_matmul_tokens(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+    ) -> u32 {
+        let workspace_bytes = self.matmul_workspace.size;
+        routed_matmul_tokens(self.n_shires, weights, slots, combination, workspace_bytes)
+    }
+
+    /// [`DECODE_OPERATOR_ROUTED_MATMUL`]: the product of
+    /// [`routed_matvec`](Self::routed_matvec) for each of `tokens` tokens, at
+    /// most [`routed_matmul_tokens`](Self::routed_matmul_tokens); see
+    /// [`routed_matmul_args`].
+    ///
+    /// # Errors
+    /// As [`routed_matmul_args`]; launch and transport errors, including the
+    /// failure of a record with a repeated index or one beyond the array.
+    pub fn routed_matmul(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<LaunchResult> {
+        let args = self.routed_matmul_launch_args(weights, slots, combination, buffers, tokens)?;
+        self.launch(DecodeOperator::RoutedMatmul, &args)
     }
 
     /// [`DECODE_OPERATOR_SCALED_SWIGLU`]; see [`scaled_swiglu_args`].
@@ -5349,6 +5601,31 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.push(DecodeOperator::RoutedMatvec, &args, Some(composite))
     }
 
+    /// Appends [`DECODE_OPERATOR_ROUTED_MATMUL`]; see
+    /// [`DecodeLauncher::routed_matmul`]. The phase's entry in
+    /// [`matrices`](Self::matrices) is the composite of one token.
+    ///
+    /// # Errors
+    /// As [`routed_matmul_args`]; [`Error::Limit`] when the program is full.
+    pub fn routed_matmul(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        let args = self.launcher.routed_matmul_launch_args(
+            weights,
+            slots,
+            combination,
+            buffers,
+            tokens,
+        )?;
+        let composite = combination.composite(weights, slots)?;
+        self.push(DecodeOperator::RoutedMatmul, &args, Some(composite))
+    }
+
     /// Appends [`DECODE_OPERATOR_SCALED_SWIGLU`]; see [`scaled_swiglu_args`].
     ///
     /// # Errors
@@ -5657,6 +5934,23 @@ pub(crate) trait OperatorQueue {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()>;
 
+    /// See [`DecodeLauncher::routed_matmul_tokens`].
+    fn routed_matmul_tokens(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+    ) -> u32;
+
+    fn routed_matmul(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<()>;
+
     fn ngram_gate(
         &mut self,
         buffers: &NgramGateBuffers,
@@ -5748,6 +6042,26 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeLauncher::routed_matvec(*self, weights, slots, combination, buffers).map(drop)
+    }
+
+    fn routed_matmul_tokens(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+    ) -> u32 {
+        DecodeLauncher::routed_matmul_tokens(self, weights, slots, combination)
+    }
+
+    fn routed_matmul(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeLauncher::routed_matmul(*self, weights, slots, combination, buffers, tokens).map(drop)
     }
 
     fn ngram_gate(
@@ -5863,6 +6177,27 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         buffers: &RoutedMatvecBuffers,
     ) -> Result<()> {
         DecodeProgram::routed_matvec(self, weights, slots, combination, buffers)
+    }
+
+    fn routed_matmul_tokens(
+        &self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+    ) -> u32 {
+        self.launcher
+            .routed_matmul_tokens(weights, slots, combination)
+    }
+
+    fn routed_matmul(
+        &mut self,
+        weights: &MatrixArray,
+        slots: u32,
+        combination: RoutedCombination,
+        buffers: &RoutedMatmulBuffers,
+        tokens: u32,
+    ) -> Result<()> {
+        DecodeProgram::routed_matmul(self, weights, slots, combination, buffers, tokens)
     }
 
     fn ngram_gate(
@@ -6168,6 +6503,119 @@ mod tests {
             assert!(is_limit(routed_matvec_args(
                 32, &down, 8, sum, &buffers, split
             )));
+        }
+    }
+
+    #[test]
+    fn routed_batches_describe_every_token() {
+        let (down, ..) = expert_down();
+        let (sum, concatenate) = (RoutedCombination::Sum, RoutedCombination::Concatenate);
+        let free = down.matrix.address + down.bytes().next_multiple_of(1 << 20);
+        let vectors = |megabytes: u64, length| {
+            TokenVectors::packed(free + (megabytes << 20), length).unwrap()
+        };
+        let workspace = DeviceRegion {
+            addr: free + (64 << 20),
+            size: matmul_split_workspace_capacity(32),
+        };
+        let buffers = RoutedMatmulBuffers {
+            routing: free,
+            input: vectors(1, 4096),
+            addend: Some(vectors(8, 2048)),
+            output: vectors(16, 2048),
+        };
+        let build = |weights: &MatrixArray, slots, combination, buffers: &_, tokens| {
+            routed_matmul_args(32, weights, slots, combination, buffers, workspace, tokens)
+        };
+        let args = build(&down, 8, sum, &buffers, 128).unwrap();
+        assert_eq!(args.operator, DecodeOperator::RoutedMatmul.code());
+        assert_eq!(args.weight_operator, DecodeOperator::MatvecQ4_K.code());
+        assert_eq!(
+            (args.matrix_rows, args.matrix_columns, args.matrices),
+            (down.rows, down.columns, down.count)
+        );
+        assert_eq!((args.slots, args.tokens), (8, 128));
+        assert_eq!(
+            (args.combination, args.workspace),
+            (ROUTED_MATMUL_SUM, workspace.addr)
+        );
+        assert_eq!(
+            (args.input_stride, args.addend_stride, args.output_stride),
+            (16384, 8192, 8192)
+        );
+        // One matrix needs no sum, and products in place no other addend.
+        let single = RoutedMatmulBuffers {
+            addend: Some(buffers.output),
+            ..buffers
+        };
+        let args = build(&down, 1, sum, &single, 5).unwrap();
+        assert_eq!(
+            (args.combination, args.workspace, args.addend),
+            (ROUTED_MATMUL_CONCATENATE, 0, args.output)
+        );
+
+        // The workspace of the launcher holds every token on 32 shires, and
+        // four on one.
+        let tokens = |n_shires, combination| {
+            let bytes = matmul_split_workspace_capacity(n_shires);
+            routed_matmul_tokens(n_shires, &down, 8, combination, bytes)
+        };
+        assert_eq!((tokens(32, sum), tokens(1, sum)), (128, 4));
+        assert_eq!((tokens(1, concatenate), tokens(63, sum)), (128, 0));
+        let small = DeviceRegion {
+            size: matmul_split_workspace_capacity(1),
+            ..workspace
+        };
+        let with_small = |tokens| routed_matmul_args(1, &down, 8, sum, &buffers, small, tokens);
+        assert!(with_small(4).is_ok() && is_limit(with_small(5)));
+
+        for tokens in [0, 129] {
+            assert!(is_limit(build(&down, 8, sum, &buffers, tokens)));
+        }
+        for slots in [0, 17, 257] {
+            assert!(is_limit(build(&down, slots, sum, &buffers, 2)));
+        }
+        for weights in [
+            MatrixArray {
+                stride: down.stride - 64,
+                ..down
+            },
+            MatrixArray {
+                count: ROUTED_MATMUL_MAX_MATRICES + 1,
+                ..down
+            },
+        ] {
+            assert!(is_limit(build(&weights, 8, sum, &buffers, 2)));
+        }
+        // The last record, the array, the input, the addend and the workspace
+        // within the output, and an input stride of less than a vector.
+        for wrong in [
+            RoutedMatmulBuffers {
+                routing: buffers.output.address - ROUTING_BYTES,
+                ..buffers
+            },
+            RoutedMatmulBuffers {
+                output: buffers.input,
+                ..buffers
+            },
+            RoutedMatmulBuffers {
+                addend: Some(buffers.output.offset(64)),
+                ..buffers
+            },
+            RoutedMatmulBuffers {
+                output: buffers.output.offset(48 << 20),
+                ..buffers
+            },
+            RoutedMatmulBuffers {
+                input: buffers.output,
+                ..buffers
+            },
+            RoutedMatmulBuffers {
+                input: vectors(1, 2048),
+                ..buffers
+            },
+        ] {
+            assert!(is_limit(build(&down, 8, sum, &wrong, 2)));
         }
     }
 

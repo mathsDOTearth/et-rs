@@ -56,6 +56,9 @@
 //! a tile of four tokens is computed as one of five, whose last row is the
 //! zero line, and whose fifth row of `C` is not used.
 //!
+//! The computation of an item is that of an [`Accumulator`], which
+//! [`crate::routed_matmul`] applies to the matrices of a routing record.
+//!
 //! # Coherence
 //!
 //! The input of a whole batch is read by every Minion of a shire, but by
@@ -103,7 +106,7 @@ use crate::{
 
 /// Columns of one TensorFMA32 (rows of its `B`), rows of a row group and
 /// tokens of a tile.
-const TILE: usize = 16;
+pub const TILE: usize = 16;
 /// Columns of a strip.
 const STRIP_COLUMNS: usize = MATMUL_STRIP_COLUMNS as usize;
 /// Bytes of the converted weights of a strip.
@@ -113,6 +116,9 @@ const ZERO_OFFSET: usize = STRIP_BYTES + MATMUL_MAX_TOKENS as usize * LINE;
 /// Byte offset of the two lines of the factors of a K-quant super-block:
 /// `d` (and, for Q4_K, `n`) of the 16 rows as f32.
 const FACTORS_OFFSET: usize = ZERO_OFFSET + LINE;
+/// Byte offset of the scratchpad lines of a Minion that an [`Accumulator`]
+/// does not use.
+pub const FREE_OFFSET: usize = FACTORS_OFFSET + 2 * LINE;
 
 /// Token count of a tile that TensorFMA32 must not receive as its number of
 /// `A` rows (see the module documentation).
@@ -180,12 +186,13 @@ pub fn matmul(args: &MatmulArgs, worker: Worker) -> i64 {
     }
     let product = Product {
         args,
-        format,
-        cols: args.cols as usize,
+        accumulator: Accumulator::new(format, args.cols, args.prefetch_lead_bytes, worker),
+        rows: StridedRows {
+            address: args.input as usize,
+            stride: args.input_stride as usize,
+        },
         tokens: args.tokens as usize,
         splits,
-        scratchpad: scp_shire_base(worker.shire)
-            + matmul_scratchpad_line(worker.minion) as usize * LINE,
     };
 
     // SAFETY: the launcher validated every buffer for the shape; every worker
@@ -193,7 +200,13 @@ pub fn matmul(args: &MatmulArgs, worker: Worker) -> i64 {
     // reaches the barrier below, the conditions being those of the arguments
     // alone.
     unsafe {
-        product.invalidate_input_share(worker.minion as usize);
+        invalidate_share(
+            worker.minion as usize,
+            args.input as usize,
+            args.input_stride as usize,
+            args.cols as usize * 4 / LINE,
+            product.tokens,
+        );
         if !wait_shire(worker.shire) {
             return STATUS_BARRIER_TIMEOUT;
         }
@@ -203,17 +216,17 @@ pub fn matmul(args: &MatmulArgs, worker: Worker) -> i64 {
     // `whole_groups + j / splits`) over split `j % splits`.
     let split_groups = groups - whole_groups;
     let items = whole_groups + split_groups * splits;
-    let mut zero_loaded = false;
+    let mut zero_loaded = product.tokens % TILE != PADDED_TOKENS;
     for item in worker.items(items) {
         // SAFETY: as above; the scratchpad lines belong to this Minion, and
         // the output or workspace lines of the item to this worker alone.
         unsafe {
             if !zero_loaded {
-                product.load_zero_rows();
+                product.accumulator.load_zero_rows();
                 zero_loaded = true;
             }
             if item < whole_groups {
-                product.accumulate(item, (0, product.cols));
+                product.accumulate(item, (0, args.cols as usize));
                 product.finish_whole_group(item);
             } else {
                 let (split_group, split) = (
@@ -249,12 +262,10 @@ pub fn matmul(args: &MatmulArgs, worker: Worker) -> i64 {
 /// of the Minion.
 struct Product<'a> {
     args: &'a MatmulArgs,
-    format: WeightFormat,
-    cols: usize,
+    accumulator: Accumulator,
+    rows: StridedRows,
     tokens: usize,
     splits: usize,
-    /// Address of the first scratchpad line of this Minion.
-    scratchpad: usize,
 }
 
 impl Product<'_> {
@@ -262,173 +273,20 @@ impl Product<'_> {
     fn columns(&self, split: usize) -> (usize, usize) {
         let split_columns = self.args.split_columns as usize;
         let first = split * split_columns;
-        (first, split_columns.min(self.cols - first))
-    }
-
-    /// Address of the accumulators of token `token`: one line, 16 rows.
-    fn accumulators(&self, token: usize) -> usize {
-        self.scratchpad + STRIP_BYTES + token * LINE
-    }
-
-    /// Invalidates the share of Minion `minion` of the lines of the input
-    /// vectors of all tokens.
-    ///
-    /// # Safety
-    /// The input must be valid for the shape.
-    unsafe fn invalidate_input_share(&self, minion: usize) {
-        let lines_per_token = self.cols * 4 / LINE;
-        let lines = self.tokens * lines_per_token;
-        let minions = MINIONS_PER_SHIRE as usize;
-        let mut line = minion * lines / minions;
-        let end = (minion + 1) * lines / minions;
-        while line < end {
-            let (token, offset) = (line / lines_per_token, line % lines_per_token);
-            let count = (lines_per_token - offset).min(end - line);
-            let address =
-                self.args.input as usize + token * self.args.input_stride as usize + offset * LINE;
-            // SAFETY: per the caller.
-            unsafe { cache_invalidate(address, count * LINE) };
-            line += count;
-        }
-    }
-
-    /// Writes the zero line, and loads it as the last row of the `A`
-    /// operands of a padded tile, if the batch has one.
-    ///
-    /// # Safety
-    /// The scratchpad lines must belong to this Minion; no FP register may
-    /// hold a live value.
-    unsafe fn load_zero_rows(&self) {
-        if self.tokens % TILE != PADDED_TOKENS {
-            return;
-        }
-        let zero = self.scratchpad + ZERO_OFFSET;
-        // SAFETY: per the caller; the write-back completes before the loads.
-        unsafe {
-            broadcast_ps_bits(0, 0);
-            store_ps(0, zero);
-            store_ps(0, zero + HIGH_HALF);
-            cache_writeback_to(CacheDest::L2, zero, LINE);
-            for block in 0..2 {
-                let start = PADDED_START + 8 * block + PADDED_TOKENS;
-                tensor_load(zero, start as u8, 0, false, LINE as u64);
-            }
-        }
-        tensor_wait(TensorEvent::Load0);
+        (first, split_columns.min(self.accumulator.cols - first))
     }
 
     /// Leaves in the accumulators the products of row group `group` over the
-    /// column range `(first, count)`, whose bounds are multiples of the
-    /// format's granularity, with every token.
+    /// column range `(first, count)` with every token.
     ///
     /// # Safety
-    /// The weights and input must be valid for the shape, the input lines
-    /// current in the L2 of the shire, and the zero rows loaded
-    /// ([`load_zero_rows`](Self::load_zero_rows)).
-    unsafe fn accumulate(&self, group: usize, (first, count): (usize, usize)) {
+    /// As for [`Accumulator::accumulate`].
+    unsafe fn accumulate(&self, group: usize, columns: (usize, usize)) {
         let weights = self.args.weights as usize;
-        let start = weights + self.format.weights_offset(group, first, self.cols);
-        let end = weights + self.format.weights_offset(group, first + count, self.cols);
-        // SAFETY: per the caller; the prefetches lie within the matrix.
+        // SAFETY: per the caller.
         unsafe {
-            let mut prefetch =
-                RollingPrefetch::start(start, end, self.args.prefetch_lead_bytes as usize);
-            let mut column = 0;
-            while column < count {
-                let columns = STRIP_COLUMNS.min(count - column);
-                self.convert_strip(start, column, columns, &mut prefetch);
-                cache_writeback_to(CacheDest::L2, self.scratchpad, columns * LINE);
-                let mut token = 0;
-                while token < self.tokens {
-                    let tokens = TILE.min(self.tokens - token);
-                    self.accumulate_tile(token, tokens, first + column, columns, column == 0);
-                    token += tokens;
-                }
-                column += columns;
-            }
-        }
-    }
-
-    /// Adds to the accumulators of tokens `token .. token + tokens` (at most
-    /// 16) their products with the converted strip, which holds columns
-    /// `column .. column + columns`; with `initial`, sets them instead.
-    ///
-    /// # Safety
-    /// As for [`accumulate`](Self::accumulate); the converted strip must have
-    /// been written back to L2.
-    #[inline(always)]
-    unsafe fn accumulate_tile(
-        &self,
-        token: usize,
-        tokens: usize,
-        column: usize,
-        columns: usize,
-        initial: bool,
-    ) {
-        let padded = tokens == PADDED_TOKENS;
-        let (first_start, start_step, rows) = if padded {
-            (PADDED_START, 8, tokens + 1)
-        } else {
-            (0, TILE, tokens)
-        };
-        let stride = self.args.input_stride as usize;
-        let input = self.args.input as usize + token * stride + column * 4;
-        let accumulators = self.accumulators(token);
-        let blocks = columns / TILE;
-        // SAFETY: per the caller; the order of the operations is that of the
-        // module documentation.
-        unsafe {
-            let load_a = |block: usize| {
-                tensor_load(
-                    input + block * LINE,
-                    (first_start + block % 2 * start_step) as u8,
-                    (tokens - 1) as u8,
-                    block % 2 == 1,
-                    stride as u64,
-                );
-            };
-            let multiply = |block: usize| {
-                tensor_load_b(
-                    self.scratchpad + block * TILE * LINE,
-                    (TILE - 1) as u8,
-                    false,
-                    LINE as u64,
-                    false,
-                );
-                tensor_fma32(fma32_xs(
-                    3,
-                    (rows - 1) as u8,
-                    (TILE - 1) as u8,
-                    0,
-                    true,
-                    0,
-                    (first_start + block % 2 * start_step) as u8,
-                    initial && block == 0,
-                    false,
-                ));
-            };
-            let mut block = 0;
-            while block < blocks {
-                let second = block + 1 < blocks;
-                load_a(block);
-                if second {
-                    load_a(block + 1);
-                }
-                if block == 0 && !initial {
-                    load_c_tile(accumulators);
-                }
-                tensor_wait(TensorEvent::Load0);
-                multiply(block);
-                if second {
-                    // TensorLoadB carries identifier 0, so that this wait is
-                    // for the second `A` operand alone.
-                    tensor_wait(TensorEvent::Load1);
-                    multiply(block + 1);
-                }
-                tensor_wait(TensorEvent::Fma);
-                block += 2;
-            }
-            store_c_tile(accumulators);
+            self.accumulator
+                .accumulate(weights, group, columns, self.tokens, &self.rows);
         }
     }
 
@@ -442,22 +300,9 @@ impl Product<'_> {
         for token in 0..self.tokens {
             // SAFETY: per the caller.
             unsafe {
-                self.load_accumulators(token);
+                self.accumulator.load(token);
                 self.finish(group, token);
             }
-        }
-    }
-
-    /// Loads the accumulators of token `token` into f0 and f1.
-    ///
-    /// # Safety
-    /// The accumulators must have been written by this hart.
-    unsafe fn load_accumulators(&self, token: usize) {
-        let accumulators = self.accumulators(token);
-        // SAFETY: per the caller.
-        unsafe {
-            load_ps(0, accumulators);
-            load_ps(1, accumulators + HIGH_HALF);
         }
     }
 
@@ -482,13 +327,10 @@ impl Product<'_> {
     /// `(split_group, split)` written by this hart alone.
     unsafe fn publish(&self, split_group: usize, split: usize) {
         for token in 0..self.tokens {
-            let partial = self.partial(split_group, token, split);
             // SAFETY: per the caller.
             unsafe {
-                self.load_accumulators(token);
-                store_ps(0, partial);
-                store_ps(1, partial + HIGH_HALF);
-                cache_writeback_to(CacheDest::L3, partial, LINE);
+                self.accumulator.load(token);
+                publish_partial(self.partial(split_group, token, split));
             }
         }
     }
@@ -497,22 +339,10 @@ impl Product<'_> {
     /// split row group `split_group`, in the order of the splits.
     ///
     /// # Safety
-    /// Every partial sum must be visible in L3, and none is written until
-    /// the end of the launch.
+    /// As for [`combine_partials`].
     unsafe fn combine(&self, split_group: usize, token: usize) {
-        let partials = self.partial(split_group, token, 0);
         // SAFETY: per the caller; the lines of one token are consecutive.
-        unsafe {
-            cache_invalidate_to(CacheDest::L3, partials, self.splits * LINE);
-            load_ps(0, partials);
-            load_ps(1, partials + HIGH_HALF);
-            for split in 1..self.splits {
-                load_ps(8, partials + split * LINE);
-                load_ps(9, partials + split * LINE + HIGH_HALF);
-                fadd_ps::<0, 0, 8>();
-                fadd_ps::<1, 1, 9>();
-            }
-        }
+        unsafe { combine_partials(self.partial(split_group, token, 0), self.splits) }
     }
 
     /// Adds the addend, if any, to the sums of row group `group` and token
@@ -524,20 +354,314 @@ impl Product<'_> {
     unsafe fn finish(&self, group: usize, token: usize) {
         let args = self.args;
         let output = args.output as usize + token * args.output_stride as usize + group * LINE;
+        let addend = (args.addend != 0)
+            .then(|| args.addend as usize + token * args.addend_stride as usize + group * LINE);
+        // SAFETY: per the caller.
+        unsafe { finish_line(output, addend) }
+    }
+}
+
+/// Writes the 16 partial sums in f0 and f1 to the line at `partial`, visible
+/// in L3.
+///
+/// # Safety
+/// The line must be writable, and written by this hart alone.
+pub unsafe fn publish_partial(partial: usize) {
+    // SAFETY: per the caller.
+    unsafe {
+        store_ps(0, partial);
+        store_ps(1, partial + HIGH_HALF);
+        cache_writeback_to(CacheDest::L3, partial, LINE);
+    }
+}
+
+/// Leaves in f0 and f1 the sum of the `splits` consecutive lines of partial
+/// sums at `partials`, in their order.
+///
+/// # Safety
+/// Every partial sum must be visible in L3, and none is written until the end
+/// of the operator.
+pub unsafe fn combine_partials(partials: usize, splits: usize) {
+    // SAFETY: per the caller.
+    unsafe {
+        cache_invalidate_to(CacheDest::L3, partials, splits * LINE);
+        load_ps(0, partials);
+        load_ps(1, partials + HIGH_HALF);
+        for split in 1..splits {
+            load_ps(8, partials + split * LINE);
+            load_ps(9, partials + split * LINE + HIGH_HALF);
+            fadd_ps::<0, 0, 8>();
+            fadd_ps::<1, 1, 9>();
+        }
+    }
+}
+
+/// Adds the line at `addend`, if any, to the sums in f0 and f1, and writes
+/// them to the line at `output` and back to memory.
+///
+/// # Safety
+/// The lines must be valid, and that of the output written by this hart
+/// alone.
+pub unsafe fn finish_line(output: usize, addend: Option<usize>) {
+    // SAFETY: per the caller.
+    unsafe {
+        if let Some(addend) = addend {
+            cache_invalidate(addend, LINE);
+            load_ps(8, addend);
+            load_ps(9, addend + HIGH_HALF);
+            fadd_ps::<0, 0, 8>();
+            fadd_ps::<1, 1, 9>();
+        }
+        store_ps(0, output);
+        store_ps(1, output + HIGH_HALF);
+        cache_writeback(output, LINE);
+    }
+}
+
+/// Invalidates the share of Minion `minion` of a shire of the lines of
+/// `vectors` vectors of `lines_per_vector` lines, `stride` bytes apart from
+/// `address`.
+///
+/// # Safety
+/// The vectors must be readable.
+pub unsafe fn invalidate_share(
+    minion: usize,
+    address: usize,
+    stride: usize,
+    lines_per_vector: usize,
+    vectors: usize,
+) {
+    let lines = vectors * lines_per_vector;
+    let minions = MINIONS_PER_SHIRE as usize;
+    let mut line = minion * lines / minions;
+    let end = (minion + 1) * lines / minions;
+    while line < end {
+        let (vector, offset) = (line / lines_per_vector, line % lines_per_vector);
+        let count = (lines_per_vector - offset).min(end - line);
+        // SAFETY: per the caller.
+        unsafe { cache_invalidate(address + vector * stride + offset * LINE, count * LINE) };
+        line += count;
+    }
+}
+
+/// The rows of the first operand of an [`Accumulator`]: one input vector for
+/// each accumulator.
+pub trait InputRows {
+    /// Loads 16 elements from byte `offset` of the vectors `first .. first +
+    /// count` (at most 16, within one tile) to the L1 scratchpad lines from
+    /// `starts[0]`, and with `second` the 16 that follow to those from
+    /// `starts[1]`. The last loads of the two parts are left outstanding,
+    /// under the events `Load0` and `Load1`.
+    ///
+    /// # Safety
+    /// The vectors must be readable and current in the L2 of the shire, and
+    /// no tensor load outstanding.
+    unsafe fn load(
+        &self,
+        first: usize,
+        count: usize,
+        offset: usize,
+        starts: [usize; 2],
+        second: bool,
+    );
+}
+
+/// Vectors at a constant stride.
+struct StridedRows {
+    address: usize,
+    stride: usize,
+}
+
+impl InputRows for StridedRows {
+    #[inline(always)]
+    unsafe fn load(
+        &self,
+        first: usize,
+        count: usize,
+        offset: usize,
+        starts: [usize; 2],
+        second: bool,
+    ) {
+        let address = self.address + first * self.stride + offset;
+        let (rows, stride) = ((count - 1) as u8, self.stride as u64);
         // SAFETY: per the caller.
         unsafe {
-            if args.addend != 0 {
-                let addend =
-                    args.addend as usize + token * args.addend_stride as usize + group * LINE;
-                cache_invalidate(addend, LINE);
-                load_ps(8, addend);
-                load_ps(9, addend + HIGH_HALF);
-                fadd_ps::<0, 0, 8>();
-                fadd_ps::<1, 1, 9>();
+            tensor_load(address, starts[0] as u8, rows, false, stride);
+            if second {
+                tensor_load(address + LINE, starts[1] as u8, rows, true, stride);
             }
-            store_ps(0, output);
-            store_ps(1, output + HIGH_HALF);
-            cache_writeback(output, LINE);
+        }
+    }
+}
+
+/// The products of one row group of a matrix with a batch of vectors, in the
+/// scratchpad lines of a Minion (see the module documentation).
+pub struct Accumulator {
+    pub format: WeightFormat,
+    /// Columns of the matrix.
+    pub cols: usize,
+    /// Lead of the L2 prefetch of the weights, in bytes.
+    pub prefetch_lead: usize,
+    /// Address of the first scratchpad line of this Minion.
+    pub scratchpad: usize,
+}
+
+impl Accumulator {
+    /// The products with matrices of `cols` columns in `format`, for the
+    /// Minion of `worker`.
+    pub fn new(format: WeightFormat, cols: u32, prefetch_lead_bytes: u32, worker: Worker) -> Self {
+        Self {
+            format,
+            cols: cols as usize,
+            prefetch_lead: prefetch_lead_bytes as usize,
+            scratchpad: scp_shire_base(worker.shire)
+                + matmul_scratchpad_line(worker.minion) as usize * LINE,
+        }
+    }
+
+    /// Address of the accumulators of vector `vector`: one line, 16 rows.
+    fn line(&self, vector: usize) -> usize {
+        self.scratchpad + STRIP_BYTES + vector * LINE
+    }
+
+    /// Loads the accumulators of vector `vector` into f0 and f1.
+    ///
+    /// # Safety
+    /// The accumulators must have been written by this hart.
+    pub unsafe fn load(&self, vector: usize) {
+        let accumulators = self.line(vector);
+        // SAFETY: per the caller.
+        unsafe {
+            load_ps(0, accumulators);
+            load_ps(1, accumulators + HIGH_HALF);
+        }
+    }
+
+    /// Writes the zero line, and loads it as the last row of the `A`
+    /// operands of a padded tile. No tile overwrites these rows.
+    ///
+    /// # Safety
+    /// The scratchpad lines must belong to this Minion; no FP register may
+    /// hold a live value.
+    pub unsafe fn load_zero_rows(&self) {
+        let zero = self.scratchpad + ZERO_OFFSET;
+        // SAFETY: per the caller; the write-back completes before the loads.
+        unsafe {
+            broadcast_ps_bits(0, 0);
+            store_ps(0, zero);
+            store_ps(0, zero + HIGH_HALF);
+            cache_writeback_to(CacheDest::L2, zero, LINE);
+            for block in 0..2 {
+                let start = PADDED_START + 8 * block + PADDED_TOKENS;
+                tensor_load(zero, start as u8, 0, false, LINE as u64);
+            }
+        }
+        tensor_wait(TensorEvent::Load0);
+    }
+
+    /// Leaves in the accumulators the products of row group `group` of the
+    /// matrix at `weights` over the column range `(first, count)`, whose
+    /// bounds are multiples of the format's granularity, with the first
+    /// `vectors` vectors of `rows`.
+    ///
+    /// # Safety
+    /// The weights must be valid for the shape, the vectors as
+    /// [`InputRows::load`] requires, and the zero rows loaded
+    /// ([`load_zero_rows`](Self::load_zero_rows)) if a tile has four vectors.
+    pub unsafe fn accumulate<R: InputRows>(
+        &self,
+        weights: usize,
+        group: usize,
+        (first, count): (usize, usize),
+        vectors: usize,
+        rows: &R,
+    ) {
+        let start = weights + self.format.weights_offset(group, first, self.cols);
+        let end = weights + self.format.weights_offset(group, first + count, self.cols);
+        // SAFETY: per the caller; the prefetches lie within the matrix.
+        unsafe {
+            let mut prefetch = RollingPrefetch::start(start, end, self.prefetch_lead);
+            let mut column = 0;
+            while column < count {
+                let columns = STRIP_COLUMNS.min(count - column);
+                self.convert_strip(start, column, columns, &mut prefetch);
+                cache_writeback_to(CacheDest::L2, self.scratchpad, columns * LINE);
+                let mut vector = 0;
+                while vector < vectors {
+                    let tile = (vector, TILE.min(vectors - vector));
+                    self.accumulate_tile(tile, first + column, columns, column == 0, rows);
+                    vector += tile.1;
+                }
+                column += columns;
+            }
+        }
+    }
+
+    /// Adds to the accumulators of the vectors `first .. first + count` (at
+    /// most 16) their products with the converted strip, which holds columns
+    /// `column .. column + columns`; with `initial`, sets them instead.
+    ///
+    /// # Safety
+    /// As for [`accumulate`](Self::accumulate); the converted strip must have
+    /// been written back to L2.
+    #[inline(always)]
+    unsafe fn accumulate_tile<R: InputRows>(
+        &self,
+        (first, count): (usize, usize),
+        column: usize,
+        columns: usize,
+        initial: bool,
+        rows: &R,
+    ) {
+        let (starts, a_rows) = if count == PADDED_TOKENS {
+            ([PADDED_START, PADDED_START + 8], count + 1)
+        } else {
+            ([0, TILE], count)
+        };
+        let accumulators = self.line(first);
+        let blocks = columns / TILE;
+        // SAFETY: per the caller; the order of the operations is that of the
+        // module documentation.
+        unsafe {
+            let multiply = |block: usize| {
+                tensor_load_b(
+                    self.scratchpad + block * TILE * LINE,
+                    (TILE - 1) as u8,
+                    false,
+                    LINE as u64,
+                    false,
+                );
+                tensor_fma32(fma32_xs(
+                    3,
+                    (a_rows - 1) as u8,
+                    (TILE - 1) as u8,
+                    0,
+                    true,
+                    0,
+                    starts[block % 2] as u8,
+                    initial && block == 0,
+                    false,
+                ));
+            };
+            let mut block = 0;
+            while block < blocks {
+                let second = block + 1 < blocks;
+                rows.load(first, count, column * 4 + block * LINE, starts, second);
+                if block == 0 && !initial {
+                    load_c_tile(accumulators);
+                }
+                tensor_wait(TensorEvent::Load0);
+                multiply(block);
+                if second {
+                    // TensorLoadB carries identifier 0, so that this wait is
+                    // for the second `A` operand alone.
+                    tensor_wait(TensorEvent::Load1);
+                    multiply(block + 1);
+                }
+                tensor_wait(TensorEvent::Fma);
+                block += 2;
+            }
+            store_c_tile(accumulators);
         }
     }
 

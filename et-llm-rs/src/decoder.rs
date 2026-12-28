@@ -108,9 +108,9 @@
 //! [`Decoder::step_batch`] evaluates several tokens at consecutive positions,
 //! as those of a prompt, of which it computes the logits of the last alone.
 //! Each activation buffer then holds one vector per token, consecutively, and
-//! the products with the matrices of the model, except those of the experts
-//! of a mixture, become matrix-matrix products
-//! ([`DecodeLauncher::matmul`]), which read each weight once for the batch.
+//! the products with the matrices of the model become matrix-matrix products
+//! ([`DecodeLauncher::matmul`], and [`DecodeLauncher::routed_matmul`] for the
+//! experts of a mixture), which read each weight once for the batch.
 //! The other operators are issued for one token after another, in the order of
 //! their positions where they read or advance the state of the sequence.
 //!
@@ -167,7 +167,7 @@ use crate::decode::{
     DecodeOperator, DecodeProgram, DeltaRuleBuffers, DeltaRuleShape, DeviceMatrix, GateActivation,
     GateNorm, HeadShape, IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape,
     NgramConvolution, NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal,
-    PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatvecBuffers,
+    PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatmulBuffers,
     RouterShape, StreamAddend, StreamNormBuffers, TokenVectors, check_whole_lines, limit,
 };
 
@@ -1469,6 +1469,35 @@ fn issue_product<Q: OperatorQueue>(
     }
 }
 
+/// Issues the products of `tokens` tokens with the `slots` matrices of
+/// `weights` that the routing record of each selects to `queue`: as
+/// matrix-matrix products over as many tokens as the queue admits, and as a
+/// matrix-vector product for a token alone.
+fn issue_routed_product<Q: OperatorQueue>(
+    queue: &mut Q,
+    weights: &MatrixArray,
+    slots: u32,
+    combination: RoutedCombination,
+    buffers: RoutedMatmulBuffers,
+    tokens: u32,
+) -> Result<()> {
+    let greatest = queue
+        .routed_matmul_tokens(weights, slots, combination)
+        .max(1);
+    let mut token = 0;
+    while token < tokens {
+        let count = greatest.min(tokens - token);
+        let buffers = buffers.from_token(token);
+        if count == 1 {
+            queue.routed_matvec(weights, slots, combination, &buffers.first())?;
+        } else {
+            queue.routed_matmul(weights, slots, combination, &buffers, count)?;
+        }
+        token += count;
+    }
+    Ok(())
+}
+
 /// Issues the products of `matrices`, given with their rows, and the vectors
 /// of `columns` f32 of `tokens` tokens at `input` to `queue`, one for each run
 /// of adjacent matrices ([`adjacent_products`]), the outputs of each token
@@ -1828,8 +1857,8 @@ impl OperatorIssuer<'_> {
 
     /// Issues the operators of the mixture `layer` to `queue`, from the
     /// normalised residuals of `tokens` tokens to the outputs of the part
-    /// ([`part_output`]). Each token has experts of its own, whose products
-    /// are matrix-vector products.
+    /// ([`part_output`]). Each token has experts of its own, by which the
+    /// products of a batch are grouped.
     ///
     /// [`part_output`]: Self::part_output
     fn issue_mixture<Q: OperatorQueue>(
@@ -1875,19 +1904,19 @@ impl OperatorIssuer<'_> {
             routing: routing.address,
         };
         queue.batch(&route, tokens)?;
-        for token in 0..tokens {
-            queue.routed_matvec(
-                &shape.gate_up_array(layer.gate_up, embedding_length),
-                shape.used,
-                RoutedCombination::Concatenate,
-                &RoutedMatvecBuffers {
-                    routing: routing.from_token(token).address,
-                    input: normalised.from_token(token).address,
-                    addend: None,
-                    output: gate_up.from_token(token).address,
-                },
-            )?;
-        }
+        issue_routed_product(
+            queue,
+            &shape.gate_up_array(layer.gate_up, embedding_length),
+            shape.used,
+            RoutedCombination::Concatenate,
+            RoutedMatmulBuffers {
+                routing: routing.address,
+                input: normalised,
+                addend: None,
+                output: gate_up,
+            },
+            tokens,
+        )?;
         if let Some((expert, length)) = shared {
             issue_product(
                 queue,
@@ -1932,20 +1961,19 @@ impl OperatorIssuer<'_> {
             )?;
             addend = Some(output);
         }
-        for token in 0..tokens {
-            queue.routed_matvec(
-                &shape.down_array(layer.down, embedding_length),
-                shape.used,
-                RoutedCombination::Sum,
-                &RoutedMatvecBuffers {
-                    routing: routing.from_token(token).address,
-                    input: gated.from_token(token).address,
-                    addend: addend.map(|vectors| vectors.from_token(token).address),
-                    output: output.from_token(token).address,
-                },
-            )?;
-        }
-        Ok(())
+        issue_routed_product(
+            queue,
+            &shape.down_array(layer.down, embedding_length),
+            shape.used,
+            RoutedCombination::Sum,
+            RoutedMatmulBuffers {
+                routing: routing.address,
+                input: gated,
+                addend,
+                output,
+            },
+            tokens,
+        )
     }
 
     /// Issues the operators of the attention `layer` to `queue`, from the
@@ -2315,8 +2343,8 @@ mod tests {
     use super::*;
     use crate::abi::rms_norm_workspace_bytes;
     use crate::decode::{
-        KvCacheFormat, MatrixFormat, block_scores_args, block_select_args, index_append_args,
-        matmul_args, ngram_gate_args, ngram_inject_args,
+        KvCacheFormat, MatrixFormat, RoutedMatvecBuffers, block_scores_args, block_select_args,
+        index_append_args, matmul_args, ngram_gate_args, ngram_inject_args, routed_matmul_args,
     };
     use et_soc1::Error;
     use et_soc1::transport::{DramInfo, PoppedResponse};
@@ -2829,8 +2857,20 @@ mod tests {
 
     /// A queue that records the operators, and checks the arguments of most of
     /// them with their builders.
-    #[derive(Default)]
-    struct Recorder(Vec<Issued>);
+    struct Recorder {
+        issued: Vec<Issued>,
+        /// Greatest number of tokens of a routed matrix-matrix product.
+        routed_tokens: u32,
+    }
+
+    impl Default for Recorder {
+        fn default() -> Self {
+            Self {
+                issued: Vec::new(),
+                routed_tokens: MATMUL_MAX_TOKENS,
+            }
+        }
+    }
 
     impl Recorder {
         fn push(
@@ -2839,7 +2879,7 @@ mod tests {
             addend: Option<u64>,
             output: u64,
         ) -> Result<()> {
-            self.0.push(Issued {
+            self.issued.push(Issued {
                 operator,
                 addend,
                 output,
@@ -2950,6 +2990,28 @@ mod tests {
         ) -> Result<()> {
             self.push(DecodeOperator::RoutedMatvec, buffers.addend, buffers.output)
         }
+        fn routed_matmul_tokens(&self, _: &MatrixArray, _: u32, _: RoutedCombination) -> u32 {
+            self.routed_tokens
+        }
+        fn routed_matmul(
+            &mut self,
+            weights: &MatrixArray,
+            slots: u32,
+            combination: RoutedCombination,
+            buffers: &RoutedMatmulBuffers,
+            tokens: u32,
+        ) -> Result<()> {
+            let workspace = DeviceRegion {
+                addr: 0x90_0000_0000,
+                size: 1 << 20,
+            };
+            routed_matmul_args(32, weights, slots, combination, buffers, workspace, tokens)?;
+            self.push(
+                DecodeOperator::RoutedMatmul,
+                buffers.addend.map(|vectors| vectors.address),
+                buffers.output.address,
+            )
+        }
         fn ngram_gate(
             &mut self,
             buffers: &NgramGateBuffers,
@@ -3052,7 +3114,7 @@ mod tests {
         }
         .issue_step(&mut recorder, POSITION, tokens, true)
         .unwrap();
-        (recorder.0, activations)
+        (recorder.issued, activations)
     }
 
     #[test]
@@ -3307,6 +3369,11 @@ mod tests {
                 outputs(&batch_layers, DecodeOperator::Matmul).len(),
                 outputs(&single_layers, DecodeOperator::MatvecF16).len()
             );
+            assert!(outputs(&batch_layers, DecodeOperator::RoutedMatvec).is_empty());
+            assert_eq!(
+                outputs(&batch_layers, DecodeOperator::RoutedMatmul).len(),
+                outputs(&single_layers, DecodeOperator::RoutedMatvec).len()
+            );
             for operator in [
                 DecodeOperator::RmsNorm,
                 DecodeOperator::RopeAppend,
@@ -3324,7 +3391,6 @@ mod tests {
             }
             for operator in [
                 DecodeOperator::Attention,
-                DecodeOperator::RoutedMatvec,
                 DecodeOperator::NgramGate,
                 DecodeOperator::NgramInject,
             ] {
@@ -3339,6 +3405,49 @@ mod tests {
                 mixed[..TOKENS],
                 [0, 1, 2].map(|token| activations.mixed.addr() + token * 896 * 4)
             );
+        }
+    }
+
+    /// A routed product is divided into batches of the tokens that the queue
+    /// admits, and a token alone is a matrix-vector product.
+    #[test]
+    fn a_routed_product_is_divided_as_its_workspace_requires() {
+        let weights = MatrixArray::new(DeviceMatrix::q4_k(0x100_0000), 2048, 512, 256);
+        let buffers = RoutedMatmulBuffers {
+            routing: 0x20_0000,
+            input: TokenVectors::packed(0x30_0000, 4096).unwrap(),
+            addend: Some(TokenVectors::packed(0x50_0000, 2048).unwrap()),
+            output: TokenVectors::packed(0x60_0000, 2048).unwrap(),
+        };
+        let (matmul, matvec) = (DecodeOperator::RoutedMatmul, DecodeOperator::RoutedMatvec);
+        for (routed_tokens, tokens, expected) in [
+            (4, 9, vec![(matmul, 0), (matmul, 4), (matvec, 8)]),
+            (128, 9, vec![(matmul, 0)]),
+            (128, 1, vec![(matvec, 0)]),
+            (0, 2, vec![(matvec, 0), (matvec, 1)]),
+        ] {
+            let mut recorder = Recorder {
+                routed_tokens,
+                ..Recorder::default()
+            };
+            issue_routed_product(
+                &mut recorder,
+                &weights,
+                8,
+                RoutedCombination::Sum,
+                buffers,
+                tokens,
+            )
+            .unwrap();
+            let expected: Vec<Issued> = expected
+                .into_iter()
+                .map(|(operator, token)| Issued {
+                    operator,
+                    addend: Some(0x50_0000 + token * 2048 * 4),
+                    output: 0x60_0000 + token * 2048 * 4,
+                })
+                .collect();
+            assert_eq!(recorder.issued, expected);
         }
     }
 
@@ -3410,7 +3519,7 @@ mod tests {
             issuer
                 .issue_delta_net(&mut recorder, &delta_net, &layer, position, tokens)
                 .unwrap();
-            let (first, others) = recorder.0.split_at(products.len());
+            let (first, others) = recorder.issued.split_at(products.len());
             let expected: Vec<_> = products
                 .iter()
                 .map(|&(operator, row)| (operator, ring + row * row_bytes))

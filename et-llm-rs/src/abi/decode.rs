@@ -193,6 +193,11 @@
 //! which is a row of the second operand of TensorFMA32; the first operand is
 //! the token vectors as they lie in memory.
 //!
+//! [`DECODE_OPERATOR_ROUTED_MATMUL`] applies the experts that the routing
+//! records of a batch select ([`RoutedMatmulArgs`]). The work is divided by
+//! expert rather than by token, so that the weights of an expert are read
+//! once for all the tokens that use it.
+//!
 //! # Coherence
 //!
 //! The ET-SoC-1 caches are not coherent. Every operator invalidates the
@@ -293,8 +298,11 @@ pub const DECODE_OPERATOR_BLOCK_SELECT: u32 = 26;
 /// Matrix-matrix product over a batch of tokens, in any of the weight
 /// formats of the matrix-vector products ([`MatmulArgs`]).
 pub const DECODE_OPERATOR_MATMUL: u32 = 27;
+/// Products of a batch of tokens with the matrices that the routing record of
+/// each token selects, grouped by matrix ([`RoutedMatmulArgs`]).
+pub const DECODE_OPERATOR_ROUTED_MATMUL: u32 = 28;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 28;
+pub const DECODE_OPERATORS: u32 = 29;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -614,12 +622,13 @@ pub const MATMUL_STRIP_COLUMNS: u32 = 64;
 
 /// First line, within the L2 scratchpad of each shire, of those used by a
 /// matrix-matrix product.
-pub const MATMUL_SCRATCHPAD_FIRST_LINE: u32 = 32768;
+pub const MATMUL_SCRATCHPAD_FIRST_LINE: u32 = 32512;
 
 /// Lines of the L2 scratchpad used by each Minion in a matrix-matrix
 /// product: [`MATMUL_STRIP_COLUMNS`] lines of converted weights,
-/// [`MATMUL_MAX_TOKENS`] lines of accumulators, and lines of constants.
-pub const MATMUL_SCRATCHPAD_LINES: u32 = 256;
+/// [`MATMUL_MAX_TOKENS`] lines of accumulators, lines of constants and, for
+/// routed experts, the indices of every record of a batch as u16.
+pub const MATMUL_SCRATCHPAD_LINES: u32 = 264;
 
 /// First scratchpad line of Minion `minion` of a shire in a matrix-matrix
 /// product, counted from the start of the scratchpad of that shire.
@@ -1212,6 +1221,114 @@ pub const fn routed_matvec_slots(
         0
     }
 }
+
+/// [`RoutedMatmulArgs::combination`]: the products of the slots of a token
+/// are concatenated in the order of its record.
+pub const ROUTED_MATMUL_CONCATENATE: u32 = 0;
+/// [`RoutedMatmulArgs::combination`]: the products of the slots of a token
+/// are summed.
+pub const ROUTED_MATMUL_SUM: u32 = 1;
+
+/// Greatest number of matrices in the array of a [`RoutedMatmulArgs`].
+pub const ROUTED_MATMUL_MAX_MATRICES: u32 = 1024;
+
+/// Arguments of [`DECODE_OPERATOR_ROUTED_MATMUL`]: for each token `t <
+/// tokens`, the product of [`RoutedMatvecArgs`] with the matrices that the
+/// first `slots` indices of routing record `t` select.
+///
+/// With `W_s` the matrix of slot `s` of token `t`, `R` and `C` the
+/// `matrix_rows` and `matrix_columns`, the output of token `t` is
+///
+/// - [`ROUTED_MATMUL_CONCATENATE`]: `W_s input_t` in elements `s R ..`, for
+///   an output of `slots R` elements and an input of `C`;
+/// - [`ROUTED_MATMUL_SUM`]: `sum_s W_s input_ts`, with `input_ts` the
+///   elements of `input_t` from `s C`, for an output of `R` elements and an
+///   input of `slots C`;
+///
+/// plus the addend of the token, if any.
+///
+/// # Distribution
+/// Every worker reads all the records and numbers the matrices that they
+/// name, `d`, in the order of their first appearance (token by token, slot by
+/// slot). Item `d G + g`, with `G = R / 16`, is row group `g` of matrix `d`
+/// for every token and slot that names it, and belongs to worker `(d G + g) %
+/// (32 n_shires)`. The arithmetic of an item is that of [`MatmulArgs`], its
+/// batch being those tokens.
+///
+/// Concatenated products are written to the output directly. Summed ones are
+/// written to the workspace, as the partial sums of split `s`
+/// ([`matmul_partial_offset`] with `slots` splits); after a barrier of the
+/// device, line `(g, t)` of the output is computed by worker `(g tokens + t)
+/// % (32 n_shires)`, which adds them in the order of the slots, then the
+/// addend. The result does not depend on the other tokens of the batch.
+///
+/// # Records
+/// The indices of the first `slots` slots of a record must be distinct, as
+/// those of [`RouteArgs`] are, and less than `matrices`; otherwise the launch
+/// fails.
+///
+/// # Scratchpad and aliasing
+/// As for [`MatmulArgs`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedMatmulArgs {
+    /// [`DECODE_OPERATOR_ROUTED_MATMUL`].
+    pub operator: u32,
+    /// Participating shires; at most [`BARRIER_MAX_SHIRES`] for a sum.
+    pub n_shires: u32,
+    /// Device address of the first matrix of the array.
+    pub weights: u64,
+    /// Device address of the input vectors.
+    pub input: u64,
+    /// Device address of the vectors added to the products, of the length of
+    /// an output vector; zero for none.
+    pub addend: u64,
+    /// Device address of the output vectors.
+    pub output: u64,
+    /// Device address of the workspace of a sum, [`matmul_workspace_bytes`]
+    /// bytes for `matrix_rows` rows and `slots` splits; zero, and ignored,
+    /// for concatenated products.
+    pub workspace: u64,
+    /// Device address of the routing records, [`ROUTING_BYTES`] bytes for
+    /// each token in turn.
+    pub routing: u64,
+    /// Bytes between consecutive matrices of the array; a multiple of 64.
+    pub matrix_stride: u64,
+    /// Rows of each matrix; a nonzero multiple of [`DECODE_BLOCK`].
+    pub matrix_rows: u32,
+    /// Columns of each matrix; a nonzero multiple of the granularity of the
+    /// format.
+    pub matrix_columns: u32,
+    /// Matrices of the array, at most [`ROUTED_MATMUL_MAX_MATRICES`].
+    pub matrices: u32,
+    /// Matrices selected for each token, from 1 to [`ROUTING_SLOTS`].
+    pub slots: u32,
+    /// Tokens of the batch, from 1 to [`MATMUL_MAX_TOKENS`].
+    pub tokens: u32,
+    /// Operator code of the matrix-vector product whose weight layout the
+    /// matrices have.
+    pub weight_operator: u32,
+    /// [`ROUTED_MATMUL_CONCATENATE`] or [`ROUTED_MATMUL_SUM`].
+    pub combination: u32,
+    /// Bytes from one input vector to the next, as
+    /// [`MatmulArgs::input_stride`].
+    pub input_stride: u32,
+    /// Bytes from one addend vector to the next, as
+    /// [`MatmulArgs::addend_stride`].
+    pub addend_stride: u32,
+    /// Bytes from one output vector to the next, as
+    /// [`MatmulArgs::output_stride`].
+    pub output_stride: u32,
+    /// Lead of the L2 prefetch of the weights, in bytes, as
+    /// [`MatvecArgs::prefetch_lead_bytes`]; zero for none.
+    pub prefetch_lead_bytes: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+// SAFETY: repr(C), two u32, seven u64 and twelve u32 fields, no padding.
+unsafe impl DeviceArgs for RoutedMatmulArgs {}
+const _: () = assert!(core::mem::size_of::<RoutedMatmulArgs>() == 112);
 
 /// Arguments of [`DECODE_OPERATOR_SCALED_SWIGLU`]: for each of `vectors`
 /// vectors `v`,
@@ -2339,6 +2456,7 @@ const _: () = assert!(core::mem::size_of::<IndexAppendArgs>() <= PROGRAM_PHASE_B
 const _: () = assert!(core::mem::size_of::<BlockScoresArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<MatmulArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<RoutedMatmulArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -2378,6 +2496,7 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_BLOCK_SCORES
             | DECODE_OPERATOR_BLOCK_SELECT
             | DECODE_OPERATOR_MATMUL
+            | DECODE_OPERATOR_ROUTED_MATMUL
     )
 }
 
@@ -3111,7 +3230,7 @@ mod tests {
             allowed,
             [
                 0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26, 27
+                25, 26, 27, 28
             ]
         );
         assert_eq!(
