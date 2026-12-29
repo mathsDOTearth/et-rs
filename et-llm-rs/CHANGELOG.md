@@ -89,11 +89,12 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   bit. `DecodeLauncher::set_joined_products` disables the joining. In the
   per-phase cycle record the last product of a group accounts for the time to
   its barrier. The group `joined` of the `decode` example compares the products
-  with and without the barrier. On aifoundry3 (32 shires) the joined products
-  of one matrix take 0.81 of the cycles of the separate ones for the projections
-  of a Gated DeltaNet layer of Qwen 4, 0.85 for those of its attention and
-  indexer, and 0.78 for the router and the shared expert; the routed products
-  are to be measured.
+  with and without the barrier. On aifoundry3 (32 shires), with the weights
+  evicted before each run, the joined products take 0.92 of the cycles of the
+  separate ones for the projections of a Gated DeltaNet layer of Qwen 4, 0.94
+  for those of its attention and indexer, 0.82 for the router and the shared
+  expert, and 0.92 for the down projections of the shared and the routed
+  experts.
 - Decoders over a range of the layers of a model, for a model divided between
   cards. A `DecoderWeights` whose `output` is `None` is a range that others
   follow: its steps leave the residual after its last layer in

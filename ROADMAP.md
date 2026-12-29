@@ -360,13 +360,29 @@ Complete; published 2026-12-28.
       (prompt of 529 tokens) the QKV product and the write gate take 10.7 M
       cycles in place of 10.9 to 11.3 M in earlier runs, and the router with the
       shared expert 2.1 M in place of 2.6 M: a saving of about 1 M (2 %), half
-      of the estimate.
-- [ ] Joined products of routed experts (2026-12-28): the down projections of
+      of the estimate. The three isolated figures above were taken with the
+      weights evicted once per case, and thus partly cached. With an eviction
+      before each run, as for the weights of a token, they are 333 k in place
+      of 363 k, 278 k in place of 297 k and 91 k in place of 111 k
+      (2026-12-29).
+- [x] Joined products of routed experts (2026-12-28): the down projections of
       the routed experts add the output of that of the shared expert, and are
       joined to it by a flag for each output line. All of these products occupy
       every worker, so that only the barrier and the wait for the slowest
-      worker are saved. Verified in the emulator on one shire and on two; to be
-      measured on hardware (`joined`, `down` cases).
+      worker are saved. Verified in the emulator on one shire and on two, and
+      on aifoundry3 (2026-12-29, b0bb8f4, weights evicted before each run):
+      the down projections take 120 k cycles joined and 131 k separate, and
+      with a residual and an output of their own 124 k and 132 k; routed and shared gate and up
+      projections 179 k in place of 187 k. In the profile of a generated token
+      of Qwen 4 (prompt of 7 tokens, 127 steps) the down projections take
+      4.24 M cycles in place of 4.74 M. The whole token does not gain: all
+      phases take 54.76 M, after 54.58 M in the earlier run, and the rate
+      remains 13.2 tokens/s. The routed gate and up projections, which follow
+      the routing and are not joined, took 6.47 M in this run and 6.07 M in
+      the earlier one. The isolated product is unchanged (147 k cycles), so
+      that a variation between runs is probable but not established. The
+      logits agree with the host reference (16 of 16 choices, largest
+      difference 0.0008).
 - [ ] Division of the attention of one token: on aifoundry3 (`divisions`)
       the automatic choice is within 5 % of the best of those measured, except
       for 16 heads of 256 over 500 positions (130 k cycles with chunks of two
