@@ -5,7 +5,7 @@
 //! x31. The items in this module compute those values and contain no inline
 //! assembly, so the module compiles on every target and its unit tests run
 //! under a host `cargo test`. The issuing wrappers in [`cache`](crate::cache)
-//! (RISC-V only) call these functions and re-export [`CacheDest`](crate::cache_encoding::CacheDest).
+//! (RISC-V only) call these functions and re-export [`CacheDest`].
 
 /// Bytes per L1 cache line; the stride of one hardware iteration.
 pub const CACHE_OP_LINE_BYTES: usize = 64;

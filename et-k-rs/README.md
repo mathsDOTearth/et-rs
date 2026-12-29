@@ -69,13 +69,14 @@ typed, inline-asm wrappers for each instruction:
 | `tensor_load_l2` | `0x85F` | Async copy from DRAM into the shire's L2 scratchpad lines (bypasses L1 and the L2 cache). |
 | `tensor_fma32` | `0x801` | Async FMA32: C += A * B (or C = A * B when `mul_only`). |
 | `tensor_fma16a32` | `0x801` | Async fp16 multiply with fp32 accumulation. |
-| `tensor_ima8a32` | `0x801` | Async int8 multiply with int32 accumulation. |
+| `tensor_ima8a32` | `0x801` | Async int8 multiply with int32 accumulation in TenC. |
 | `tensor_store` | `0x87F` | Async store from FP register file to DRAM. |
 | `tensor_store_from_scp` | `0x87F` | Async store from L1 scratchpad lines to DRAM (bit 48 set). |
 | `tensor_send` / `tensor_recv` | `0x800` | Hart-to-hart FP register exchange, with an optional combining function (`ReduceFunct`) on receipt. |
 | `tensor_wait` | `0x830` | Stall hart until the given `TensorEvent` fires. |
 | `tensor_error` | `0x808` | Read latched co-processor error flags (`#[must_use]`). |
 | `check_tensor_error` | `0x808` | Returns `Ok(())` or `Err(TensorError)` (typed wrapper). |
+| `clear_tensor_error` | `0x808` | Clear the error flags, which otherwise accrue. |
 | `set_tensor_mask` | `0x805` | Write per-row FMA enable bits. |
 
 `fma32_xs` constructs the `xs` bit field for `tensor_fma32`, encoding BCOLS,
@@ -97,10 +98,13 @@ same asm block.
 
 ```rust,ignore
 use et_kernel::tensor::{
-    TensorEvent, check_tensor_error, fma32_xs,
+    TensorEvent, check_tensor_error, clear_tensor_error, fma32_xs,
     tensor_fma32, tensor_load, tensor_load_b, tensor_store, tensor_wait,
 };
 use et_kernel::fence;
+
+// Errors accrue until cleared, so discard those of earlier operations.
+clear_tensor_error();
 
 // Load A tile into L1 scratchpad (lines 0..arows); ID=false -> Load0.
 unsafe { tensor_load(a_addr, 0, arows, /*id=*/false, lda); }

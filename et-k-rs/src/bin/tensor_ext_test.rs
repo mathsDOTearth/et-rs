@@ -1,6 +1,6 @@
 //! Tensor extension instruction test kernel.
 //!
-//! Each primary Minion hart runs five subtests in sequence:
+//! Each primary Minion hart runs six subtests in sequence:
 //!
 //! 1. **TensorFMA16A32** (CSR 0x801, bits 3:1 = 001): fp16 GEMM.
 //!    A = `[2.0_f16, 3.0_f16]`, B interleaved: `[1.0, 1.0, ...]`.
@@ -34,6 +34,12 @@
 //!    below each row with a different value, so a load that ignores address
 //!    bit 5 gives a wrong result.
 //!
+//! 6. **tensor_error** (CSR 0x808): subtests 1 to 5 must leave the register
+//!    clear. A TensorIMA8A32 that names the TenB register file without a paired
+//!    TensorLoadB is then issued, which must set bit 6 alone, and
+//!    `clear_tensor_error` must clear it. A deviation fails the launch with one
+//!    of the codes `ERROR_FROM_SUBTESTS` to `ERROR_NOT_CLEARED`.
+//!
 //! Subtests 1 to 3 use the smallest non-trivial GEMM tile: AROWS=0 (1 row),
 //! ACOLS=0 (1 K-group), BCOLS=0 (4 output columns).
 //!
@@ -61,9 +67,9 @@ use et_kernel::{
     cache::cache_writeback,
     fence, hart_id, kernel_entry, scp_shire_base, shire_id,
     tensor::{
-        TensorEvent, fma16a32_xs, ima8a32_xs, tensor_fma16a32, tensor_ima8a32, tensor_load,
-        tensor_load_b, tensor_load_interleave16, tensor_load_l2, tensor_store,
-        tensor_store_from_scp, tensor_wait,
+        TensorEvent, clear_tensor_error, fma16a32_xs, ima8a32_xs, tensor_error, tensor_fma16a32,
+        tensor_ima8a32, tensor_load, tensor_load_b, tensor_load_interleave16, tensor_load_l2,
+        tensor_store, tensor_store_from_scp, tensor_wait,
     },
 };
 
@@ -85,6 +91,13 @@ const L2_TEST_FIRST_LINE: u32 = L2_SCP_LINES - MINIONS_PER_SHIRE * TENSOR_EXT_TE
 const L2_OUT_OFFSET: usize = 3 * CACHE_LINE;
 /// Byte offset in the output cell of the TensorLoadInterleave16 result.
 const INTERLEAVE16_OUT_OFFSET: usize = L2_OUT_OFFSET + TENSOR_EXT_TEST_L2_ROWS * CACHE_LINE;
+
+/// Launch status: subtests 1 to 5 recorded a tensor error.
+const ERROR_FROM_SUBTESTS: i64 = -1;
+/// Launch status: the unpaired TensorIMA8A32 did not set bit 6 alone.
+const ERROR_NOT_RECORDED: i64 = -2;
+/// Launch status: the recorded error remained after `clear_tensor_error`.
+const ERROR_NOT_CLEARED: i64 = -3;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
@@ -117,8 +130,35 @@ pub extern "C" fn entry_point(args_ptr: usize) -> i64 {
     // SAFETY: all args pointers are 64-byte aligned device memory (b_fp16_rows
     // 32-byte aligned); out_base is within the allocated output buffer,
     // 64-byte aligned.
+    clear_tensor_error();
     unsafe { run_tests(args, out_base, &placement) };
+    if tensor_error() != 0 {
+        return ERROR_FROM_SUBTESTS;
+    }
+    test_error_register()
+}
 
+/// Subtest 6: records an error, reads it and clears it. Returns 0 or the
+/// launch status of the first deviation.
+fn test_error_register() -> i64 {
+    /// Illegal pairing of TensorLoadB and a tensor multiplication.
+    const UNPAIRED: u64 = 1 << 6;
+
+    // SAFETY: the operation is not performed for want of a TensorLoadB, and
+    // none is outstanding: each earlier one was consumed by its multiplication.
+    unsafe {
+        tensor_ima8a32(ima8a32_xs(
+            0, 0, 0, 0, true, 0, 0, false, false, false, true, false,
+        ));
+    }
+    tensor_wait(TensorEvent::Fma);
+    if tensor_error() != UNPAIRED {
+        return ERROR_NOT_RECORDED;
+    }
+    clear_tensor_error();
+    if tensor_error() != 0 {
+        return ERROR_NOT_CLEARED;
+    }
     0
 }
 
@@ -134,7 +174,7 @@ struct Placement {
     total_minions: u32,
 }
 
-/// Execute all five tensor extension subtests for one Minion.
+/// Execute the first five tensor extension subtests for one Minion.
 ///
 /// L1 scratchpad layout used:
 /// - Line 0:  A fp16 data (from subtest 1; reused by subtest 3).

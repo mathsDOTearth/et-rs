@@ -2,7 +2,7 @@
 //!
 //! Uploads hand-crafted input matrices in the exact hardware data formats
 //! documented in PRM Chapter 9, launches the `tensor-ext-test` kernel on all
-//! available shires, and verifies five subtests across all Minions:
+//! available shires, and verifies six subtests across all Minions:
 //!
 //! 1. **TensorFMA16A32** (fp16 GEMM): expects C = `[5.0, 0.0, 0.0, 0.0]` f32.
 //! 2. **TensorIMA8A32** (int8 GEMM): expects C = `[4, 0, 0, 0]` i32.
@@ -13,6 +13,9 @@
 //! 5. **TensorLoadInterleave16** (plain fp16 B, 32-byte-aligned rows, into
 //!    the L1 scratchpad) feeding TensorFMA16A32 with BCOLS = 3: expects
 //!    `C[j] = 2.0 * B[0][j] + 3.0 * B[1][j]` for all 16 columns.
+//! 6. **tensor_error**: the first five record no error, an unpaired
+//!    TensorIMA8A32 records one, and `clear_tensor_error` removes it. The
+//!    kernel verifies this itself, and a deviation fails the launch.
 //!
 //! # Input encoding
 //!
@@ -50,6 +53,7 @@
 //! cargo build --target riscv64imac-unknown-none-elf --release --bin tensor-ext-test
 //! cargo run --example tensor_ext_test -- <path/to/tensor-ext-test>
 //! ```
+//! With `--features emu` the test runs on the software emulator.
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,7 +113,7 @@ fn run() -> et_soc1::Result<()> {
     });
     let elf = std::fs::read(&kernel_path).map_err(|e| et_soc1::Error::io("read kernel ELF", e))?;
 
-    let device = Device::open(0)?;
+    let device = open_device()?;
     let topo = device.topology()?;
     // Cells are indexed by physical shire, so the array spans every shire up to
     // the highest present one; cells of absent shires must stay untouched.
@@ -351,8 +355,8 @@ fn run() -> et_soc1::Result<()> {
 
     if fails == 0 {
         println!(
-            "tensor_ext_test PASSED ({checked} Minions x 5 subtests: \
-             FMA16A32, IMA8A32, StoreFromScp, LoadL2Scp, LoadInterleave16)"
+            "tensor_ext_test PASSED ({checked} Minions x 6 subtests: \
+             FMA16A32, IMA8A32, StoreFromScp, LoadL2Scp, LoadInterleave16, tensor_error)"
         );
         Ok(())
     } else {
@@ -360,4 +364,20 @@ fn run() -> et_soc1::Result<()> {
             "{fails} failure(s) in tensor_ext_test across {checked} Minions"
         )))
     }
+}
+
+#[cfg(feature = "emu")]
+fn open_device() -> et_soc1::Result<Device<et_soc1::FfiTransport>> {
+    let sdk_prefix = std::env::var("ET_SDK_PREFIX").unwrap_or_else(|_| "/opt/et".to_string());
+    let run_dir = std::env::current_dir()
+        .map_err(|e| et_soc1::Error::io("current_dir", e))?
+        .join("sysemu-run");
+    std::fs::create_dir_all(&run_dir).map_err(|e| et_soc1::Error::io("create run dir", e))?;
+    eprintln!("Booting software emulator (this can take a while)...");
+    Device::open_emulator(&sdk_prefix, &run_dir)
+}
+
+#[cfg(not(feature = "emu"))]
+fn open_device() -> et_soc1::Result<Device> {
+    Device::open(0)
 }

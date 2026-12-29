@@ -11,8 +11,8 @@ their file formats and the order of work are in the
 [roadmap of et-llama-rs](https://github.com/mathsDOTearth/et-llama-rs/blob/main/ROADMAP.md);
 its milestones are cited below. Most of the kernel work falls to the et-llm
 crates. The SDK needs no new feature for it: the uploads of 20.2 GB that
-milestone 6 requires complete with 0.7.0. The corrections of 0.7.1 remain
-desirable.
+milestone 6 requires complete with 0.7.0. The corrections of 0.7.1 are written
+and await a run on hardware.
 
 ## Dependencies between the crates
 
@@ -25,34 +25,39 @@ desirable.
 
 ## SDK 0.7.1: corrections
 
-Found by a review of the source on 2026-12-23. None has been observed on
-hardware, and all concern errors, timeouts or early termination.
+Found by a review of the source on 2026-12-23. None had been observed on
+hardware, and all concern errors, timeouts or early termination. Corrected on
+2026-12-29, with a test of each against the in-memory transport; the examples
+and the kernels of et-llm pass on the emulator. The run on hardware remains.
 
 `et-rs`:
 
-- [ ] Completions left in the queue by an earlier process can be accepted as
-      those of the present one, since command tags start from 0 in both.
-- [ ] `Device::reset_device` fails after a DMA timeout: the buffer retained
-      for safety keeps the device node open, and the driver then refuses the
-      reset.
-- [ ] Host memory can be released while a DMA may still access it: when a
-      `Device` is dropped soon after `launch_async`, and when a timeout of
-      `Duration::MAX` panics after the command has been submitted.
-- [ ] A `PinnedBuffer` can be dropped after its `Device`, since the type has
-      no `Drop` implementation for the compiler to check. On the emulator
-      this is a use after free.
-- [ ] `Device::reset_to` allows a later launch to overwrite the arguments of
-      a pending one; kernels with mixed link addresses can overwrite a live
-      allocation; an argument payload that exceeds the size limit leaves its
-      slot unusable.
+- [x] Completions left in the queue by an earlier process are discarded at
+      opening, and command tags start from an arbitrary value. A command of an
+      earlier process that is still running can complete later, and is then
+      told apart by its tag, which is improbable rather than impossible to
+      coincide. The vendor runtime sends an abort on every queue when it
+      connects, which excludes it; that would also end the work of another
+      process, and has not been adopted.
+- [x] `Device::reset_device` after a DMA timeout: all commands are aborted and
+      every buffer is unmapped before the node is closed.
+- [x] Host memory is not released while a DMA may still access it, and a
+      timeout of `Duration::MAX` is no limit.
+- [x] A `PinnedBuffer` cannot outlive its `Device`.
+- [x] `Device::reset_to` spares the arguments of a pending launch; a kernel
+      cannot overwrite an allocation made between two kernels; an oversized
+      argument payload reserves nothing.
+- [ ] Verification on aifoundry3: `hello`, `reset_test`, `tensor_ext_test` and
+      `reset_device`. The reset after a DMA timeout itself cannot be provoked
+      at will, and is covered by the in-memory test alone.
 
-`et-k-rs`, documentation and contracts; the published kernels are unaffected:
+`et-k-rs`:
 
-- [ ] TensorIMA8A32 accumulates in TenC rather than in the FP registers.
-- [ ] The description of `b_in_mem`, and the wait that `tensor_store`
+- [x] TensorIMA8A32 accumulates in TenC rather than in the FP registers.
+- [x] The description of `b_in_mem`, and the wait that `tensor_store`
       requires before floating-point code.
-- [ ] `tensor_error` is never cleared, so that an earlier error can be
-      attributed to a later operation.
+- [x] `clear_tensor_error`, since `tensor_error` is never cleared by the
+      hardware; verified on the emulator by `tensor_ext_test`.
 
 The unreleased `launch_cost` example and the corrected `LaunchTiming`
 documentation are included in this release.
@@ -341,8 +346,18 @@ Complete; published 2026-12-28.
       kernel therefore keeps the factors of the latest updates, applies them to
       the outputs, and adds them to the matrices once the tokens are certain.
       This also gives one pass over the matrices per token in place of two.
-      Verified in the emulator on one shire and on two (`deferred`); to be
-      measured on hardware.
+      Verified in the emulator on one shire and on two (`deferred`), and on
+      aifoundry3 (2026-12-28), where the text of Qwen 4 does not depend on the
+      number of proposals; the roadmap of et-llama has the rates. A step of
+      two tokens takes 1.4 to 1.5 times the cycles of one token. Two
+      reductions are written and await measurement (2026-12-29): the proposals
+      may be limited to the first tokens of the vocabulary, for which the
+      layer reads a part of the output matrix (`Decoder::with_prediction`);
+      and the products of a matrix that few tokens of a batch name may be
+      those of the matrix-vector product, without the conversion of the
+      weights for the tensor operations
+      (`DecodeLauncher::set_routed_direct_tokens`, initially off; the `routed`
+      cases of the `decode` example time it for two to four tokens).
 - [x] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
       reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
       phases take 53 to 58 M. Part of the difference is due to products of

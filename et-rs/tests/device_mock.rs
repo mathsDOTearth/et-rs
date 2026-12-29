@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 
 use et_abi::ReduceArgs;
@@ -34,6 +35,10 @@ struct MockTransport {
     /// `release_held` is called, modelling a completion that arrives late.
     hold_launches: Cell<bool>,
     held: RefCell<VecDeque<PoppedResponse>>,
+    /// As `hold_launches`, for the DMA list commands.
+    hold_dma: Cell<bool>,
+    /// Number of host buffers allocated and not yet released.
+    live_buffers: Rc<Cell<usize>>,
     /// Sizes of the DMA staging buffers allocated, in order.
     staging_allocations: RefCell<Vec<usize>>,
     /// When set, the next DMA list command answers with this failing status;
@@ -52,6 +57,8 @@ impl MockTransport {
             launch_fail: RefCell::new(None),
             hold_launches: Cell::new(false),
             held: RefCell::new(VecDeque::new()),
+            hold_dma: Cell::new(false),
+            live_buffers: Rc::new(Cell::new(0)),
             staging_allocations: RefCell::new(Vec::new()),
             dma_fail_next: Cell::new(None),
         }
@@ -160,9 +167,11 @@ impl Transport for MockTransport {
 
     fn push_sq(&self, sq_index: u16, cmd: &[u8], flags: u8) -> Result<bool> {
         let rsp = self.response_for(cmd);
-        let is_launch =
-            ResponseHeader::parse(cmd).unwrap().msg_id == proto::msg_id::KERNEL_LAUNCH_CMD;
-        if is_launch && self.hold_launches.get() {
+        let msg_id = ResponseHeader::parse(cmd).unwrap().msg_id;
+        let is_launch = msg_id == proto::msg_id::KERNEL_LAUNCH_CMD;
+        let is_dma =
+            msg_id == proto::msg_id::DMA_WRITELIST_CMD || msg_id == proto::msg_id::DMA_READLIST_CMD;
+        if (is_launch && self.hold_launches.get()) || (is_dma && self.hold_dma.get()) {
             self.held.borrow_mut().push_back(rsp);
         } else {
             self.responses.borrow_mut().push_back(rsp);
@@ -187,7 +196,38 @@ impl Transport for MockTransport {
 
     fn dma_host_buffer(&self, size: usize) -> Result<Box<dyn DmaHostBuffer>> {
         self.staging_allocations.borrow_mut().push(size);
-        Ok(Box::new(VecDmaBuffer::new(size)))
+        self.live_buffers.set(self.live_buffers.get() + 1);
+        Ok(Box::new(CountedDmaBuffer {
+            buffer: VecDmaBuffer::new(size),
+            live_buffers: Rc::clone(&self.live_buffers),
+        }))
+    }
+}
+
+/// A host buffer that reports its release to the transport that created it.
+struct CountedDmaBuffer {
+    buffer: VecDmaBuffer,
+    live_buffers: Rc<Cell<usize>>,
+}
+
+impl Drop for CountedDmaBuffer {
+    fn drop(&mut self) {
+        self.live_buffers.set(self.live_buffers.get() - 1);
+    }
+}
+
+impl DmaHostBuffer for CountedDmaBuffer {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buffer.as_mut_slice()
+    }
+    fn as_slice(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+    fn virt_addr(&self) -> u64 {
+        self.buffer.virt_addr()
+    }
+    fn phys_addr(&self) -> u64 {
+        self.buffer.phys_addr()
     }
 }
 
@@ -1135,7 +1175,7 @@ fn staging_buffer_is_reused_and_grown_by_powers_of_two() {
 }
 
 #[test]
-fn failure_within_a_multi_command_chunk_leaks_the_staging_buffer() {
+fn failure_within_a_multi_command_chunk_sets_the_staging_buffer_aside() {
     // One node per command and 64-byte nodes: a 128-byte chunk needs two
     // commands, both awaited by a single `await_dma` call.
     let base = 0x80_0000_0000u64;
@@ -1376,4 +1416,186 @@ fn pinned_transfer_issues_no_staging_and_rejects_foreign_buffers() {
     let err = other.memcpy_h2d_pinned(&mut pinned, base).unwrap_err();
     assert!(matches!(err, Error::Limit(ref msg) if msg.contains("different device")));
     assert!(other.transport().pushed.borrow().is_empty());
+}
+
+const BASE: u64 = 0x80_0000_0000;
+
+fn mock_device() -> Device<MockTransport> {
+    Device::with_transport(MockTransport::new(dram(BASE, 1 << 24, 0x10000, 4, 4096))).unwrap()
+}
+
+#[test]
+fn completions_of_an_earlier_process_are_discarded_at_open() {
+    let transport = MockTransport::new(dram(BASE, 1 << 20, 0x10000, 4, 4096));
+    for tag in 0..100u16 {
+        // Each reports a failure, which a command with that tag would surface.
+        let mut bytes = vec![0u8; 40];
+        bytes[0..2].copy_from_slice(&40u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&tag.to_le_bytes());
+        bytes[proto::RSP_STATUS_OFFSET] = 1;
+        transport
+            .responses
+            .borrow_mut()
+            .push_back(PoppedResponse { bytes, cq_index: 0 });
+    }
+    let d = Device::with_transport(transport).unwrap();
+    assert!(d.transport().responses.borrow().is_empty());
+    d.memcpy_h2d(&[1u8; 64], BASE).unwrap();
+}
+
+#[test]
+fn tags_of_successive_devices_begin_at_different_values() {
+    let first_tags: std::collections::HashSet<u16> = (0..16)
+        .map(|_| {
+            let d = mock_device();
+            d.memcpy_h2d(&[0u8; 64], BASE).unwrap();
+            let pushed = d.transport().pushed.borrow();
+            ResponseHeader::parse(&pushed[0].1).unwrap().tag_id
+        })
+        .collect();
+    // Sixteen equal draws from 65536 values do not occur by chance.
+    assert!(first_tags.len() > 1);
+}
+
+#[test]
+fn unbounded_timeouts_are_accepted() {
+    let d = mock_device();
+    let options = DmaOptions::default().with_timeout(Duration::MAX);
+    d.memcpy_h2d_opts(&[0u8; 64], BASE, &options).unwrap();
+    let launch = LaunchOptions::new(1).with_timeout(Duration::MAX);
+    d.launch(&kernel_at(BASE), &launch).unwrap();
+}
+
+/// A device on which a transfer of 64 bytes has timed out in flight.
+fn device_with_dma_in_flight() -> Device<MockTransport> {
+    let d = mock_device();
+    d.transport().hold_dma.set(true);
+    let options = DmaOptions::default().with_timeout(Duration::from_millis(5));
+    let result = d.memcpy_h2d_opts(&[0u8; 64], BASE, &options);
+    assert!(matches!(result, Err(Error::Timeout { .. })));
+    d.transport().hold_dma.set(false);
+    d
+}
+
+#[test]
+fn buffer_of_a_timed_out_transfer_is_released_on_completion() {
+    let d = device_with_dma_in_flight();
+    assert_eq!(d.transport().live_buffers.get(), 1);
+    // A further transfer uses a new buffer whilst the first is retained.
+    d.memcpy_h2d(&[0u8; 64], BASE).unwrap();
+    assert_eq!(d.transport().live_buffers.get(), 2);
+    d.transport().release_held();
+    d.memcpy_h2d(&[0u8; 64], BASE).unwrap();
+    assert_eq!(d.transport().live_buffers.get(), 1);
+}
+
+#[test]
+fn drop_releases_a_buffer_whose_completion_has_arrived() {
+    let d = device_with_dma_in_flight();
+    let live_buffers = Rc::clone(&d.transport().live_buffers);
+    d.transport().release_held();
+    drop(d);
+    assert_eq!(live_buffers.get(), 0);
+}
+
+#[test]
+fn drop_never_releases_a_buffer_still_in_flight() {
+    let d = device_with_dma_in_flight();
+    d.memcpy_h2d(&[0u8; 64], BASE).unwrap();
+    let live_buffers = Rc::clone(&d.transport().live_buffers);
+    drop(d);
+    // Only the idle buffer of the second transfer is returned.
+    assert_eq!(live_buffers.get(), 1);
+}
+
+#[test]
+fn drop_retains_arguments_whose_dma_is_in_flight() {
+    for is_dma_held in [false, true] {
+        let d = mock_device();
+        d.transport().hold_launches.set(true);
+        d.transport().hold_dma.set(is_dma_held);
+        let options = LaunchOptions::new(1).with_args(vec![1u8; 64]);
+        let pending = d.launch_async(&kernel_at(BASE), &options).unwrap();
+        drop(pending);
+        let live_buffers = Rc::clone(&d.transport().live_buffers);
+        assert_eq!(live_buffers.get(), 1);
+        drop(d);
+        assert_eq!(live_buffers.get(), usize::from(is_dma_held));
+    }
+}
+
+#[test]
+fn reset_to_spares_arguments_of_a_launch_in_flight() {
+    let d = mock_device();
+    let kernel = kernel_at(BASE);
+    let start = d.dram_available();
+    let mark = d.alloc_mark();
+    let options = LaunchOptions::new(1).with_args(vec![1u8; 64]);
+    d.transport().hold_launches.set(true);
+    let pending = d.launch_async(&kernel, &options).unwrap();
+    d.alloc(4096).unwrap();
+    d.reset_to(mark);
+
+    let pointer = launch_args_pointer(&pushed_of(&d, proto::msg_id::KERNEL_LAUNCH_CMD)[0]);
+    let region = d.alloc(64).unwrap();
+    assert!(region.addr >= pointer + 64);
+
+    d.transport().release_held();
+    d.wait_launch(pending).unwrap();
+    d.reset_to(mark);
+    assert_eq!(d.dram_available(), start);
+}
+
+#[test]
+fn reset_to_ignores_a_mark_ahead_of_the_allocator() {
+    let d = mock_device();
+    let start = d.alloc_mark();
+    d.alloc(4096).unwrap();
+    let later = d.alloc_mark();
+    d.reset_to(start);
+    let available = d.dram_available();
+    d.reset_to(later);
+    assert_eq!(d.dram_available(), available);
+}
+
+#[test]
+fn load_kernel_rejects_allocations_between_kernels() {
+    let d = mock_device();
+    let image = |address: u64| elf_with_segment(address, address, &[1u8; 64]);
+    d.load_kernel(&image(BASE)).unwrap();
+    let buffer = d.alloc(4096).unwrap();
+    let second = buffer.addr + 4096;
+    d.load_kernel(&image(second)).unwrap();
+
+    // The buffer lies below the end of the kernels, yet remains allocated.
+    assert!(matches!(
+        d.load_kernel(&image(buffer.addr)),
+        Err(Error::Limit(_))
+    ));
+    // Both kernels may be replaced.
+    d.load_kernel(&image(BASE)).unwrap();
+    d.load_kernel(&image(second)).unwrap();
+}
+
+#[test]
+fn load_kernel_accepts_the_span_reclaimed_below_a_kernel() {
+    let d = mock_device();
+    let image = |address: u64| elf_with_segment(address, address, &[1u8; 64]);
+    let mark = d.alloc_mark();
+    let buffer = d.alloc(4096).unwrap();
+    d.load_kernel(&image(buffer.addr + 4096)).unwrap();
+    assert!(d.load_kernel(&image(buffer.addr)).is_err());
+    d.reset_to(mark);
+    d.load_kernel(&image(buffer.addr)).unwrap();
+}
+
+#[test]
+fn oversized_arguments_reserve_no_dram() {
+    let d = mock_device();
+    let available = d.dram_available();
+    let options = LaunchOptions::new(1).with_args(vec![0u8; 4 * 0x10000 + 1]);
+    let result = d.launch(&kernel_at(BASE), &options);
+    assert!(matches!(result, Err(Error::Limit(_))));
+    assert_eq!(d.dram_available(), available);
+    assert!(d.transport().pushed.borrow().is_empty());
 }

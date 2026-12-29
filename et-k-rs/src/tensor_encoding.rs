@@ -367,8 +367,14 @@ pub fn fma16a32_xs(
 /// Computes `C[i][j] += A[i][k] * B[k][j]` (or `C = A*B` when `mul_only = true`),
 /// where A and B hold 8-bit integer elements and C accumulates as 32-bit signed
 /// integers. The A matrix is `(AROWS+1) x (ACOLS+1)*4` int8 elements; the B
-/// matrix is `(ACOLS+1)*4 x (BCOLS+1)*16` int8 elements (interleaved 4 columns
-/// at a time); the output is `(AROWS+1) x (BCOLS+1)*4` int32 values.
+/// matrix is `(ACOLS+1)*4 x (BCOLS+1)*4` int8 elements, stored as `ACOLS+1`
+/// lines of `(BCOLS+1)*16` bytes in which the 4 elements of a column from
+/// consecutive rows are adjacent; the output is `(AROWS+1) x (BCOLS+1)*4` int32
+/// values.
+///
+/// The accumulator is the TenC register file, whatever the destination: with
+/// `mul_only = false` the initial value of C is read from TenC, and
+/// intermediate results overwrite TenC.
 ///
 /// # Parameters
 /// - `bcols`:      B column groups minus one (BCOLS, 0..=3; output columns = 4*(bcols+1)).
@@ -379,13 +385,16 @@ pub fn fma16a32_xs(
 ///   scratchpad occupies `(acols+1)*4` bytes.
 /// - `aoffset`:    Byte offset within each scratchpad line for A data, in 4-byte units
 ///   (AOFFSET, 0..=15).
-/// - `b_in_mem`:   `true` if B is transferred via the memory DMA path; `false` for L1
-///   scratchpad. (TENB = 1 means memory for IMA8A32, unlike FMA where TENB=1 is TenB
-///   register file.)
+/// - `b_in_mem`:   `true` if B is in the TenB register file, streamed from memory by a
+///   TensorLoadB issued with `rows = acols`; `false` for L1 scratchpad. The field is
+///   TENB, with the same meaning as in the FMA variants: the PRM table names its value 1
+///   "memory", and the text the TenB register file. Without the paired TensorLoadB the
+///   operation is not performed and `tensor_error[6]` is set.
 /// - `bstart`:     Starting scratchpad line for B; ignored when `b_in_mem = true`.
 /// - `astart`:     Starting scratchpad line for A (ASTART, 0..=47).
 /// - `dst_fp`:     `true` to write the int32 result to the FP register file;
-///   `false` to write to the TenC register file. (DST, xs bit 23)
+///   `false` to leave it in the TenC register file, whence only a later
+///   TensorIMA8A32 can retrieve it. (DST, xs bit 23)
 /// - `b_unsigned`: `true` if B elements are unsigned; `false` for signed.
 /// - `a_unsigned`: `true` if A elements are unsigned; `false` for signed.
 /// - `mul_only`:   `true` for C = A*B; `false` for C += A*B.
@@ -412,7 +421,7 @@ pub fn ima8a32_xs(
     //   63: MSK, 62:57: reserved (0), 56:55: BCOLS, 54:51: AROWS,
     //   50:47: ACOLS, 46:43: AOFFSET, 42:24: reserved (0),
     //   23: DST (0=TenC, 1=FP registers), 22: UB, 21: UA,
-    //   20: TENB (0=L1 scratchpad, 1=memory path for IMA8A32),
+    //   20: TENB (0=L1 scratchpad, 1=TenB register file),
     //   19:18: reserved (0), 17:12: BSTART, 11:10: reserved (0),
     //   9:4: ASTART, 3:1: 011 (IMA8A32 TensorType), 0: MUL.
     ((use_mask   as u64)        << 63)
@@ -730,7 +739,7 @@ mod tests {
         assert_eq!(field(xs, 23, 23), 1, "DST");
         assert_eq!(field(xs, 22, 22), 1, "UB");
         assert_eq!(field(xs, 21, 21), 0, "UA");
-        assert_eq!(field(xs, 20, 20), 1, "TENB (memory path)");
+        assert_eq!(field(xs, 20, 20), 1, "TENB");
         assert_eq!(field(xs, 17, 12), 20, "BSTART");
         assert_eq!(field(xs, 9, 4), 30, "ASTART");
         assert_eq!(field(xs, 3, 1), 0b011, "IMA8A32 TensorType");

@@ -63,6 +63,9 @@ pub mod msg_id {
     /// Compute-minion reset command. Payload: 8-byte shire mask.
     pub const CM_RESET_CMD: u16 = m::DEV_OPS_API_MID_DEVICE_OPS_CM_RESET_CMD as u16;
     pub const CM_RESET_RSP: u16 = m::DEV_OPS_API_MID_DEVICE_OPS_CM_RESET_RSP as u16;
+    /// Abort of the commands of one submission queue. Payload: a tag, which the
+    /// firmware disregards.
+    pub const ABORT_CMD: u16 = m::DEV_OPS_API_MID_DEVICE_OPS_ABORT_CMD as u16;
     /// Full ETSOC reset command (Device Management API, `DM_CMD_RESET_ETSOC = 52`).
     /// Sent to `/dev/etN_mgmt` with `desc_flags::ETSOC_RESET`; the ops device
     /// returns `EINVAL` for this flag.
@@ -356,6 +359,18 @@ pub fn build_cm_reset(tag_id: u16, shire_mask: u64) -> Vec<u8> {
         cmd_flags::BARRIER,
     );
     buf.extend_from_slice(&shire_mask.to_le_bytes());
+    buf
+}
+
+/// Build an abort command (`device_ops_abort_cmd_t`, 16 B) for the
+/// high-priority submission queue. The firmware aborts all commands of the
+/// normal queue of the same index, those queued, the DMA and the kernels: the
+/// tag in the payload, which should select one, is not implemented there.
+pub(crate) fn build_abort(tag_id: u16) -> Vec<u8> {
+    let total = CMN_HEADER_SIZE + 8; // cmd_header_t + tag_id + pad[6]
+    let mut buf = Vec::with_capacity(total);
+    put_header(&mut buf, command_size(total), tag_id, msg_id::ABORT_CMD, 0);
+    buf.resize(total, 0);
     buf
 }
 

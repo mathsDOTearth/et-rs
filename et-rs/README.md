@@ -480,8 +480,8 @@ To remove the host copy altogether, allocate a `PinnedBuffer` with
 with `Device::memcpy_h2d_pinned`/`memcpy_d2h_pinned`; on aifoundry3 a 64 MiB
 transfer in either direction then takes about 8.5 ms (7.9 GB/s) against about
 11.9 ms (5.6 GB/s) staged, roughly 70% of the staged time. If a transfer fails
-whilst the device may still be accessing a staging or pinned buffer, its
-mapping is leaked rather than reused.
+whilst the device may still be accessing a staging or pinned buffer, the
+`Device` retains the mapping until the completion arrives.
 
 The buffers themselves come from the transport:
 

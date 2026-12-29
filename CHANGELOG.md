@@ -22,14 +22,49 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
   count, and the host round trip, and measures chains of dependent queued
   launches (`launch_async` with `BARRIER`) at depths 1 to 32: the wall time
   per launch and the device gap between consecutive launches.
+- **`et-k-rs`**: `tensor::clear_tensor_error`. The register accrues errors and
+  the hardware never clears it, so an error could be attributed to a later
+  operation. The `tensor-ext-test` kernel verifies the recording and the
+  clearing of an error, and the `tensor_ext_test` example also runs on the
+  emulator (`--features emu`).
 
 ### Changed
 
+- **`et-rs`**: a `PinnedBuffer` must be dropped before its `Device`, which the
+  compiler now verifies. The reverse order was a use after free on the
+  emulator.
+- **`et-rs`**: dropping a `Device` with a DMA in flight waits for its
+  completion for up to 1 s.
 - **`et-rs`**: the `device_info` example reports every card present rather than
   card 0.
 
 ### Fixed
 
+- **`et-rs`**: completions left in the queue by an earlier process are
+  discarded when a device is opened, and the command tags of each `Device`
+  begin at an arbitrary value. Formerly such a completion could be accepted as
+  that of a command of the present process.
+- **`et-rs`**: `Device::reset_device` after a DMA timeout. The buffers of the
+  failed transfer kept the device node open, and the driver refused the reset.
+  The firmware is now asked to abort all commands, and every buffer is
+  unmapped before the reset.
+- **`et-rs`**: a host buffer that a failed transfer may have left in use is
+  retained by the `Device` until the completion arrives, in place of a
+  permanent leak, and dropping a `Device` no longer releases arguments that a
+  DMA is still reading.
+- **`et-rs`**: a timeout of `Duration::MAX`, or any beyond the range of the
+  clock, imposes no limit. Formerly it caused a panic after the command had
+  been submitted.
+- **`et-rs`**: `Device::reset_to` spares the arguments of a launch in flight,
+  and ignores a mark ahead of the allocator.
+- **`et-rs`**: `Device::load_kernel` rejects an image that overlaps an
+  allocation made between two earlier kernels.
+- **`et-rs`**: launch arguments beyond the size limit are rejected before
+  device memory is reserved for them.
+- **`et-k-rs`**: the documentation of the tensor operations. TensorIMA8A32
+  accumulates in TenC; `b_in_mem` selects the TenB register file; no
+  floating-point code may run between `tensor_store` and the wait for it; and
+  the bits of `tensor_error` are listed.
 - **`et-rs`**: the documentation of `LaunchTiming`. `start_ts` is the time at
   which the firmware fetched the batch of commands containing the launch, not
   its dispatch; the kernel is dispatched at `start_ts + wait_dur`.

@@ -11,19 +11,22 @@
 //!
 //! The tensor co-processor operates independently of the RISC-V hart's
 //! integer pipeline. Issuing a tensor instruction initiates an asynchronous
-//! operation; the hart must call [`tensor_wait`](crate::tensor::tensor_wait) with the appropriate
-//! [`TensorEvent`](crate::tensor::TensorEvent) before reading results or reusing the scratchpad. The
+//! operation; the hart must call [`tensor_wait`] with the appropriate
+//! [`TensorEvent`] before reading results or reusing the scratchpad. The
 //! ordering guarantees are:
 //!
 //! - `TensorWait(Load0)` before `tensor_fma32` / `tensor_fma16a32` /
 //!   `tensor_ima8a32`: scratchpad A (and B when TENB=0) is populated.
 //! - `TensorWait(Fma)` before `tensor_store` / `tensor_store_from_scp`:
-//!   FP register file (or TenC for IMA8A32 with DST=0) holds final C.
+//!   the FP register file holds the final C. An IMA8A32 with DST=0 leaves C in
+//!   TenC, which no store can read: the last IMA8A32 of a sequence sets DST=1.
 //! - `TensorWait(Store)` after `tensor_store` / `tensor_store_from_scp`: the
 //!   store has completed. A `fence` alone does not wait for tensor-store
 //!   completion (the sgemm kernel loses its final tile without this wait).
+//!   Until then no floating-point instruction may write a register that
+//!   `tensor_store` reads.
 //! - `TensorWait(LoadL2_0)` or `TensorWait(LoadL2_1)` after
-//!   [`tensor_load_l2`](crate::tensor::tensor_load_l2): the L2 scratchpad lines are written.
+//!   [`tensor_load_l2`]: the L2 scratchpad lines are written.
 //! - `TensorWait(CacheOp)` after `cache_writeback` / `cache_invalidate` /
 //!   `cache_flush`: all L1 cache management operations have completed.
 //! - `fence rw, rw` (via [`crate::fence`]) after `TensorWait(Store)`: the
@@ -81,15 +84,25 @@ pub const CSR_TENSOR_LOAD_L2: u16 = 0x85F;
 pub const CSR_TENSOR_REDUCE: u16 = 0x800;
 
 // ---------------------------------------------------------------------------
-// TensorError (PRM Table 9-3)
+// TensorError (PRM Table 9-6)
 // ---------------------------------------------------------------------------
 
 /// Tensor co-processor error status, returned by [`check_tensor_error`].
 ///
 /// The raw value is the 64-bit content of the `tensor_error` CSR (0x808).
-/// Named bit accessors will be added once PRM Table 9-3 bit positions are
-/// confirmed on hardware. Use [`raw`](TensorError::raw) to inspect the value
-/// directly in the interim.
+/// The bits accrue: each remains set until [`clear_tensor_error`]. According to
+/// PRM Table 9-6 they are:
+///
+/// | Bit | Error |
+/// |-----|-------|
+/// | 1   | Illegal CMD or TENB field of a tensor load. |
+/// | 3   | Fast credit counter overflow. |
+/// | 4   | Tensor instruction issued whilst the L1 scratchpad is disabled. |
+/// | 5   | A cache line could not be locked. |
+/// | 6   | Illegal pairing of TensorLoadB and a tensor multiplication. |
+/// | 7   | Memory exception (page or access fault) of a tensor or cache operation. |
+/// | 8   | Illegal SIZE or COOP field of a tensor store. |
+/// | 9   | Illegal target, source or function of a tensor reduction. |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TensorError(u64);
 
@@ -128,9 +141,12 @@ pub fn tensor_wait(event: TensorEvent) {
 
 /// Read the tensor co-processor error status register.
 ///
-/// Returns 0 when no error has occurred since the last reset. A non-zero
-/// value encodes the error class in bits defined by PRM Table 9-3. Call
-/// after `tensor_wait` to check for co-processor faults. Prefer
+/// Returns 0 when no error has been recorded since the register was last
+/// cleared. The bits are listed at [`TensorError`]. The hardware never clears
+/// them (PRM Section 9.2.5), and an error of an earlier operation, or of an
+/// earlier kernel on the same hart, may therefore remain. To attribute an
+/// error to one operation, call [`clear_tensor_error`] before issuing it, and
+/// this function after the matching `tensor_wait`. Prefer
 /// [`check_tensor_error`] to obtain a typed result.
 #[must_use = "tensor_error() returns the co-processor fault status; \
               a non-zero value indicates a hardware error that must be handled"]
@@ -148,18 +164,36 @@ pub fn tensor_error() -> u64 {
     v
 }
 
+/// Clear the tensor co-processor error register.
+///
+/// Errors accrue until cleared by software. Operations in flight may record an
+/// error after the clear, so [`tensor_wait`] for them must come first.
+#[inline(always)]
+pub fn clear_tensor_error() {
+    // SAFETY: csrrw to a U-mode-accessible CSR that holds status flags only.
+    unsafe {
+        asm!(
+            concat!("csrrw x0, ", stringify!(0x808), ", x0"),
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
 /// Check the tensor co-processor error register and return a typed result.
 ///
 /// Returns `Ok(())` when no fault has been latched. Returns `Err(TensorError)`
-/// containing the raw CSR value otherwise. Call after `tensor_wait` to verify
-/// that the preceding tensor operation completed without fault. Named bit
-/// accessors on [`TensorError`] will be added once PRM Table 9-3 bit positions
-/// are confirmed on hardware.
+/// containing the raw CSR value otherwise. Call after `tensor_wait`. The fault
+/// is that of the preceding operation only if [`clear_tensor_error`] was
+/// called before it, since the register is otherwise never cleared.
 ///
 /// # Example
 /// ```no_run
-/// # use et_kernel::tensor::{TensorEvent, tensor_wait, check_tensor_error};
+/// # use et_kernel::tensor::{
+/// #     TensorEvent, check_tensor_error, clear_tensor_error, tensor_wait,
+/// # };
 /// # unsafe {
+/// clear_tensor_error();
+/// // Issue the tensor operation, then:
 /// tensor_wait(TensorEvent::Fma);
 /// check_tensor_error().expect("TensorFMA fault");
 /// # }
@@ -479,13 +513,20 @@ pub unsafe fn tensor_fma16a32(xs: u64) {
 ///
 /// Issues `csrrw x0, 0x801, xs` where `xs` is built by [`ima8a32_xs`].
 /// The hardware selects the integer-GEMM path via bits 3:1 = `011` in xs.
-/// Call `tensor_wait(TensorEvent::Fma)` before reading results.
+///
+/// Unlike the floating-point variants, the operation accumulates in the TenC
+/// register file: with `mul_only = false` the products are added to TenC, not
+/// to the FP registers, and TenC is overwritten by intermediate results. The
+/// last operation of a sequence sets `dst_fp`, which writes the sums to the FP
+/// registers; call `tensor_wait(TensorEvent::Fma)` before reading them there.
 ///
 /// # Safety
-/// Same constraints as [`tensor_fma32`].
+/// Same constraints as [`tensor_fma32`], with the TenB path selected by
+/// `b_in_mem` of [`ima8a32_xs`].
 /// - No floating-point code may run between this call and the matching
-///   `tensor_wait(TensorEvent::Fma)`: the co-processor writes the FP register
-///   file asynchronously and would corrupt any value the compiler kept there.
+///   `tensor_wait(TensorEvent::Fma)`: with `dst_fp` the co-processor writes the
+///   FP register file asynchronously and would corrupt any value the compiler
+///   kept there.
 #[inline(always)]
 pub unsafe fn tensor_ima8a32(xs: u64) {
     unsafe {
@@ -616,6 +657,9 @@ pub unsafe fn tensor_recv(freg: u8, funct: ReduceFunct, count: u8, source: u16) 
 ///   of writable device memory.
 /// - `tensor_wait(TensorEvent::Fma)` must have been called first.
 /// - Must be called from the primary hart of the Minion.
+/// - No floating-point code may run between this call and the matching
+///   `tensor_wait(TensorEvent::Store)`: the co-processor reads the FP register
+///   file asynchronously and would store any value written there meanwhile.
 #[inline(always)]
 pub unsafe fn tensor_store(addr: usize, arows: u8, stride: u64) {
     debug_assert!(

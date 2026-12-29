@@ -20,22 +20,22 @@
 //!
 //! A 16-row GEMM C tile occupies the full FP register file (f0..f31) in
 //! register pairs: row N maps to (`f[2N]`, `f[2N+1]`). The broadcast scratch
-//! register for [`broadcast_ps`](crate::simd::broadcast_ps) and [`fmul_ps_row`](crate::simd::fmul_ps_row) must not overlap with
+//! register for [`broadcast_ps`] and [`fmul_ps_row`] must not overlap with
 //! the pair being scaled.
 //!
-//! For tiles of at most 14 rows, pass [`PS_SCRATCH_DEFAULT`](crate::simd::PS_SCRATCH_DEFAULT) (f28) as
+//! For tiles of at most 14 rows, pass [`PS_SCRATCH_DEFAULT`] (f28) as
 //! `scratch`. A full 16-row tile leaves no free register: every one of
 //! f0..f31 holds C data. A scratch register must then be spilled and
 //! restored around the broadcast, and the spill must preserve all 256 bits.
 //! The scalar `fsw`/`fsd` instructions save only the low 32 or 64 bits (lane 0,
 //! or lanes 0 and 1) and are therefore insufficient; the full-width
-//! [`store_ps`](crate::simd::store_ps)/[`load_ps`](crate::simd::load_ps) pair
+//! [`store_ps`]/[`load_ps`] pair
 //! (FSQ2/FLQ2) preserves all 256 bits and should be used instead.
 //!
 //! # Transcendental functions
 //!
-//! [`fexp_ps`](crate::simd::fexp_ps) (2^x), [`flog_ps`](crate::simd::flog_ps)
-//! (log2 x) and [`frcp_ps`](crate::simd::frcp_ps) (1/x) execute natively.
+//! [`fexp_ps`] (2^x), [`flog_ps`]
+//! (log2 x) and [`frcp_ps`] (1/x) execute natively.
 //! The PRM states 1 ULP with round-towards-zero; measurement on silicon by
 //! `ps-math-test-rs` (2026-10-02) gives maximum errors of 1.31 ULP (FEXP),
 //! 2.38 ULP (FLOG, largest where the result approaches zero) and 0.998 ULP
@@ -47,9 +47,9 @@
 //!
 //! # Element-wise arithmetic
 //!
-//! [`fadd_ps`](crate::simd::fadd_ps), [`fsub_ps`](crate::simd::fsub_ps),
-//! [`fmul_ps`](crate::simd::fmul_ps), [`fmax_ps`](crate::simd::fmax_ps),
-//! [`fmin_ps`](crate::simd::fmin_ps) and [`fmadd_ps`](crate::simd::fmadd_ps)
+//! [`fadd_ps`], [`fsub_ps`],
+//! [`fmul_ps`], [`fmax_ps`],
+//! [`fmin_ps`] and [`fmadd_ps`]
 //! take their register numbers as const parameters, for example
 //! `fmax_ps::<0, 0, 2>()` for `f0 = max(f0, f2)`: with three or four register
 //! operands, a run-time dispatch over every combination is impractical. The

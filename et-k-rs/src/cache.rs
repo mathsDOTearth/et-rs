@@ -38,22 +38,22 @@
 //! it is dirty and then invalidates it in every level from L1 up to, but not
 //! including, the destination level. Consequently:
 //!
-//! - [`cache_invalidate`](crate::cache::cache_invalidate) and
-//!   [`cache_flush`](crate::cache::cache_flush) have identical effect; both
+//! - [`cache_invalidate`] and
+//!   [`cache_flush`] have identical effect; both
 //!   names are retained so that call sites state their intent.
 //! - A consumer must not hold dirty lines in a region that another hart is
 //!   producing: invalidating such a line writes the consumer's stale copy back
 //!   over the producer's data. Consumer-side buffers should be read-only
 //!   between the synchronisation point and the invalidation.
-//! - With [`CacheDest::L1`](crate::cache::CacheDest::L1) as the destination,
+//! - With [`CacheDest::L1`] as the destination,
 //!   both `evict_va` and `flush_va` are no-ops.
 //!
 //! # Cache levels
 //!
-//! The high-level functions [`cache_writeback`](crate::cache::cache_writeback), [`cache_invalidate`](crate::cache::cache_invalidate), and
-//! [`cache_flush`](crate::cache::cache_flush) propagate to main memory ([`CacheDest::Mem`](crate::cache::CacheDest::Mem)), which is the
+//! The high-level functions [`cache_writeback`], [`cache_invalidate`], and
+//! [`cache_flush`] propagate to main memory ([`CacheDest::Mem`]), which is the
 //! safest choice for cross-shire and host-DMA coherence. The lower-level
-//! `_to` variants accept an explicit [`CacheDest`](crate::cache::CacheDest) for intra-shire operations
+//! `_to` variants accept an explicit [`CacheDest`] for intra-shire operations
 //! that need only reach L2.
 //!
 //! # L2 scratchpad addresses
@@ -61,7 +61,7 @@
 //! Per PRM Chapter 8 (`evict_va` and `flush_va`), an operation on an address
 //! in the L2 scratchpad with destination L3 or memory raises a bus-error
 //! interrupt. The high-level functions always use
-//! [`CacheDest::Mem`](crate::cache::CacheDest::Mem) and must therefore not be
+//! [`CacheDest::Mem`] and must therefore not be
 //! applied to scratchpad addresses, such as those returned by
 //! [`scp_shire_base`](crate::scp_shire_base). The same applies to the `_to`
 //! variants with destination L3 or memory; the PRM states no fault for

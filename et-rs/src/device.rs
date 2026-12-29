@@ -307,10 +307,19 @@ pub struct PendingLaunch {
 /// DMA with no host copy.
 ///
 /// The buffer borrows the device that created it, since its mapping belongs
-/// to that device's transport. If a transfer fails while the device may still
-/// be accessing the buffer (a timeout or transport error), the mapping is
-/// deliberately leaked and the buffer becomes empty, so the device can never
-/// access memory the host has since reused.
+/// to that device's transport, and must be dropped before it. If a transfer
+/// fails while the device may still be accessing the buffer (a timeout or
+/// transport error), the mapping passes to the [`Device`], which retains it
+/// until the completion arrives, and the buffer becomes empty, so the device
+/// can never access memory the host has since reused.
+///
+/// ```compile_fail,E0505
+/// # fn example(device: et_soc1::Device) -> et_soc1::Result<()> {
+/// let buffer = device.alloc_pinned(64)?;
+/// drop(device); // The buffer, dropped later, still borrows the device.
+/// # Ok(())
+/// # }
+/// ```
 pub struct PinnedBuffer<'d> {
     host: Option<Box<dyn DmaHostBuffer>>,
     len: usize,
@@ -347,6 +356,15 @@ impl PinnedBuffer<'_> {
     }
 }
 
+/// Requires the borrow of the device to be valid when the buffer is dropped:
+/// without an implementation of `Drop` the compiler admits a buffer that
+/// outlives its device, whose transport the release of the mapping may use.
+impl Drop for PinnedBuffer<'_> {
+    fn drop(&mut self) {
+        self.host = None;
+    }
+}
+
 impl std::fmt::Debug for PinnedBuffer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PinnedBuffer")
@@ -359,14 +377,18 @@ impl std::fmt::Debug for PinnedBuffer<'_> {
 /// [`Device::set_staging_capacity`].
 pub const DEFAULT_STAGING_CAPACITY: usize = 16 << 20;
 
+/// Longest that the release of a [`Device`] waits for the completion of a DMA
+/// that may still access host memory.
+const DMA_SETTLE_LIMIT: Duration = Duration::from_secs(1);
+
 /// A connected ET-SoC-1 device.
 pub struct Device<T: Transport = IoctlTransport> {
     /// Host DMA staging buffers retained between transfers, so that each
     /// `memcpy_h2d`/`memcpy_d2h` does not map and unmap fresh driver buffers:
     /// one for transfers of up to half the staging capacity, a second for
-    /// pipelining larger ones. Empty until the first transfer, or after an
-    /// in-flight failure leaked them. Declared before `transport` so that they
-    /// are released first on drop.
+    /// pipelining larger ones. Empty until the first transfer, or after a
+    /// failure in flight moved them to `retained`. Declared before `transport`
+    /// so that they are released first on drop.
     staging: RefCell<Vec<Box<dyn DmaHostBuffer>>>,
     /// Upper bound on the combined size of `staging`. Always a non-zero
     /// multiple of twice the DMA alignment, so each half is aligned.
@@ -377,6 +399,10 @@ pub struct Device<T: Transport = IoctlTransport> {
     /// nor an in-flight argument DMA is ever overwritten by a later launch.
     /// Declared before `transport` because each slot holds a host DMA buffer.
     args_slots: RefCell<Vec<ArgsSlot>>,
+    /// Host buffers that a failed transfer may have left in use by the device,
+    /// each released once the completions of its commands have arrived.
+    /// Declared before `transport`, as `staging`.
+    retained: RefCell<Vec<RetainedBuffer>>,
     transport: T,
     dram: DramInfo,
     /// Bump-allocation cursor within the user DRAM region.
@@ -384,6 +410,11 @@ pub struct Device<T: Transport = IoctlTransport> {
     /// End of the DRAM occupied by loaded kernel images. [`Device::reset_to`]
     /// never rewinds below this point.
     kernel_end: Cell<u64>,
+    /// Disjoint ranges below `next`, in ascending order, that hold no live
+    /// allocation: kernel images, the gaps that preceded them, and allocations
+    /// reclaimed below `kernel_end`. Only these may be overwritten by a later
+    /// kernel image.
+    replaceable: RefCell<Vec<(u64, u64)>>,
     /// Next candidate command correlation tag.
     tag: Cell<u16>,
     /// Tags of commands pushed but whose responses have not yet been consumed
@@ -420,6 +451,16 @@ struct ArgsSlot {
     /// Host buffer of at least `region.size` bytes, mapped on first use.
     host: Option<Box<dyn DmaHostBuffer>>,
     owner: Option<u16>,
+    /// Tag of the last argument DMA, which reads `host`. Meaningful only while
+    /// `owner` is in flight, whose completion implies that of the DMA.
+    dma: Option<u16>,
+}
+
+/// A host buffer whose transfer failed with DMA possibly in flight, and the
+/// abandoned commands of which some may access it.
+struct RetainedBuffer {
+    host: Box<dyn DmaHostBuffer>,
+    tags: Vec<u16>,
 }
 
 /// A saved position of the DRAM bump allocator, taken by [`Device::alloc_mark`]
@@ -450,8 +491,6 @@ impl Device<IoctlTransport> {
         Self::with_transport(IoctlTransport::open(index)?)
     }
 
-    /// Trigger a full ETSOC device reset and return a freshly opened device.
-    ///
     /// Perform a full ETSOC device reset and return a fresh handle.
     ///
     /// Consumes `self` so the ops device node is closed before the firmware
@@ -461,7 +500,13 @@ impl Device<IoctlTransport> {
     /// The sequence is:
     /// 1. Derive the management device path from the ops path
     ///    (`/dev/etN_ops` -> `/dev/etN_mgmt`).
-    /// 2. Drop `self`, closing the ops fd.
+    /// 2. Release the host DMA buffers and drop `self`, closing the ops node.
+    ///    If an earlier failure left a DMA in flight, the firmware is first
+    ///    asked to abort all commands, and their completions are awaited for up
+    ///    to 1 s. The buffers are then unmapped even without a completion,
+    ///    since a mapping keeps the node open and the driver then refuses the
+    ///    reset. A firmware that does not answer starts no further DMA, and one
+    ///    already started ends well within the wait.
     /// 3. Open `/dev/etN_mgmt` and submit a `device_mgmt_etsoc_reset_cmd_t`
     ///    via `PUSH_SQ` with `CMD_DESC_FLAG_ETSOC_RESET`. The firmware
     ///    initiates the reset on receipt; no response arrives.
@@ -505,8 +550,10 @@ impl Device<IoctlTransport> {
         let tag = self.next_tag()?;
         let cmd = proto::build_etsoc_reset(tag);
 
-        // Close the ops fd. The driver will not complete the reset while any
-        // ops fd remains open; this drop satisfies that requirement.
+        // Close the ops node. The driver refuses the reset while the node is
+        // open, and each mapping of a DMA buffer holds it open as the
+        // descriptor does, so every buffer is unmapped as well.
+        self.unmap_host_buffers();
         drop(self);
 
         // Submit the reset via the management node with ETSOC_RESET flag.
@@ -552,8 +599,20 @@ impl Device<crate::transport::FfiTransport> {
 impl<T: Transport> Device<T> {
     /// Build a device over an explicit transport (an alternative backend, or a
     /// test double). The DRAM geometry is queried immediately.
+    ///
+    /// Completions already queued are discarded: the driver retains those of
+    /// commands that an earlier process left uncollected. One that arrives
+    /// later, from a command still running, is told apart by its tag, since
+    /// the tags of each `Device` begin at an arbitrary value.
     pub fn with_transport(transport: T) -> Result<Self> {
         let dram = transport.dram_info()?;
+        // Bounded, so that a backend that always reports a completion cannot
+        // prevent the opening.
+        for _ in 0..=u16::MAX {
+            if transport.pop_cq()?.is_none() {
+                break;
+            }
+        }
         let default_timeout = transport.default_launch_timeout();
         let staging_capacity = align_staging_capacity(DEFAULT_STAGING_CAPACITY, &dram);
         Ok(Device {
@@ -563,8 +622,10 @@ impl<T: Transport> Device<T> {
             dram,
             next: Cell::new(dram.base),
             args_slots: RefCell::new(Vec::new()),
+            retained: RefCell::new(Vec::new()),
             kernel_end: Cell::new(dram.base),
-            tag: Cell::new(0),
+            replaceable: RefCell::new(Vec::new()),
+            tag: Cell::new(arbitrary_tag()),
             outstanding: RefCell::new(HashSet::new()),
             abandoned: RefCell::new(HashSet::new()),
             max_list_nodes: Cell::new(None),
@@ -707,27 +768,31 @@ impl<T: Transport> Device<T> {
     /// The allocator never rewinds below the end of the loaded kernel images:
     /// a mark taken before [`Device::load_kernel`] reclaims only the
     /// allocations made after the kernel, so kernel code is never handed out.
+    /// Nor does it rewind below the arguments of a launch whose completion has
+    /// not been received, which the kernel may still read. A later `reset_to`
+    /// with the same mark, after [`Device::wait_launch`], reclaims the rest.
     pub fn reset_to(&self, mark: AllocMark) {
-        let target = mark.0.max(self.kernel_end.get());
-        if target < self.next.get() {
-            self.next.set(target);
+        if mark.0 >= self.next.get() {
+            return;
         }
+        let mut slots = self.args_slots.borrow_mut();
+        let reclaimed_from = slots
+            .iter()
+            .filter(|slot| slot.region.addr >= mark.0)
+            .filter(|slot| slot.owner.is_some_and(|tag| self.in_flight(tag)))
+            .map(|slot| slot.region.end())
+            .fold(mark.0, u64::max);
         // Forget argument slots in the reclaimed span, so the next launch
-        // re-allocates rather than reusing freed DRAM. The host buffer of a
-        // slot whose command is still outstanding is leaked rather than
-        // unmapped, since an argument DMA may still be reading it.
-        let outstanding = self.outstanding.borrow();
-        self.args_slots.borrow_mut().retain_mut(|slot| {
-            if slot.region.addr < target {
-                return true;
-            }
-            if slot.owner.is_some_and(|tag| outstanding.contains(&tag))
-                && let Some(host) = slot.host.take()
-            {
-                std::mem::forget(host);
-            }
-            false
-        });
+        // re-allocates rather than reusing freed DRAM. None is in flight, so
+        // their host buffers can be released.
+        slots.retain(|slot| slot.region.addr < reclaimed_from);
+        let kernel_end = self.kernel_end.get();
+        add_range(
+            &mut self.replaceable.borrow_mut(),
+            reclaimed_from,
+            kernel_end,
+        );
+        self.next.set(reclaimed_from.max(kernel_end));
     }
 
     /// Index into `args_slots` of a staging region for a launch-argument payload
@@ -760,6 +825,7 @@ impl<T: Transport> Device<T> {
             region,
             host: None,
             owner: None,
+            dma: None,
         });
         Ok(slots.len() - 1)
     }
@@ -780,10 +846,10 @@ impl<T: Transport> Device<T> {
     /// writes each `PT_LOAD` segment to its `p_vaddr`.
     ///
     /// Every segment is validated before any DMA is issued: a segment outside
-    /// the DRAM region, or one overlapping memory allocated since the last
-    /// kernel load, is rejected with [`Error::Limit`] and nothing is written.
-    /// A later kernel may replace an earlier one at the same address, provided
-    /// it does not extend into allocations made after the earlier load.
+    /// the DRAM region, or one overlapping a live allocation, is rejected with
+    /// [`Error::Limit`] and nothing is written. A later kernel may replace an
+    /// earlier one at the same address, provided it does not extend into
+    /// allocations made after the earlier load.
     pub fn load_kernel(&self, elf_image: &[u8]) -> Result<LoadedKernel> {
         /// Size of the zero block reused to clear `.bss` tails, bounding the
         /// host allocation independently of the segment size.
@@ -791,9 +857,8 @@ impl<T: Transport> Device<T> {
 
         let image = elf::parse(elf_image)?;
         let region_end = self.dram.base + self.dram.size;
-        let live_start = self.kernel_end.get();
-        let live_end = self.next.get();
-        let mut occupied_end = live_start;
+        let allocated_end = self.next.get();
+        let mut occupied_end = self.kernel_end.get();
 
         // `elf::parse` guarantees `vaddr + mem_size` does not overflow and that
         // each file range lies within the image.
@@ -805,11 +870,16 @@ impl<T: Transport> Device<T> {
                     seg.vaddr, seg_end, self.dram.base, region_end
                 )));
             }
-            if seg.mem_size > 0 && seg.vaddr < live_end && live_start < seg_end {
+            let live = first_outside(
+                &self.replaceable.borrow(),
+                seg.vaddr,
+                seg_end.min(allocated_end),
+            );
+            if let Some(address) = live {
                 return Err(Error::Limit(format!(
-                    "kernel segment [{:#x}, {:#x}) overlaps live allocations [{:#x}, {:#x}); \
+                    "kernel segment [{:#x}, {:#x}) overlaps live allocations at {address:#x}; \
                      load kernels before allocating, or reset_to an earlier mark first",
-                    seg.vaddr, seg_end, live_start, live_end
+                    seg.vaddr, seg_end
                 )));
             }
             occupied_end = occupied_end.max(seg_end);
@@ -838,7 +908,12 @@ impl<T: Transport> Device<T> {
         let align = self.dram.alignment().max(1);
         let kernel_end = align_up(occupied_end, align).min(region_end);
         self.kernel_end.set(kernel_end);
-        self.next.set(self.next.get().max(kernel_end));
+        add_range(
+            &mut self.replaceable.borrow_mut(),
+            allocated_end,
+            kernel_end,
+        );
+        self.next.set(allocated_end.max(kernel_end));
 
         Ok(LoadedKernel {
             code_start_address: image.entry,
@@ -929,6 +1004,15 @@ impl<T: Transport> Device<T> {
         let mut args_slot = None;
         let mut args_dma = Vec::new();
         if !opts.args.is_empty() {
+            // Checked before a slot is allocated, whose region would otherwise
+            // remain reserved for a payload that is never sent.
+            let capacity = self.max_args_size()?;
+            if opts.args.len() > capacity {
+                return Err(Error::Limit(format!(
+                    "launch arguments of {} bytes exceed the {capacity} bytes of one DMA command",
+                    opts.args.len(),
+                )));
+            }
             let slot = self.args_slot(opts.args.len() as u64)?;
             let staged = self
                 .push_args_dma(slot, &opts.args, opts.sq_index, &mut args_dma)
@@ -1132,9 +1216,10 @@ impl<T: Transport> Device<T> {
     ///
     /// If a command times out or the transport fails, or fails while another
     /// command is still queued, the device may still be writing into the
-    /// staging buffers; they are then leaked rather than returned to the
-    /// driver, so the DMA cannot land in reallocated host memory, and fresh
-    /// buffers are allocated by the next transfer.
+    /// staging buffers; they are then set aside until the completions arrive
+    /// rather than returned to the driver, so the DMA cannot land in
+    /// reallocated host memory, and fresh buffers are allocated by the next
+    /// transfer.
     ///
     /// Uses the default [`DmaOptions`] (SQ 0). Use [`Device::memcpy_d2h_opts`]
     /// to select a different submission queue.
@@ -1223,7 +1308,8 @@ impl<T: Transport> Device<T> {
     /// Run `transfer` over the host mapping of `buffer`, after checking that
     /// the buffer belongs to this device. Commands left uncollected by a
     /// failure are abandoned; if DMA may still be in flight, the mapping is
-    /// leaked and the buffer emptied, as for the staging buffers.
+    /// retained by the device and the buffer emptied, as for the staging
+    /// buffers.
     fn pinned_transfer<F>(&self, buffer: &mut PinnedBuffer<'_>, transfer: F) -> Result<()>
     where
         F: FnOnce(&Self, &dyn DmaHostBuffer, usize, &mut Vec<u16>) -> Result<()>,
@@ -1247,7 +1333,7 @@ impl<T: Transport> Device<T> {
             && (uncollected || dma_may_be_in_flight(e))
         {
             if let Some(host) = buffer.host.take() {
-                std::mem::forget(host);
+                self.retain_host_buffer(host);
             }
             buffer.len = 0;
         }
@@ -1260,8 +1346,8 @@ impl<T: Transport> Device<T> {
     /// device's persistent DMA host buffers.
     ///
     /// Large transfers are pipelined so that the host copy of each chunk
-    /// overlaps the DMA of the previous one, and the staging buffers are leaked
-    /// if a command fails in flight; see [`Device::memcpy_d2h`].
+    /// overlaps the DMA of the previous one, and the staging buffers are set
+    /// aside if a command fails in flight; see [`Device::memcpy_d2h`].
     ///
     /// Uses the default [`DmaOptions`] (SQ 0). Use [`Device::memcpy_h2d_opts`]
     /// to select a different submission queue.
@@ -1403,8 +1489,9 @@ impl<T: Transport> Device<T> {
     /// Return the staging buffers to the device after a transfer completed
     /// with `result`. Commands still in `pending` were pushed but never
     /// collected, so they are abandoned. If any DMA may still be in flight the
-    /// buffers are leaked, so the device cannot write into memory the driver
-    /// has reallocated; otherwise they are retained for reuse.
+    /// buffers are set aside until it completes, so the device cannot write
+    /// into memory the driver has reallocated; otherwise they are kept for the
+    /// next transfer.
     fn restore_staging(
         &self,
         buffers: &mut Vec<Box<dyn DmaHostBuffer>>,
@@ -1419,7 +1506,7 @@ impl<T: Transport> Device<T> {
         match result {
             Err(e) if uncollected || dma_may_be_in_flight(e) => {
                 for buffer in buffers {
-                    std::mem::forget(buffer);
+                    self.retain_host_buffer(buffer);
                 }
             }
             _ => {
@@ -1644,7 +1731,7 @@ impl<T: Transport> Device<T> {
         // a genuine timeout; the deadline is the sole authority on giving up.
         let limit = self.default_timeout.get();
         let slice = Duration::from_millis(250);
-        let deadline = Instant::now() + limit;
+        let deadline = deadline_after(limit);
         let mut woken = false;
         loop {
             if self.transport.push_sq(sq_index, cmd, desc_flags)? {
@@ -1655,13 +1742,14 @@ impl<T: Transport> Device<T> {
                 // back off rather than spin on a persistently ready queue.
                 thread::sleep(Duration::from_millis(1));
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(Error::Timeout {
                     operation: "submission-queue space",
                     limit,
                 });
             }
-            woken = self.transport.wait_sq(remaining(deadline).min(slice))?;
+            let wait = deadline.map_or(slice, |deadline| remaining(deadline).min(slice));
+            woken = self.transport.wait_sq(wait)?;
             if !woken {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1707,7 +1795,7 @@ impl<T: Transport> Device<T> {
         operation: &'static str,
     ) -> Result<PoppedResponse> {
         let slice = Duration::from_millis(250);
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(deadline_after);
 
         // Check the stash before polling the CQ: if a prior `collect_response`
         // parked this tag, return it immediately without touching the hardware.
@@ -1768,6 +1856,7 @@ impl<T: Transport> Device<T> {
     fn park(&self, tag: u16, rsp: PoppedResponse) {
         if self.abandoned.borrow_mut().remove(&tag) {
             self.outstanding.borrow_mut().remove(&tag);
+            self.release_settled_buffers();
         } else if self.outstanding.borrow().contains(&tag) {
             self.stash.borrow_mut().insert(tag, rsp);
         }
@@ -1784,11 +1873,122 @@ impl<T: Transport> Device<T> {
         }
     }
 
+    /// Whether the completion of command `tag` has yet to be received.
+    fn in_flight(&self, tag: u16) -> bool {
+        self.outstanding.borrow().contains(&tag) && !self.stash.borrow().contains_key(&tag)
+    }
+
+    /// Take over a host buffer that an abandoned command may still access, and
+    /// hold it until every command at present abandoned has completed. The
+    /// commands of the failed transfer are among them; one of another transfer
+    /// only delays the release. With none abandoned the buffer is released.
+    fn retain_host_buffer(&self, host: Box<dyn DmaHostBuffer>) {
+        let tags: Vec<u16> = self.abandoned.borrow().iter().copied().collect();
+        if !tags.is_empty() {
+            self.retained
+                .borrow_mut()
+                .push(RetainedBuffer { host, tags });
+        }
+    }
+
+    /// Release the retained buffers whose commands have all completed.
+    fn release_settled_buffers(&self) {
+        let abandoned = self.abandoned.borrow();
+        self.retained.borrow_mut().retain_mut(|buffer| {
+            buffer.tags.retain(|tag| abandoned.contains(tag));
+            !buffer.tags.is_empty()
+        });
+    }
+
+    /// Whether the argument DMA of `slot` may still read its host buffer.
+    fn is_read_by_dma(&self, slot: &ArgsSlot) -> bool {
+        slot.host.is_some()
+            && slot.owner.is_some_and(|tag| self.in_flight(tag))
+            && slot.dma.is_some_and(|tag| self.in_flight(tag))
+    }
+
+    /// Whether a DMA may still access host memory held by this device.
+    fn dma_in_flight(&self) -> bool {
+        !self.retained.borrow().is_empty()
+            || self
+                .args_slots
+                .borrow()
+                .iter()
+                .any(|slot| self.is_read_by_dma(slot))
+    }
+
+    /// Receive completions until no DMA can access host memory held by this
+    /// device, for at most `limit`. Returns whether that was reached.
+    fn settle_dma(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while self.dma_in_flight() {
+            match self.transport.pop_cq() {
+                Ok(Some(rsp)) => {
+                    if let Some(header) = proto::ResponseHeader::parse(&rsp.bytes) {
+                        self.park(header.tag_id, rsp);
+                    }
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    // The backend may report readiness at once, so a pause
+                    // follows in every case.
+                    let wait = remaining(deadline).min(Duration::from_millis(250));
+                    if self.transport.wait_cq(wait).is_err() {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Unmap every host buffer, as a device reset requires. A DMA in flight is
+    /// aborted first, and its completion awaited for up to
+    /// [`DMA_SETTLE_LIMIT`]; the buffers are released in either case.
+    fn unmap_host_buffers(&self) {
+        if self.dma_in_flight() {
+            self.abort_all_queues();
+            self.settle_dma(DMA_SETTLE_LIMIT);
+        }
+        self.staging.borrow_mut().clear();
+        self.retained.borrow_mut().clear();
+        self.args_slots.borrow_mut().clear();
+    }
+
+    /// Ask the firmware to abort the commands of every submission queue: those
+    /// queued, the DMA channels and the kernels. Each high-priority queue
+    /// serves the normal queue of the same index. The attempt is made once for
+    /// each, without regard to failure, and the responses are discarded on
+    /// arrival; the aborted commands complete with a status of their own.
+    fn abort_all_queues(&self) {
+        for sq_index in 0..self.transport.sq_count().unwrap_or(0) {
+            let Ok(tag) = self.next_tag() else { return };
+            let command = proto::build_abort(tag);
+            let pushed = self
+                .transport
+                .push_sq(sq_index, &command, desc_flags::HIGH_PRIORITY);
+            if matches!(pushed, Ok(true)) {
+                self.abandon(tag);
+            } else {
+                self.outstanding.borrow_mut().remove(&tag);
+            }
+        }
+    }
+
     /// Abandon every tag in `tags`, leaving it empty.
     fn abandon_all(&self, tags: &mut Vec<u16>) {
         for tag in tags.drain(..) {
             self.abandon(tag);
         }
+    }
+
+    /// Largest argument payload of a launch, that of one DMA command: without
+    /// `BARRIER` the commands of one transfer may complete out of order, and
+    /// the owner of the argument slot would then not cover the others.
+    fn max_args_size(&self) -> Result<usize> {
+        let max_elem = (self.dram.dma_max_elem_size as usize).max(1);
+        Ok(max_elem.saturating_mul(self.max_list_nodes()?))
     }
 
     /// Copy `args` into the host buffer of argument slot `slot`, mapping the
@@ -1798,10 +1998,8 @@ impl<T: Transport> Device<T> {
     /// tag is appended to `pending`, and the slot is assigned to it.
     ///
     /// The command carries no `BARRIER`, so that it does not wait for earlier
-    /// commands on the queue. Arguments needing more than one command are
-    /// rejected with [`Error::Limit`]: without `BARRIER` the commands of one
-    /// transfer may complete out of order, and the slot's owner would then
-    /// not cover the others.
+    /// commands on the queue. The caller has checked `args` against
+    /// [`Device::max_args_size`], so that one command suffices.
     fn push_args_dma(
         &self,
         slot: usize,
@@ -1809,15 +2007,6 @@ impl<T: Transport> Device<T> {
         sq_index: u16,
         pending: &mut Vec<u16>,
     ) -> Result<u64> {
-        let max_elem = (self.dram.dma_max_elem_size as usize).max(1);
-        let capacity = max_elem.saturating_mul(self.max_list_nodes()?);
-        if args.len() > capacity {
-            return Err(Error::Limit(format!(
-                "launch arguments of {} bytes exceed the {} bytes of one DMA command",
-                args.len(),
-                capacity
-            )));
-        }
         let (region, host) = {
             let mut slots = self.args_slots.borrow_mut();
             (slots[slot].region, slots[slot].host.take())
@@ -1835,6 +2024,7 @@ impl<T: Transport> Device<T> {
         slots[slot].host = Some(host);
         if let Some(&tag) = pending.last() {
             slots[slot].owner = Some(tag);
+            slots[slot].dma = Some(tag);
         }
         pushed.map(|()| region.addr)
     }
@@ -1878,6 +2068,70 @@ impl<T: Transport> Device<T> {
             }
         }
     }
+}
+
+/// Host memory that a DMA may still access is not returned to the driver, which
+/// could assign it to another use. The completions are awaited for up to 1 s;
+/// the buffers of a DMA that has not completed by then remain mapped until the
+/// process ends, and the device node remains open with them.
+impl<T: Transport> Drop for Device<T> {
+    fn drop(&mut self) {
+        if self.settle_dma(DMA_SETTLE_LIMIT) {
+            return;
+        }
+        for buffer in self.retained.take() {
+            std::mem::forget(buffer.host);
+        }
+        for mut slot in self.args_slots.take() {
+            if self.is_read_by_dma(&slot) {
+                std::mem::forget(slot.host.take());
+            }
+        }
+    }
+}
+
+/// A tag at which the numbering of a new [`Device`] begins. It varies between
+/// processes, so that a late completion for an earlier process is unlikely to
+/// bear a tag in use.
+fn arbitrary_tag() -> u16 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    RandomState::new().build_hasher().finish() as u16
+}
+
+/// Add `[start, end)` to `ranges`, which are disjoint and ascending, merging
+/// those that it touches. An empty range adds nothing.
+fn add_range(ranges: &mut Vec<(u64, u64)>, mut start: u64, mut end: u64) {
+    if start >= end {
+        return;
+    }
+    ranges.retain(|&(other_start, other_end)| {
+        let is_separate = other_end < start || end < other_start;
+        if !is_separate {
+            start = start.min(other_start);
+            end = end.max(other_end);
+        }
+        is_separate
+    });
+    let position = ranges.partition_point(|&(other_start, _)| other_start < start);
+    ranges.insert(position, (start, end));
+}
+
+/// The first address of `[start, end)` outside `ranges`, which are disjoint
+/// and ascending, or `None` if they cover it.
+fn first_outside(ranges: &[(u64, u64)], start: u64, end: u64) -> Option<u64> {
+    let mut address = start;
+    for &(range_start, range_end) in ranges {
+        if range_start <= address && address < range_end {
+            address = range_end;
+        }
+    }
+    (address < end).then_some(address)
+}
+
+/// The instant `limit` from now, or `None` for a limit beyond the range of the
+/// clock, such as [`Duration::MAX`], which is no limit.
+fn deadline_after(limit: Duration) -> Option<Instant> {
+    Instant::now().checked_add(limit)
 }
 
 /// Whether a failed DMA command may have left the device still accessing the
@@ -1936,5 +2190,94 @@ fn parse_launch_timing(buf: &[u8]) -> LaunchTiming {
         start_ts: rd(8),
         execute_dur: rd(16),
         wait_dur: rd(24),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// Withholds the completion of every command until an abort is received on
+    /// a high-priority queue, as the firmware does for a stalled DMA.
+    #[derive(Default)]
+    struct StalledTransport {
+        withheld: RefCell<VecDeque<PoppedResponse>>,
+        completed: RefCell<VecDeque<PoppedResponse>>,
+        aborted_queues: RefCell<Vec<u16>>,
+    }
+
+    impl Transport for StalledTransport {
+        fn dram_info(&self) -> Result<DramInfo> {
+            Ok(DramInfo {
+                base: 0x80_0000_0000,
+                size: 1 << 20,
+                dma_max_elem_size: 0x10000,
+                dma_max_elem_count: 4,
+                dma_alignment: 64,
+            })
+        }
+        fn fw_update(&self, _image: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn sq_count(&self) -> Result<u16> {
+            Ok(4)
+        }
+        fn sq_max_msg_size(&self) -> Result<u16> {
+            Ok(4096)
+        }
+        fn push_sq(&self, sq_index: u16, command: &[u8], flags: u8) -> Result<bool> {
+            let header = proto::ResponseHeader::parse(command).unwrap();
+            let mut bytes = vec![0u8; 40];
+            bytes[0..2].copy_from_slice(&40u16.to_le_bytes());
+            bytes[2..4].copy_from_slice(&header.tag_id.to_le_bytes());
+            bytes[4..6].copy_from_slice(&(header.msg_id + 1).to_le_bytes());
+            let mut withheld = self.withheld.borrow_mut();
+            withheld.push_back(PoppedResponse { bytes, cq_index: 0 });
+            if header.msg_id == proto::msg_id::ABORT_CMD {
+                assert_eq!(flags, desc_flags::HIGH_PRIORITY);
+                assert_eq!(command.len(), 16);
+                self.aborted_queues.borrow_mut().push(sq_index);
+                self.completed.borrow_mut().append(&mut withheld);
+            }
+            Ok(true)
+        }
+        fn pop_cq(&self) -> Result<Option<PoppedResponse>> {
+            Ok(self.completed.borrow_mut().pop_front())
+        }
+        fn extract_trace(&self, _trace_type: u8) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn unmapping_aborts_every_queue_if_dma_is_in_flight() {
+        let device = Device::with_transport(StalledTransport::default()).unwrap();
+        device.unmap_host_buffers();
+        assert!(device.transport.aborted_queues.borrow().is_empty());
+
+        let options = DmaOptions::default().with_timeout(Duration::from_millis(5));
+        let base = device.dram.base;
+        assert!(device.memcpy_h2d_opts(&[0u8; 64], base, &options).is_err());
+        assert!(device.dma_in_flight());
+        device.unmap_host_buffers();
+        assert_eq!(*device.transport.aborted_queues.borrow(), [0, 1, 2, 3]);
+        assert!(!device.dma_in_flight());
+    }
+
+    #[test]
+    fn ranges_merge_and_report_the_first_address_outside() {
+        let mut ranges = Vec::new();
+        add_range(&mut ranges, 30, 40);
+        add_range(&mut ranges, 10, 20);
+        add_range(&mut ranges, 5, 5);
+        assert_eq!(ranges, [(10, 20), (30, 40)]);
+        assert_eq!(first_outside(&ranges, 10, 20), None);
+        assert_eq!(first_outside(&ranges, 12, 35), Some(20));
+        assert_eq!(first_outside(&ranges, 0, 20), Some(0));
+        assert_eq!(first_outside(&ranges, 50, 40), None);
+        add_range(&mut ranges, 20, 30);
+        assert_eq!(ranges, [(10, 40)]);
     }
 }
