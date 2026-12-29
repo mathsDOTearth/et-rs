@@ -9,6 +9,11 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+Corrections of errors, timeouts and early termination, verified on aifoundry3
+with `hello`, `reset_test` and `tensor_ext_test`.
+
 ### Added
 
 - **`et-rs`**: `Device::indices` (and `IoctlTransport::indices`) lists the
@@ -1155,7 +1160,8 @@ Initial release of the `et-rs` host crate (single crate; `et-abi` and `et-k-rs`
 did not yet exist).
 <!-- TODO: add the crates.io release date and the 0.1.0 feature set. -->
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/mathsDOTearth/et-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mathsDOTearth/et-rs/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/mathsDOTearth/et-rs/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/mathsDOTearth/et-rs/compare/v0.6.1...v0.6.2
