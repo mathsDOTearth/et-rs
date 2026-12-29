@@ -61,6 +61,12 @@ path = "examples/hello.rs"
 name = "device_info"
 path = "examples/device_info.rs"
 
+# Several cards in one process: separation of their memories, simultaneous
+# launches, and the cost of a transfer between cards through the host.
+[[example]]
+name = "multi_card"
+path = "examples/multi_card.rs"
+
 # Single-precision GEMM end-to-end demonstration.
 [[example]]
 name = "sgemm"

@@ -29,6 +29,19 @@ pub struct IoctlTransport {
 }
 
 impl IoctlTransport {
+    /// Indices of the cards for which the driver provides an operations node,
+    /// in ascending order. See [`Device::indices`](crate::Device::indices).
+    pub fn indices() -> Result<Vec<u32>> {
+        let entries = std::fs::read_dir("/dev").map_err(|e| Error::io("read_dir(/dev)", e))?;
+        let mut indices = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("read_dir(/dev)", e))?;
+            indices.extend(entry.file_name().to_str().and_then(ops_node_index));
+        }
+        indices.sort_unstable();
+        Ok(indices)
+    }
+
     /// Open device `index`, i.e. `/dev/et{index}_ops`.
     pub fn open(index: u32) -> Result<Self> {
         Self::open_path(format!("/dev/et{index}_ops"))
@@ -424,6 +437,16 @@ fn open_node(path: &Path, op: &'static str) -> Result<OwnedFd> {
     }
 }
 
+/// Device index of an operations node from its file name (`et{index}_ops`, the
+/// index in decimal without leading zeros), or `None` for any other name.
+fn ops_node_index(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("et")?.strip_suffix("_ops")?;
+    let index: u32 = digits.parse().ok()?;
+    // `parse` also admits a sign and leading zeros, which the driver never
+    // writes and from which `open` would not form the same path.
+    (index.to_string() == digits).then_some(index)
+}
+
 /// Management-node path paired with the operations node at `ops`: the final
 /// path component's `_ops` suffix is replaced by `_mgmt`, leaving the directory
 /// untouched (so `/srv/my_ops/et0_ops` maps to `/srv/my_ops/et0_mgmt`).
@@ -463,5 +486,29 @@ impl Drop for MmapDmaBuffer {
     fn drop(&mut self) {
         // SAFETY: `ptr`/`len` came from the mmap above, unmapped once.
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ops_node_index;
+
+    #[test]
+    fn operations_nodes_are_recognised_by_name() {
+        assert_eq!(ops_node_index("et0_ops"), Some(0));
+        assert_eq!(ops_node_index("et63_ops"), Some(63));
+        for name in [
+            "et0_mgmt",
+            "et_ops",
+            "et01_ops",
+            "et+1_ops",
+            "et-1_ops",
+            "et0_ops1",
+            "xet0_ops",
+            "et4294967296_ops",
+            "ethernet",
+        ] {
+            assert_eq!(ops_node_index(name), None, "{name}");
+        }
     }
 }

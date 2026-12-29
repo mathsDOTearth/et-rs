@@ -1,7 +1,7 @@
 # Roadmap
 
 This document records the plan for the two groups of crates in this
-repository as of 2026-12-28: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
+repository as of 2026-12-29: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
 0.12.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
@@ -71,6 +71,29 @@ None of these is required for Qwen 4.
       channel descriptor in `et-abi`, send and receive in `et-k-rs`, and the
       assignment of shires to pipeline stages in `et-rs`. The channel
       benchmark recommends L2 within a shire and L3 between shires.
+
+## Several cards
+
+The purpose is a model divided between the two cards of aifoundry1; the plan
+of the application is in the roadmap of et-llama-rs. A kernel runs within one
+card, so `et-k-rs` and the kernels of et-llm need no change for a division by
+layers, and `Device::open` already takes the index of a card.
+
+- [x] `Device::indices`, which lists the cards present (2026-12-29).
+- [ ] The `multi_card` example (2026-12-29; awaits aifoundry1): two cards open
+      in one process, the separation of their memories, simultaneous
+      launches, the cost of a handover through the host for 64 bytes to
+      4 MiB, and the transfer rate of each card alone and with the other.
+- [ ] `et-llm-rs`: a decoder over a range of layers, which takes a residual in
+      place of a token and returns one in place of the logits.
+- [ ] Transfers from card to card without the host (P2P DMA), if the handover
+      through the host proves to matter. The driver and the firmware define
+      the commands, but the driver admits them only between cards for which
+      the kernel of Linux accepts the PCIe path. On aifoundry1 each card has
+      its own root port of the processor, for which acceptance is doubtful.
+
+The emulator provides one device per process, so that work on two cards can be
+verified only on hardware.
 
 Questions for the development team of the platform:
 

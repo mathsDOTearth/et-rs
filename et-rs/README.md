@@ -338,7 +338,8 @@ first argument; run one without arguments for its usage line.
 | `bench` | `null-rs` | Host-side baselines: launch latency, DMA throughput, staged against pinned buffers. |
 | `reset_test` | `reduce-rs` | `reset_shires` and `reset_device`, each followed by a verified launch. |
 | `reset_device` | none | Full reset of a device whose transfers no longer complete, followed by a verified transfer. |
-| `device_info` | none | Prints every field of `Device::properties()`. |
+| `device_info` | none | Prints every field of `Device::properties()` for each card present. |
+| `multi_card` | `reduce-rs` | Two or more cards in one process: separate memories, simultaneous launches, and the cost of a handover between cards through the host. |
 
 ## Architecture
 

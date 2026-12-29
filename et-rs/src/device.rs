@@ -428,6 +428,23 @@ struct ArgsSlot {
 pub struct AllocMark(u64);
 
 impl Device<IoctlTransport> {
+    /// Indices of the cards present, in ascending order, each valid as the
+    /// argument of [`Device::open`].
+    ///
+    /// Obtained from the nodes `/dev/et{index}_ops` without opening them: a
+    /// card listed may be in use, in which case `open` fails, since the driver
+    /// admits one open descriptor per card. The result is empty when the
+    /// driver is not loaded or finds no card.
+    ///
+    /// Several cards may be open in one process, each through its own
+    /// `Device`. Their memories are separate and share the same range of
+    /// addresses, so a [`DeviceRegion`] is meaningful only to the device that
+    /// allocated it. A `Device` cannot be sent to another thread; a programme
+    /// with one thread per card opens each card in its own thread.
+    pub fn indices() -> Result<Vec<u32>> {
+        IoctlTransport::indices()
+    }
+
     /// Open device `index` (`/dev/et{index}_ops`) and query its DRAM geometry.
     pub fn open(index: u32) -> Result<Self> {
         Self::with_transport(IoctlTransport::open(index)?)

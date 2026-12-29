@@ -1,11 +1,25 @@
-//! Print all fields returned by `Device::properties()`.
+//! Print all fields returned by `Device::properties()`, for every card present.
 //!
 //! ```bash
 //! cargo run --manifest-path et-rs/Cargo.toml --release --example device_info
 //! ```
 
 fn main() -> et_soc1::Result<()> {
-    let dev = et_soc1::Device::open(0)?;
+    let indices = et_soc1::Device::indices()?;
+    assert!(
+        !indices.is_empty(),
+        "no /dev/etN_ops node: is the driver loaded?"
+    );
+    for index in indices {
+        println!("card {index}");
+        print_properties(index)?;
+    }
+    println!("\nproperties OK");
+    Ok(())
+}
+
+fn print_properties(index: u32) -> et_soc1::Result<()> {
+    let dev = et_soc1::Device::open(index)?;
     let p = dev.properties()?;
 
     match p.minion_boot_freq {
@@ -30,6 +44,5 @@ fn main() -> et_soc1::Result<()> {
         "minion_boot_freq should be Some on real hardware"
     );
     assert_ne!(p.shire_mask, 0, "shire_mask should be non-zero");
-    println!("\nproperties OK");
     Ok(())
 }

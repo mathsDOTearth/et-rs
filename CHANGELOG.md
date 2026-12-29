@@ -11,11 +11,22 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 
 ### Added
 
+- **`et-rs`**: `Device::indices` (and `IoctlTransport::indices`) lists the
+  cards present, from the nodes `/dev/et{index}_ops`.
+- **`et-rs`**: the `multi_card` example opens several cards in one process,
+  verifies that their memories are separate and that launches on them run
+  simultaneously, and measures the transfer from card to card through the
+  host and the transfer rate of each card alone and with the others.
 - **`et-rs`**: the `launch_cost` example separates the cost of a launch of
   the empty `null-rs` kernel into the device's execution time, by shire
   count, and the host round trip, and measures chains of dependent queued
   launches (`launch_async` with `BARRIER`) at depths 1 to 32: the wall time
   per launch and the device gap between consecutive launches.
+
+### Changed
+
+- **`et-rs`**: the `device_info` example reports every card present rather than
+  card 0.
 
 ### Fixed
 
