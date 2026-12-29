@@ -378,7 +378,7 @@ Complete; published 2026-12-28.
       lead of 2048, in a second run, 10, 1 and 3 %. For batches of 16, 32 and 64
       tokens with 70 matrices the difference is within 1 %, and the default is
       therefore two.
-- [ ] Products of few items (2026-12-29): the stream mixers of Qwen 4 (272 x
+- [x] Products of few items (2026-12-29): the stream mixers of Qwen 4 (272 x
       8192, 40 in f16 and 40 in Q8_0 for each token) are divided into 19 or 20
       splits, and thus occupy 323 or 340 of the 1024 workers, those of the
       first 11 shires. They read 55 and 44 bytes per cycle, so that the
@@ -390,7 +390,46 @@ Complete; published 2026-12-28.
       measure both at several widths; the cost of the split policy
       (`MATVEC_COMBINE_COST_COLUMNS`) and the default distribution are to be
       set from them.
-- [ ] Advance prefetch (2026-12-29): about 8 M of the 54.8 M cycles of a token
+      Measured in isolation on aifoundry3 (2026-12-29, 8d89834, medians of 5
+      runs, launch included): the distribution over all shires is within the
+      spread of the runs or slower in every case, by 21 % for 2048 x 4096 in
+      Q8_0, 9 % for 12288 x 2048 in Q8_0 and 33 % for 8192 x 256 in f16 with
+      two splits. A limit of the rate per shire is therefore not what slows
+      these products, and the distribution remains off. The 272 x 8192 product
+      in f16 takes 99.6 k cycles with the present 432 columns per split,
+      90.7 k with 320, 91.5 k with 192, 92.0 k with 160 and 89.4 k with 144,
+      but 108.9 k with 256, for a reason not known; in Q8_0 78.3 k with the
+      present 416 columns, and 74.3 to 75.6 k with 320 to 160. At about 9 k
+      and 4 k cycles per product the 40 layers would save about 0.5 M cycles
+      per token (1 %), not the 3.7 M above. Within whole tokens of Qwen 4
+      (aifoundry3, 8d89834, 759 to 783 MHz) the token takes 54.0 and 54.5 M
+      cycles with the former splits, 53.4 M with splits of 320 columns, 52.7 M
+      with 192 and 52.9 M with 160, with the same text throughout. Of this the
+      272 x 8192 products account for 0.4 to 0.6 M; the remainder is within the
+      variation between runs. The split policy now estimates the two-level
+      combination as such (`MATVEC_TWO_LEVEL_COMBINE_COST_COLUMNS`) and gives
+      these products 208 columns in f16 and 256 in Q8_0. Matrix-matrix
+      products, whose partial sums one worker adds, retain the former rule. The
+      new default is to be measured on hardware.
+- [ ] Claimed chunks (2026-12-29): compared with 95 bytes per cycle, the products
+      of Qwen 4 lose 25 to 78 k cycles each, about 10 M of the 54 M of a token.
+      Whether the cause is the slowest of the streams or a fixed cost of the
+      phase is not established. `DecodeLauncher::set_matvec_pool` leaves the
+      last columns of every split to be claimed, from counters in L3, by the
+      workers that complete their own first, which can only recover the
+      former. Verified in the emulator (group `pools` of the `decode` example);
+      initially off. The counters use `amoaddg.d` and
+      `amocmpswapg.d`, which no operation of the present kernel has exercised
+      on the device; an earlier barrier of global atomic additions timed out
+      intermittently there (2026-12-19), for a cause not found. A chunk lost
+      in this way ends in NaN and `STATUS_COMBINE_TIMEOUT`, not in a wrong
+      result. The function field of `amocmpswapg.d` is
+      0x79, as in the assembler and the emulator; the page of the instruction in
+      the PRM gives 0x71, which is `amomaxug.d`. The same group on the device
+      is to show whether the products gain, before whole tokens are measured
+      with `--matvec-pool` of et-llama. A product whose splits are of unequal
+      width, such as the stream mixers, has no pool.
+- [x] Advance prefetch (2026-12-29): about 8 M of the 54.8 M cycles of a token
       of Qwen 4 pass in small phases during which DRAM is idle. A worker that
       has completed its part of such a phase may request the first weights of
       its part of the next matrix-vector product, up to 8 phases ahead, before
@@ -408,7 +447,13 @@ Complete; published 2026-12-28.
       100 k in place of 35 k and that of 64 x 2048 in f16 87 k in place of
       17 k. Requests were then made after every phase, products included, and
       competed with the workers still computing. They are now made only after
-      phases that read little from DRAM; this form is to be measured.
+      phases that read little from DRAM. This form is no better (8d89834):
+      55.9 and 57.0 M cycles per token with 1024 and 4096 bytes, against 54.0
+      and 54.5 M without. The products gain (8192 x 256 in f16: 21.7 k cycles
+      in place of 72.8 k at 4096 bytes), but the small phases before them
+      lengthen by more (stream sum 5.3 k to 43.3 k, scaled SiLU 2.9 k to
+      46.9 k, SwiGLU 15.3 k to 67.5 k). The idle time of DRAM is not
+      recovered in this way, and the option remains off.
 - [x] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
       reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
       phases take 53 to 58 M. Part of the difference is due to products of

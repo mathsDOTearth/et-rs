@@ -66,6 +66,7 @@
 
 mod attention;
 mod barrier;
+mod claims;
 mod delta_net;
 mod elementwise;
 mod indexer;

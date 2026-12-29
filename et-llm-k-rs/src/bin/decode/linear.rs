@@ -84,6 +84,17 @@
 //! not seen within the timeout leaves the output line NaN and the launch
 //! returns `STATUS_COMBINE_TIMEOUT`.
 //!
+//! # Claimed chunks
+//!
+//! With a pool (`et_llm::abi::MatvecArgs`, "Pool") the last columns of every
+//! split are chunks that no worker is dealt. A worker that has evaluated the
+//! dealt columns of its item claims chunks from the counter of its own shire
+//! and then from those of `COUNTERS_VISITED - 1` further ones, evaluates each
+//! and publishes its partial sums; only then does it combine or await
+//! others. Every chunk is claimed: the workers of a shire leave its counter
+//! only once it is exhausted. The parts are combined in the two levels of the
+//! column splits.
+//!
 //! # Joined products
 //!
 //! A product of a program whose addend is the output of the product joined
@@ -131,12 +142,14 @@ use et_kernel::timestamp;
 use et_llm::abi::{
     ConvertF16Args, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
     DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, MATVEC_AWAITS_LINE_FLAGS,
-    MATVEC_COMBINE_FAN_IN, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MATVEC_SPREADS_ITEMS,
-    MatvecArgs, Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
-    Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS,
-    ROUTING_SLOTS, RoutedMatvecArgs, matvec_partial_offset, matvec_splits, routed_matvec_slots,
+    MATVEC_COMBINE_FAN_IN, MATVEC_POOL_COUNTER_OFFSET, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES,
+    MATVEC_SPREADS_ITEMS, MatvecArgs, Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES,
+    Q6_K_BLOCK_COLUMNS, Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES,
+    Q8_0_SCALE_EXPONENT_BIAS, ROUTING_SLOTS, RoutedMatvecArgs, matvec_partial_offset, matvec_pool,
+    matvec_splits, routed_matvec_slots,
 };
 
+use crate::claims::claim;
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
 use crate::kquant::{q4_k_partial_sums, q6_k_partial_sums};
 use crate::polling::{pause_before_next_poll, raise_flag};
@@ -371,6 +384,9 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         return STATUS_BAD_ARGUMENTS;
     };
     let worker = product.position(worker);
+    if product.chunks != 0 {
+        return compute_pooled(&product, worker);
+    }
     let splits = product.splits;
     let groups = args.rows as usize / 16;
     let whole_groups = args.whole_groups as usize;
@@ -443,6 +459,100 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
                     status = STATUS_COMBINE_TIMEOUT;
                 }
             }
+        }
+    }
+    status
+}
+
+/// Counters from which each worker claims: that of its own shire, which its
+/// workers exhaust, and those of others, on whose exhaustion nothing depends.
+const COUNTERS_VISITED: usize = 4;
+
+/// Memory for the partial sums that a worker retains whilst it claims.
+#[repr(C, align(64))]
+struct RetainedSums([u32; 16]);
+
+/// As [`compute`], for a product with a pool: the dealt part of `worker`, if
+/// it has one, then chunks of the pool until the counters visited are
+/// exhausted, and then, if the dealt part combines others, the combination.
+///
+/// A worker waits only after it has published every part that it owes, and
+/// every chunk is claimed by a worker that does not yet wait, since each
+/// shire exhausts its own counter: no wait is circular.
+fn compute_pooled(product: &Product, worker: Worker) -> i64 {
+    let args = product.args;
+    let groups = args.rows as usize / 16;
+    let parts_per_split = 1 + product.chunks;
+    let item = (worker.index + worker.count - args.first_worker as usize) % worker.count;
+    let dealt = (item < groups * product.splits).then(|| {
+        (
+            item / product.splits,
+            item % product.splits * parts_per_split,
+        )
+    });
+    let mut retained = RetainedSums([0; 16]);
+    let retained = &raw mut retained as usize;
+
+    if let Some((group, part)) = dealt {
+        // SAFETY: the launcher validated every buffer for the shape; the slot
+        // of the part is written by this worker alone, and `retained` is an
+        // aligned line of its stack.
+        unsafe {
+            product.evaluate_part(group, part);
+            if Stage::of(part) == Stage::Independent {
+                product.publish(group, part);
+            } else {
+                store_ps(0, retained);
+                store_ps(1, retained + HIGH_HALF);
+            }
+        }
+    }
+
+    let shires = args.n_shires as usize;
+    let chunks = groups * product.splits * product.chunks;
+    // An odd step visits distinct counters where the shires are a power of two.
+    let step = worker.minion as usize | 1;
+    for visit in 0..COUNTERS_VISITED.min(shires) {
+        let counter = (worker.shire as usize + visit * step) % shires;
+        let address = product.pool_counter(groups, counter);
+        loop {
+            // SAFETY: the counter lies in the workspace and is altered by
+            // claims alone.
+            let ordinal = unsafe { claim(address, args.epoch) };
+            let chunk = counter + ordinal * shires;
+            if chunk >= chunks {
+                break;
+            }
+            let split = chunk / product.chunks;
+            let part = split % product.splits * parts_per_split + 1 + chunk % product.chunks;
+            let group = split / product.splits;
+            // SAFETY: as above; the chunk was claimed by this worker alone.
+            unsafe {
+                product.evaluate_part(group, part);
+                product.publish(group, part);
+            }
+        }
+    }
+
+    let Some((group, part)) = dealt.filter(|&(_, part)| Stage::of(part) != Stage::Independent)
+    else {
+        return 0;
+    };
+    let mut status = 0;
+    // SAFETY: as above; the slots combined are only read, and the output line
+    // of the group belongs to the worker of part 0 alone.
+    unsafe {
+        load_ps(0, retained);
+        load_ps(1, retained + HIGH_HALF);
+        if !product.combine(group, part) {
+            broadcast_ps_bits(QUIET_NAN_BITS, 0);
+            broadcast_ps_bits(QUIET_NAN_BITS, 1);
+            status = STATUS_COMBINE_TIMEOUT;
+        }
+        if part != 0 {
+            product.publish(group, part);
+        } else if !product.finish(group) {
+            status = STATUS_COMBINE_TIMEOUT;
         }
     }
     status
@@ -572,6 +682,13 @@ struct Product<'a> {
     cols: usize,
     split_columns: usize,
     splits: usize,
+    /// Chunks of each split in the pool, and the columns of each; zero without
+    /// a pool.
+    chunks: usize,
+    chunk_columns: usize,
+    /// Partial sums of each split row group: the splits, or with a pool the
+    /// dealt part and the chunks of every split.
+    parts: usize,
 }
 
 impl<'a> Product<'a> {
@@ -607,6 +724,22 @@ impl<'a> Product<'a> {
         {
             return None;
         }
+        let (chunks, chunk_columns) = matvec_pool(args.links);
+        if chunks != 0 {
+            let items = u64::from(args.rows / 16) * u64::from(splits);
+            let valid = matches!(chunks, 1 | 3 | 7)
+                && chunk_columns != 0
+                && chunk_columns.is_multiple_of(granularity)
+                && chunks * chunk_columns < args.split_columns
+                && args.cols.is_multiple_of(args.split_columns)
+                && args.whole_groups == 0
+                && items <= worker.count as u64
+                && line_aligned(args.workspace)
+                && args.epoch != 0;
+            if !valid {
+                return None;
+            }
+        }
         Some(Self {
             args,
             format,
@@ -614,13 +747,20 @@ impl<'a> Product<'a> {
             cols: args.cols as usize,
             split_columns: args.split_columns as usize,
             splits: splits as usize,
+            chunks: chunks as usize,
+            chunk_columns: chunk_columns as usize,
+            parts: (splits * (1 + chunks)) as usize,
         })
     }
 
     /// Requests into L2 the weights of the items of `worker`, in the order in
     /// which [`compute`] evaluates them, up to `budget` bytes; returns the
     /// bytes of the budget that remain.
+    /// Nothing is requested for a product with a pool.
     fn prefetch_first_weights(&self, worker: Worker, mut budget: usize) -> usize {
+        if self.chunks != 0 {
+            return budget;
+        }
         let groups = self.args.rows as usize / 16;
         let whole_groups = if self.splits == 1 {
             groups
@@ -683,6 +823,43 @@ impl<'a> Product<'a> {
         (first, self.split_columns.min(self.cols - first))
     }
 
+    /// First column and number of columns of part `part` of a product with a
+    /// pool.
+    fn part_columns(&self, part: usize) -> (usize, usize) {
+        let first = part / (1 + self.chunks) * self.split_columns;
+        let dealt = self.split_columns - self.chunks * self.chunk_columns;
+        match part % (1 + self.chunks) {
+            0 => (first, dealt),
+            chunk => (
+                first + dealt + (chunk - 1) * self.chunk_columns,
+                self.chunk_columns,
+            ),
+        }
+    }
+
+    /// Leaves in f0 and f1 the partial sums of part `part` of row group
+    /// `group` of a product with a pool, having made the input current.
+    ///
+    /// # Safety
+    /// The weights and input must be valid for the shape.
+    unsafe fn evaluate_part(&self, group: usize, part: usize) {
+        let columns = self.part_columns(part);
+        // SAFETY: per the caller.
+        unsafe {
+            self.invalidate_input(columns);
+            self.partial_sums(group, columns);
+        }
+    }
+
+    /// Address of counter `counter` of the pool of a product of `groups` row
+    /// groups.
+    fn pool_counter(&self, groups: usize, counter: usize) -> usize {
+        let slots = groups * (self.parts - 1) + counter;
+        self.args.workspace as usize
+            + slots * MATVEC_SLOT_BYTES as usize
+            + MATVEC_POOL_COUNTER_OFFSET as usize
+    }
+
     /// First column and number of columns of the whole product.
     fn all_columns(&self) -> (usize, usize) {
         (0, self.cols)
@@ -725,7 +902,7 @@ impl<'a> Product<'a> {
     /// flag is the following line.
     fn slot(&self, split_group: usize, split: usize) -> usize {
         self.args.workspace as usize
-            + matvec_partial_offset(split_group as u32, split as u32, self.splits as u32) as usize
+            + matvec_partial_offset(split_group as u32, split as u32, self.parts as u32) as usize
     }
 
     /// Writes f0 and f1 to the slot of `(split_group, split)` and makes the slot
@@ -759,11 +936,11 @@ impl<'a> Product<'a> {
     unsafe fn combine(&self, split_group: usize, split: usize) -> bool {
         let (own, totals) = match Stage::of(split) {
             Stage::Independent => return true,
-            Stage::Intermediate => (split + 1..split + COMBINE_FAN_IN, self.splits),
+            Stage::Intermediate => (split + 1..split + COMBINE_FAN_IN, self.parts),
             Stage::Final => (1..COMBINE_FAN_IN, COMBINE_FAN_IN),
         };
-        let own = own.start..own.end.min(self.splits);
-        for source in own.chain((totals..self.splits).step_by(COMBINE_FAN_IN)) {
+        let own = own.start..own.end.min(self.parts);
+        for source in own.chain((totals..self.parts).step_by(COMBINE_FAN_IN)) {
             let slot = self.slot(split_group, source);
             // SAFETY: per the caller; this hart never writes the slot, so
             // invalidating it discards no data.

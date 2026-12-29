@@ -162,20 +162,21 @@ use crate::abi::{
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
     DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
     EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_AWAITS_LINE_FLAGS,
-    MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MATVEC_SPREADS_ITEMS,
-    MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
-    PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES,
-    Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
-    Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS,
-    ROUTED_MATMUL_CONCATENATE, ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES,
-    ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs,
-    ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs,
-    SwigluArgs, attention_batch_workspace_bytes, block_key_bytes, convolution_ring_row_offset,
-    decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
-    delta_rule_record_bytes, delta_rule_state_bytes, delta_rule_workspace_bytes,
-    f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
-    f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes, matmul_workspace_bytes,
-    matvec_line_flags_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
+    MATVEC_COMBINE_FAN_IN, MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES,
+    MATVEC_SPREADS_ITEMS, MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES,
+    Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
+    Q8_0_SCALE_EXPONENT_BIAS, ROUTED_MATMUL_CONCATENATE, ROUTED_MATMUL_MAX_MATRICES,
+    ROUTED_MATMUL_SUM, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs,
+    RoutedMatmulArgs, RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs,
+    StreamNormArgs, StreamSumArgs, SwigluArgs, attention_batch_workspace_bytes, block_key_bytes,
+    convolution_ring_row_offset, decode_attention_chunks, decode_attention_pairs_per_shire,
+    decode_attention_workspace_bytes, delta_rule_record_bytes, delta_rule_state_bytes,
+    delta_rule_workspace_bytes, f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits,
+    f16_matrix_bytes, f16_matrix_word_index, kv_cache_bytes, kv_cache_f16_bytes,
+    matmul_workspace_bytes, matvec_line_flags_bytes, matvec_pool, matvec_pool_links,
+    matvec_pool_workspace_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
     program_args_bytes, program_phase_allowed, program_phase_record_bytes,
     program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
     q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
@@ -680,7 +681,26 @@ impl MatrixFormat {
     /// columns (16 in f16, 32 in Q8_0, 256 in Q4_K and Q6_K) and the same
     /// combining cost in columns.
     pub fn split_columns(self, rows: u32, cols: u32, n_shires: u32) -> u32 {
-        split_columns_in_blocks(self.columns_granularity(), rows, cols, n_shires)
+        split_columns_in_blocks(
+            self.columns_granularity(),
+            rows,
+            cols,
+            n_shires,
+            two_level_combine_cost,
+        )
+    }
+
+    /// As [`split_columns`](Self::split_columns), for the matrix-matrix
+    /// product of [`DecodeLauncher::matmul`], in which one worker adds all the
+    /// partial sums of a line whatever their number.
+    pub fn matmul_split_columns(self, rows: u32, cols: u32, n_shires: u32) -> u32 {
+        split_columns_in_blocks(
+            self.columns_granularity(),
+            rows,
+            cols,
+            n_shires,
+            serial_combine_cost,
+        )
     }
 }
 
@@ -1284,6 +1304,14 @@ impl ProgramProduct {
 fn product_items(args: &MatvecArgs) -> (u32, u64) {
     let groups = args.rows / DECODE_BLOCK;
     let splits = matvec_splits(args.cols, args.split_columns);
+    let (chunks, _) = matvec_pool(args.links);
+    if chunks != 0 {
+        let parts = splits * (1 + chunks);
+        return (
+            groups * splits,
+            matvec_pool_workspace_bytes(args.rows, parts, args.n_shires),
+        );
+    }
     if splits == 1 {
         return (groups, 0);
     }
@@ -1454,6 +1482,57 @@ pub fn split_matvec_args(args: MatvecArgs, split: MatvecSplit) -> Result<MatvecA
         whole_groups: split.whole_groups,
         ..args
     })
+}
+
+/// The part of a matrix-vector product that the workers claim rather than are
+/// dealt (see [`MatvecArgs`], "Pool").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatvecPool {
+    /// Percentage of the mean load of a worker, the columns of the product
+    /// divided by the workers, that is claimed: a split keeps at most the
+    /// remainder. At most 90; zero for no pool.
+    pub percent: u32,
+    /// Chunks into which the claimed columns of each split are divided: 1, 3
+    /// or 7, so that the parts of a split divide [`MATVEC_COMBINE_FAN_IN`].
+    pub chunks: u32,
+}
+
+impl MatvecPool {
+    /// No pool: every item is dealt.
+    pub const NONE: Self = Self {
+        percent: 0,
+        chunks: 1,
+    };
+
+    /// Columns of each chunk of the pool of `args`, a product in `format`; zero
+    /// if the product admits no pool: with whole row groups, splits of
+    /// unequal width, more items than workers, or splits too narrow to
+    /// leave a dealt column.
+    fn chunk_columns(self, args: &MatvecArgs, format: MatrixFormat) -> u32 {
+        let workers = u64::from(args.n_shires * MINIONS_PER_SHIRE);
+        let groups = u64::from(args.rows / DECODE_BLOCK);
+        let splits = matvec_splits(args.cols, args.split_columns);
+        let admissible = self.percent != 0
+            && args.whole_groups == 0
+            && args.cols.is_multiple_of(args.split_columns)
+            && groups * u64::from(splits) <= workers;
+        if !admissible {
+            return 0;
+        }
+        let load = groups * u64::from(args.cols);
+        let dealt = load * u64::from(100 - self.percent) / (100 * workers);
+        let claimed = u64::from(args.split_columns).saturating_sub(dealt) as u32;
+        let granularity = format.columns_granularity();
+        let units = (claimed / self.chunks + granularity / 2) / granularity;
+        // The width is encoded in 8 bits, in units of DECODE_BLOCK.
+        let widest = 255 * DECODE_BLOCK / granularity;
+        let columns = units.clamp(1, widest) * granularity;
+        if columns * self.chunks < args.split_columns {
+            columns
+        } else {
+            0
+        }
+    }
 }
 
 /// The vectors of a batch of tokens in device memory: one vector per token at
@@ -1724,6 +1803,36 @@ pub const DEFAULT_ROUTED_DIRECT_TOKENS: u32 = 2;
 /// 1152 x 896 54.3 k against 57.6 k.
 const MATVEC_COMBINE_COST_COLUMNS: u64 = 16;
 
+/// As [`MATVEC_COMBINE_COST_COLUMNS`], for each addition on the longest
+/// chain of a product of more than [`MATVEC_COMBINE_FAN_IN`] splits, whose
+/// partial sums are combined in two levels. Calibrated on the 272 x 8192
+/// products of a 35B-parameter model on aifoundry3 (32 shires, 2026-12-29):
+/// within whole tokens they took 67.4 k, 69.0 k and 67.2 k cycles in f16 in
+/// splits of 320, 192 and 160 columns, against 79.0 k to 79.5 k in splits of
+/// 432, and 49.8 k, 45.6 k and 51.5 k in Q8_0, against 50.9 k to 51.2 k in
+/// splits of 416. The minimum is flat, and the constant places the choice
+/// within it, at 208 and 256 columns.
+const MATVEC_TWO_LEVEL_COMBINE_COST_COLUMNS: u64 = 32;
+
+/// Estimated cost of combining the partial sums of `splits` splits by one
+/// worker, in the units of [`MATVEC_COMBINE_COST_COLUMNS`].
+fn serial_combine_cost(splits: u64) -> u64 {
+    splits.saturating_sub(1) * MATVEC_COMBINE_COST_COLUMNS
+}
+
+/// As [`serial_combine_cost`], for the matrix-vector product: up to
+/// [`MATVEC_COMBINE_FAN_IN`] partial sums are added by one worker; more are
+/// added in groups of that number, whose sums one worker then adds.
+fn two_level_combine_cost(splits: u64) -> u64 {
+    let fan_in = u64::from(MATVEC_COMBINE_FAN_IN);
+    if splits <= fan_in {
+        serial_combine_cost(splits)
+    } else {
+        let longest_chain = (fan_in - 1) + (splits.div_ceil(fan_in) - 1);
+        longest_chain * MATVEC_TWO_LEVEL_COMBINE_COST_COLUMNS
+    }
+}
+
 /// Number of row groups beyond which [`matvec_split_columns`] leaves a
 /// matrix-vector product unsplit because, streamed by one worker each, they
 /// already draw close to the DRAM bandwidth of the device; splitting such a
@@ -1774,12 +1883,14 @@ pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 2048;
 ///
 /// A product of `G = rows / 16` row groups and `B = cols / 16` column blocks,
 /// divided into `S` splits of `c = ceil(B / S)` blocks, runs on `W = 32
-/// n_shires` workers, and the worker of split 0 of each group then combines
-/// `S - 1` partial sums. The policy chooses the `c` that minimises the
-/// estimated critical path
+/// n_shires` workers, and the partial sums of each group are then combined:
+/// by the worker of split 0 for at most `F` splits (`F` =
+/// [`MATVEC_COMBINE_FAN_IN`]), and in two levels for more. The policy chooses
+/// the `c` that minimises the estimated critical path
 ///
 /// ```text
-/// 16 c + (S - 1) k      k = MATVEC_COMBINE_COST_COLUMNS
+/// 16 c + 16 (S - 1)                          S <= F
+/// 16 c + 32 ((F - 1) + (ceil(S / F) - 1))    S > F
 /// ```
 ///
 /// subject to `G S <= W`, so that the items run in one round, preferring
@@ -1804,7 +1915,7 @@ pub const DEFAULT_DELTA_RULE_PREFETCH_LEAD_BYTES: u32 = 2048;
 /// `rows` and `cols` must be multiples of 16 and `n_shires` nonzero, as the
 /// argument builders require; other values return `cols`.
 pub fn matvec_split_columns(rows: u32, cols: u32, n_shires: u32) -> u32 {
-    split_columns_in_blocks(DECODE_BLOCK, rows, cols, n_shires)
+    split_columns_in_blocks(DECODE_BLOCK, rows, cols, n_shires, two_level_combine_cost)
 }
 
 /// Row groups of a `rows`-row matrix-vector product on `n_shires` shires
@@ -1824,9 +1935,16 @@ pub fn matvec_whole_groups(rows: u32, n_shires: u32) -> u32 {
 }
 
 /// The policy of [`matvec_split_columns`] with column blocks of `block`
-/// columns, the estimated critical path being `block c + (S - 1) k`;
-/// `cols` must be a multiple of `block`.
-fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u32 {
+/// columns, the estimated critical path being `block c` plus the
+/// `combine_cost` of the number of splits; `cols` must be a multiple of
+/// `block`.
+fn split_columns_in_blocks(
+    block: u32,
+    rows: u32,
+    cols: u32,
+    n_shires: u32,
+    combine_cost: fn(u64) -> u64,
+) -> u32 {
     let split_groups = rows / DECODE_BLOCK - matvec_whole_groups(rows, n_shires);
     let groups = u64::from(split_groups);
     let blocks = cols / block;
@@ -1841,7 +1959,7 @@ fn split_columns_in_blocks(block: u32, rows: u32, cols: u32, n_shires: u32) -> u
         if groups * splits > workers {
             break;
         }
-        let cost = u64::from(blocks_per_split * block) + (splits - 1) * MATVEC_COMBINE_COST_COLUMNS;
+        let cost = u64::from(blocks_per_split * block) + combine_cost(splits);
         if cost < best.0 {
             best = (cost, blocks_per_split);
         }
@@ -1904,6 +2022,25 @@ impl MatvecSplitPolicy {
             Self::Unsplit => (0, cols),
             Self::Columns(columns) => (0, columns.min(cols)),
             Self::LastRound(columns) => (matvec_whole_groups(rows, n_shires), columns.min(cols)),
+        }
+    }
+
+    /// As [`split`](Self::split), for the matrix-matrix product of
+    /// [`DecodeLauncher::matmul`]: [`Auto`](Self::Auto) gives the columns of
+    /// [`MatrixFormat::matmul_split_columns`].
+    pub fn matmul_split(
+        self,
+        format: MatrixFormat,
+        rows: u32,
+        cols: u32,
+        n_shires: u32,
+    ) -> (u32, u32) {
+        match self {
+            Self::Auto => (
+                matvec_whole_groups(rows, n_shires),
+                format.matmul_split_columns(rows, cols, n_shires),
+            ),
+            _ => self.split(format, rows, cols, n_shires),
         }
     }
 }
@@ -4686,6 +4823,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     advance_prefetch_bytes: Cell<u32>,
     /// Whether few items of a matrix-vector product occupy every shire.
     spread_matvec_items: Cell<bool>,
+    matvec_pool: Cell<MatvecPool>,
     /// Whether programs join independent matrix-vector products.
     joined_products: Cell<bool>,
     matmul_workspace: DeviceRegion,
@@ -4755,6 +4893,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_prefetch_lead_bytes: Cell::new(0),
             advance_prefetch_bytes: Cell::new(0),
             spread_matvec_items: Cell::new(false),
+            matvec_pool: Cell::new(MatvecPool::NONE),
             joined_products: Cell::new(true),
             matmul_workspace,
             matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
@@ -4975,6 +5114,72 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.spread_matvec_items.set(spread);
     }
 
+    /// The part of subsequent matrix-vector products that the workers claim;
+    /// initially [`MatvecPool::NONE`].
+    pub fn matvec_pool(&self) -> MatvecPool {
+        self.matvec_pool.get()
+    }
+
+    /// Sets the part of subsequent matrix-vector products that the workers
+    /// claim rather than are dealt, in those that admit it. The results
+    /// depend on `pool`, through rounding, but not on the order of the claims.
+    ///
+    /// # Errors
+    /// [`Error::Limit`] for a percentage above 90 or chunks other than 1, 3 or
+    /// 7.
+    pub fn set_matvec_pool(&self, pool: MatvecPool) -> Result<()> {
+        if pool.percent > 90 || !matches!(pool.chunks, 1 | 3 | 7) {
+            return Err(limit(format!(
+                "a pool of {} % in {} chunks; at most 90 % in 1, 3 or 7 chunks",
+                pool.percent, pool.chunks
+            )));
+        }
+        self.matvec_pool.set(pool);
+        Ok(())
+    }
+
+    /// `args`, a product with the workspace of this launcher at its disposal,
+    /// with the pool of [`matvec_pool`](Self::matvec_pool) if it admits one.
+    /// `reads` are the buffers that `args` does not describe.
+    fn with_pool(&self, args: MatvecArgs, reads: &[Extent]) -> Result<MatvecArgs> {
+        let pool = self.matvec_pool.get();
+        let Some(format) = MatrixFormat::of_operator(args.operator) else {
+            return Ok(args);
+        };
+        let columns = pool.chunk_columns(&args, format);
+        if columns == 0 {
+            return Ok(args);
+        }
+        let epoch = if args.epoch == 0 {
+            next_launch_epoch()
+        } else {
+            args.epoch
+        };
+        let pooled = MatvecArgs {
+            links: args.links | matvec_pool_links(pool.chunks, columns),
+            epoch,
+            workspace: self.matvec_workspace.addr,
+            ..args
+        };
+        let (_, required) = product_items(&pooled);
+        if required > self.matvec_workspace.size {
+            return Ok(args);
+        }
+        let workspace = Extent::new("workspace", pooled.workspace, required).check()?;
+        let product = ProgramProduct::of_matrix(args);
+        // The weights of a routed product are among `reads`.
+        for buffer in product
+            .addend()
+            .into_iter()
+            .chain([product.output()])
+            .chain([Extent::new("input", args.input, u64::from(args.cols) * 4)])
+            .chain(reads.iter().copied())
+        {
+            workspace.check_disjoint(buffer)?;
+        }
+        Ok(pooled)
+    }
+
     /// The links of a matrix-vector product that no other joins.
     fn matvec_links(&self) -> u32 {
         if self.spread_matvec_items.get() {
@@ -5018,6 +5223,14 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     pub fn matvec_split_columns(&self, format: MatrixFormat, rows: u32, cols: u32) -> u32 {
         self.matvec_split_policy_of(rows, cols)
             .split(format, rows, cols, self.n_shires)
+            .1
+    }
+
+    /// As [`matvec_split_columns`](Self::matvec_split_columns), for
+    /// [`matmul`](Self::matmul); see [`MatvecSplitPolicy::matmul_split`].
+    pub fn matmul_split_columns(&self, format: MatrixFormat, rows: u32, cols: u32) -> u32 {
+        self.matvec_split_policy_of(rows, cols)
+            .matmul_split(format, rows, cols, self.n_shires)
             .1
     }
 
@@ -5069,7 +5282,12 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             epoch: next_launch_epoch(),
             workspace: self.matvec_workspace,
         };
-        split_matvec_args(args, split)
+        let weights = Extent::new(
+            "weights",
+            weights.address,
+            weights.format.matrix_bytes(rows, cols),
+        );
+        self.with_pool(split_matvec_args(args, split)?, &[weights])
     }
 
     /// The arguments of a matrix-matrix product, split as a matrix-vector
@@ -5096,7 +5314,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         split_matmul_args(
             args,
             self.matvec_whole_groups(rows, cols),
-            self.matvec_split_columns(weights.format, rows, cols),
+            self.matmul_split_columns(weights.format, rows, cols),
             self.matmul_workspace,
         )
     }
@@ -5145,6 +5363,11 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             routed_matvec_args(self.n_shires, weights, slots, combination, buffers, split)?;
         args.product.prefetch_lead_bytes = self.matvec_prefetch_lead_bytes.get();
         args.product.links = self.matvec_links();
+        let reads = [
+            Extent::new("weights", weights.matrix.address, weights.bytes()),
+            Extent::new("routing", buffers.routing, ROUTING_BYTES),
+        ];
+        args.product = self.with_pool(args.product, &reads)?;
         Ok(args)
     }
 
@@ -5280,7 +5503,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     /// `weights` with the vector of each of `tokens` tokens; see
     /// [`matmul_args`] and [`split_matmul_args`]. The product is split over
     /// its columns under the policy of the matrix-vector product of its
-    /// shape ([`matvec_split_policy_of`](Self::matvec_split_policy_of)).
+    /// shape ([`matvec_split_policy_of`](Self::matvec_split_policy_of)), as
+    /// [`matmul_split_columns`](Self::matmul_split_columns) gives.
     ///
     /// # Errors
     /// As [`matmul_args`] and [`split_matmul_args`]; [`Error::Limit`] when a
@@ -8455,12 +8679,37 @@ mod tests {
     }
 
     #[test]
+    fn split_policy_follows_the_combination_of_the_partial_sums() {
+        // The stream mixers of a 35B-parameter model: 40 and 32 splits,
+        // combined in two levels by the matrix-vector product, against 19
+        // and 20 added by one worker in the matrix-matrix product.
+        let (f16, q8_0) = (MatrixFormat::F16, MatrixFormat::Q8_0);
+        assert_eq!(f16.split_columns(272, 8192, 32), 208);
+        assert_eq!(q8_0.split_columns(272, 8192, 32), 256);
+        assert_eq!(f16.matmul_split_columns(272, 8192, 32), 432);
+        assert_eq!(q8_0.matmul_split_columns(272, 8192, 32), 416);
+        // At most eight splits: one rule for both.
+        for (rows, cols) in [(896, 896), (2048, 4096), (8192, 256), (4864, 896)] {
+            assert_eq!(
+                f16.split_columns(rows, cols, 32),
+                f16.matmul_split_columns(rows, cols, 32)
+            );
+        }
+        for splits in 1..=u64::from(MATVEC_COMBINE_FAN_IN) {
+            assert_eq!(two_level_combine_cost(splits), serial_combine_cost(splits));
+        }
+        assert_eq!(two_level_combine_cost(9), 8 * 32);
+        assert_eq!(two_level_combine_cost(40), 11 * 32);
+    }
+
+    #[test]
     fn q8_0_split_policy_divides_whole_blocks() {
         let format = MatrixFormat::Q8_0;
         // Qwen2.5 0.5B on 32 shires, as calibrated on aifoundry3.
         assert_eq!(format.split_columns(896, 896, 32), 128);
         assert_eq!(format.split_columns(1152, 896, 32), 128);
-        assert_eq!(format.split_columns(896, 4864, 32), 288);
+        assert_eq!(format.split_columns(896, 4864, 32), 320);
+        assert_eq!(format.matmul_split_columns(896, 4864, 32), 288);
         assert_eq!(format.split_columns(9728, 896, 32), 896);
         assert_eq!(format.split_columns(512, 896, 1), 896);
         for n_shires in [1, 2, 7, 32] {
@@ -8901,6 +9150,67 @@ mod tests {
     }
 
     #[test]
+    fn pools_claim_whole_blocks_of_equal_splits() {
+        // Products of two splits per row group, one for each worker.
+        let product = |rows, cols, split_columns| MatvecArgs {
+            split_columns,
+            ..matvec_f16_args(32, BASE, BASE, None, BASE + 0x1000_0000, rows, cols).unwrap()
+        };
+        let columns = |percent, chunks, format, args: &MatvecArgs| {
+            MatvecPool { percent, chunks }.chunk_columns(args, format)
+        };
+        let args = product(8192, 2048, 1024);
+        assert_eq!(columns(25, 1, MatrixFormat::F16, &args), 256);
+        assert_eq!(columns(25, 3, MatrixFormat::F16, &args), 80);
+        assert_eq!(columns(25, 3, MatrixFormat::Q8_0, &args), 96);
+        assert_eq!(columns(25, 1, MatrixFormat::Q4_K, &args), 256);
+        // At least one block per chunk, but never the whole of a split.
+        assert_eq!(columns(25, 3, MatrixFormat::Q4_K, &args), 256);
+        assert_eq!(columns(25, 7, MatrixFormat::Q4_K, &args), 0);
+        assert_eq!(MatvecPool::NONE.chunk_columns(&args, MatrixFormat::F16), 0);
+        // Half of the workers have no item: the pool includes their load.
+        let args = product(4096, 2048, 1024);
+        assert_eq!(columns(25, 1, MatrixFormat::F16, &args), 640);
+        // Splits of unequal width, whole groups, more items than workers.
+        assert_eq!(
+            columns(25, 1, MatrixFormat::F16, &product(272, 8192, 208)),
+            0
+        );
+        let whole = MatvecArgs {
+            whole_groups: 1,
+            ..args
+        };
+        assert_eq!(columns(25, 1, MatrixFormat::F16, &whole), 0);
+        assert_eq!(
+            columns(25, 1, MatrixFormat::F16, &product(16_384, 2048, 1024)),
+            0
+        );
+    }
+
+    #[test]
+    fn pools_are_encoded_in_the_links_and_occupy_a_counter_per_shire() {
+        for (chunks, columns) in [(1, 16), (3, 256), (7, 255 * 16)] {
+            let links = matvec_pool_links(chunks, columns) | MATVEC_SPREADS_ITEMS;
+            assert_eq!(matvec_pool(links), (chunks, columns));
+        }
+        assert_eq!(
+            matvec_pool(MATVEC_JOINS_NEXT | MATVEC_SPREADS_ITEMS),
+            (0, 0)
+        );
+        assert_eq!(matvec_pool_links(0, 256), 0);
+        let args = MatvecArgs {
+            split_columns: 128,
+            links: matvec_pool_links(3, 16),
+            ..matvec_f16_args(2, BASE, BASE, None, BASE + 0x10_0000, 32, 256).unwrap()
+        };
+        // Two row groups of two splits, each split of four parts.
+        assert_eq!(
+            product_items(&args),
+            (4, matvec_workspace_bytes(32, 8) + 2 * MATVEC_SLOT_BYTES)
+        );
+    }
+
+    #[test]
     fn split_arguments_size_the_workspace_for_the_split_row_groups() {
         let (rows, cols) = (160, 96);
         let (weights, input, output) = (BASE, BASE + 0x10000, BASE + 0x20000);
@@ -9066,7 +9376,8 @@ mod tests {
             for format in [MatrixFormat::F16, MatrixFormat::Q8_0, MatrixFormat::Q4_K] {
                 for (rows, cols) in [(256, 1024), (1024, 4096), (4864, 768), (17408, 1024)] {
                     let split_rows = rows - matvec_whole_groups(rows, n_shires) * DECODE_BLOCK;
-                    let splits = matvec_splits(cols, format.split_columns(rows, cols, n_shires));
+                    let splits =
+                        matvec_splits(cols, format.matmul_split_columns(rows, cols, n_shires));
                     assert!(
                         matmul_workspace_bytes(split_rows, MATMUL_MAX_TOKENS, splits)
                             <= matmul_split_workspace_capacity(n_shires)

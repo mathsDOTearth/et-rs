@@ -152,7 +152,7 @@ fn matmul_case(
     token_counts: &[u32],
 ) -> Result<()> {
     bench.launcher.set_matvec_split_policy(policy);
-    let split_columns = bench.launcher.matvec_split_columns(format, rows, cols);
+    let split_columns = bench.launcher.matmul_split_columns(format, rows, cols);
     let splits = matvec_splits(cols, split_columns);
     let split_rows = rows - 16 * bench.launcher.matvec_whole_groups(rows, cols);
     let capacity = matmul_split_workspace_capacity(bench.n_shires);
@@ -367,7 +367,7 @@ fn matmul_timing_case(bench: &Bench, format: MatrixFormat, rows: u32, cols: u32)
     let output = bench.dev.upload(&unwritten)?;
     let splits = matvec_splits(
         cols,
-        bench.launcher.matvec_split_columns(format, rows, cols),
+        bench.launcher.matmul_split_columns(format, rows, cols),
     );
     let reference: Vec<(f64, f64)> = inputs
         .chunks_exact(cols as usize)
