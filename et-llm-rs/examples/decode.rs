@@ -152,7 +152,7 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
@@ -162,7 +162,10 @@
 //! `divisions`, only the timing of attention in chunks of several lengths; with
 //! `joined`, only the products that a program runs without a barrier between
 //! them; with
-//! `deferred`, only the evaluations of tokens that are withdrawn. For
+//! `deferred`, only the evaluations of tokens that are withdrawn; with
+//! `programs`, only the mixture and the stream mixers as programs, whose
+//! matrix-vector products follow other operators, which requires at least 8
+//! shires for the workspace. For
 //! `routed`, `batch` and `attention` the small shapes are run for `tokens`
 //! tokens alone if that number is given.
 //!
@@ -434,7 +437,7 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments.next().expect(
         "usage: decode <decode-rs> [n_shires] \
-             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred]",
+             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs]",
     );
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
@@ -511,10 +514,17 @@ fn main() -> Result<()> {
             deferred_cases(&bench, &mut outcomes)?;
             return summary(&outcomes);
         }
+        Some("programs") => {
+            let outcomes = [
+                mixture_program_case(&bench, 5)?,
+                stream_program_case(&bench, 5)?,
+            ];
+            return summary(&outcomes);
+        }
         Some(other) => {
             panic!(
                 "unknown group of cases {other:?}: matmul, routed, batch, attention, divisions, \
-                 joined or deferred may be selected"
+                 joined, deferred or programs may be selected"
             )
         }
     }
@@ -3750,6 +3760,13 @@ fn scaled_swiglu_case(
     Ok(check.report(&bench.timing(&result, None)))
 }
 
+/// Bytes of weights that each worker requests in advance of a product
+/// (`DecodeLauncher::set_advance_prefetch_bytes`) for token `token` of the
+/// cases of programs: none, part of an item, or more than an item.
+fn advance_prefetch(token: usize) -> u32 {
+    [0, 1024, 4096, 1 << 17][token % 4]
+}
+
 /// The mixture of a 35B-parameter model (width 2048, 8 experts of 512 and a
 /// shared one, in Q4_K and Q8_0) as one program over `tokens` tokens of
 /// random input, its experts selected from 16.
@@ -3826,6 +3843,9 @@ fn mixture_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
         let gate_up = bench.nan_buffer(2 * gated_length)?;
         let gated = bench.nan_buffer(gated_length)?;
 
+        bench
+            .launcher
+            .set_advance_prefetch_bytes(advance_prefetch(token));
         let mut program = bench.launcher.program();
         program.matvec(
             router.array.matrix,
@@ -4209,6 +4229,9 @@ fn stream_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
             });
         }
 
+        bench
+            .launcher
+            .set_advance_prefetch_bytes(advance_prefetch(token));
         let mut program = bench.launcher.program();
         let mut addend = None;
         for buffers in &mixers {

@@ -113,6 +113,10 @@
 //! slower than a rolling one. The hart never waits for a prefetch: the
 //! prefetched data are read-only weights, and a prefetch still in flight
 //! at the end of the launch moves unchanged data.
+//!
+//! In a program the first weights of a product may also be requested during
+//! the phases that precede it ([`prefetch_matvec`],
+//! [`prefetch_routed_matvec`]; see [`crate::program`]).
 
 use core::ptr::read_volatile;
 
@@ -272,10 +276,46 @@ pub fn matvec(args: &MatvecArgs, format: WeightFormat, worker: Worker) -> i64 {
 /// `DECODE_OPERATOR_ROUTED_MATVEC`: as [`matvec`], for the matrix composed
 /// of those that the routing record selects.
 pub fn routed_matvec(args: &RoutedMatvecArgs, worker: Worker) -> i64 {
-    let product = &args.product;
-    let Some(format) = WeightFormat::of_operator(product.operator) else {
-        return STATUS_BAD_ARGUMENTS;
+    match routed_weights(args) {
+        Some((format, weights)) => compute(&args.product, format, weights, worker),
+        None => STATUS_BAD_ARGUMENTS,
+    }
+}
+
+/// Requests into L2 the first weights that `worker` reads in the product
+/// `args`, at most `budget` bytes, in the order of its items; returns the
+/// bytes of the budget that remain. Nothing is requested for arguments that
+/// the product itself rejects.
+pub fn prefetch_matvec(
+    args: &MatvecArgs,
+    format: WeightFormat,
+    worker: Worker,
+    budget: usize,
+) -> usize {
+    let weights = Weights::Matrix {
+        cols: args.cols as usize,
     };
+    match Product::new(args, format, weights, worker) {
+        Some(product) => product.prefetch_first_weights(worker, budget),
+        None => budget,
+    }
+}
+
+/// As [`prefetch_matvec`], for a routed product whose routing record is
+/// final.
+pub fn prefetch_routed_matvec(args: &RoutedMatvecArgs, worker: Worker, budget: usize) -> usize {
+    routed_weights(args)
+        .and_then(|(format, weights)| Product::new(&args.product, format, weights, worker))
+        .map_or(budget, |product| {
+            product.prefetch_first_weights(worker, budget)
+        })
+}
+
+/// The format and the placement of the weights of a routed product, whose
+/// routing record is read; `None` for invalid arguments or indices.
+fn routed_weights(args: &RoutedMatvecArgs) -> Option<(WeightFormat, Weights)> {
+    let product = &args.product;
+    let format = WeightFormat::of_operator(product.operator)?;
     let slots = routed_matvec_slots(
         product.rows,
         product.cols,
@@ -295,7 +335,7 @@ pub fn routed_matvec(args: &RoutedMatvecArgs, worker: Worker) -> i64 {
                 && product.split_columns != 0
                 && args.matrix_columns.is_multiple_of(product.split_columns)));
     if !valid {
-        return STATUS_BAD_ARGUMENTS;
+        return None;
     }
     let mut experts = [0_u32; ROUTING_SLOTS];
     // SAFETY: the launcher validated the routing record, whose first line
@@ -310,7 +350,7 @@ pub fn routed_matvec(args: &RoutedMatvecArgs, worker: Worker) -> i64 {
         .iter()
         .any(|&expert| expert >= args.matrices)
     {
-        return STATUS_BAD_ARGUMENTS;
+        return None;
     }
     let weights = Weights::Routed {
         experts,
@@ -318,46 +358,19 @@ pub fn routed_matvec(args: &RoutedMatvecArgs, worker: Worker) -> i64 {
         groups: args.matrix_rows as usize / 16,
         cols: args.matrix_columns as usize,
     };
-    compute(product, format, weights, worker)
+    Some((format, weights))
 }
 
 /// The items of `worker` of the product `args`, whose matrix is `weights` in
 /// `format`.
 fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Worker) -> i64 {
-    let granularity = format.columns_granularity();
-    let valid = whole_lines(args.rows)
-        && args.cols != 0
-        && args.cols.is_multiple_of(granularity)
-        && args.split_columns != 0
-        && args.split_columns.is_multiple_of(granularity)
-        && args.split_columns <= args.cols
-        && line_aligned(args.weights)
-        && line_aligned(args.input)
-        && line_aligned(args.output)
-        && (args.addend == 0 || line_aligned(args.addend))
-        && (args.first_worker as usize) < worker.count
-        && line_flags_valid(args);
-    if !valid {
+    let Some(product) = Product::new(args, format, weights, worker) else {
         return STATUS_BAD_ARGUMENTS;
-    }
-    let splits = matvec_splits(args.cols, args.split_columns);
-    if splits > 1 && (!line_aligned(args.workspace) || args.epoch == 0) {
-        return STATUS_BAD_ARGUMENTS;
-    }
-    let product = Product {
-        args,
-        format,
-        weights,
-        cols: args.cols as usize,
-        split_columns: args.split_columns as usize,
-        splits: splits as usize,
     };
+    let splits = product.splits;
     let groups = args.rows as usize / 16;
     let whole_groups = args.whole_groups as usize;
     let first_worker = args.first_worker as usize;
-    if splits > 1 && whole_groups > groups {
-        return STATUS_BAD_ARGUMENTS;
-    }
 
     if splits == 1 {
         let mut groups_of_worker = worker.items_from(first_worker, groups).peekable();
@@ -537,7 +550,93 @@ struct Product<'a> {
     splits: usize,
 }
 
-impl Product<'_> {
+impl<'a> Product<'a> {
+    /// The product `args`, whose matrix is `weights` in `format`; `None` for
+    /// invalid arguments.
+    fn new(
+        args: &'a MatvecArgs,
+        format: WeightFormat,
+        weights: Weights,
+        worker: Worker,
+    ) -> Option<Self> {
+        let granularity = format.columns_granularity();
+        let valid = whole_lines(args.rows)
+            && args.cols != 0
+            && args.cols.is_multiple_of(granularity)
+            && args.split_columns != 0
+            && args.split_columns.is_multiple_of(granularity)
+            && args.split_columns <= args.cols
+            && line_aligned(args.weights)
+            && line_aligned(args.input)
+            && line_aligned(args.output)
+            && (args.addend == 0 || line_aligned(args.addend))
+            && (args.first_worker as usize) < worker.count
+            && line_flags_valid(args);
+        if !valid {
+            return None;
+        }
+        let splits = matvec_splits(args.cols, args.split_columns);
+        if splits > 1
+            && (!line_aligned(args.workspace)
+                || args.epoch == 0
+                || args.whole_groups > args.rows / 16)
+        {
+            return None;
+        }
+        Some(Self {
+            args,
+            format,
+            weights,
+            cols: args.cols as usize,
+            split_columns: args.split_columns as usize,
+            splits: splits as usize,
+        })
+    }
+
+    /// Requests into L2 the weights of the items of `worker`, in the order in
+    /// which [`compute`] evaluates them, up to `budget` bytes; returns the
+    /// bytes of the budget that remain.
+    fn prefetch_first_weights(&self, worker: Worker, mut budget: usize) -> usize {
+        let groups = self.args.rows as usize / 16;
+        let whole_groups = if self.splits == 1 {
+            groups
+        } else {
+            self.args.whole_groups as usize
+        };
+        let items = whole_groups + (groups - whole_groups) * self.splits;
+        let matrix = self.args.weights as usize;
+        // The items of split 0 follow all others.
+        for combining in [false, true] {
+            for item in worker.items_from(self.args.first_worker as usize, items) {
+                let (group, columns, combines) = if item < whole_groups {
+                    (item, self.all_columns(), false)
+                } else {
+                    let split = (item - whole_groups) % self.splits;
+                    (
+                        whole_groups + (item - whole_groups) / self.splits,
+                        self.columns(split),
+                        split == 0,
+                    )
+                };
+                if combines != combining {
+                    continue;
+                }
+                let (start, end) = self.weights.range(self.format, group, columns);
+                let bytes = (end - start).min(budget);
+                // SAFETY: the launcher validated the matrix for the shape, and
+                // the range lies within it; weights are only read.
+                unsafe {
+                    RollingPrefetch::start(matrix + start, matrix + start + bytes, bytes);
+                }
+                budget -= bytes;
+                if budget == 0 {
+                    return 0;
+                }
+            }
+        }
+        budget
+    }
+
     /// First column and number of columns of split `split`.
     fn columns(&self, split: usize) -> (usize, usize) {
         let first = split * self.split_columns;

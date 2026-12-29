@@ -2606,6 +2606,16 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// its items of a product before it begins the next, and the items of a product
 /// that raises flags await only partial sums of that product, so that no wait
 /// is circular.
+///
+/// # Advance prefetch
+/// When `advance_prefetch_bytes` is nonzero, a worker that has completed its
+/// part of a phase requests into L2, before the barrier, the first weights of
+/// its items of the next matrix-vector product, or group of joined products,
+/// if one lies within [`PROGRAM_ADVANCE_PREFETCH_PHASES`] phases: at most that
+/// many bytes, once for each product or group. The search ends at an attention
+/// or a matrix-matrix product, which read much from DRAM themselves, and a
+/// routed product is considered only once its routing record is final. The
+/// results do not depend on the prefetch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
@@ -2615,8 +2625,9 @@ pub struct ProgramArgs {
     pub n_shires: u32,
     /// Phases; nonzero and at most [`PROGRAM_MAX_PHASES`].
     pub phases: u32,
-    /// Reserved; zero.
-    pub reserved: u32,
+    /// Greatest number of bytes of weights that a worker requests in advance
+    /// of a matrix-vector product; zero for none.
+    pub advance_prefetch_bytes: u32,
     /// Device address of the record, [`PROGRAM_RECORD_BYTES`] bytes; zero
     /// for none.
     pub record: u64,
@@ -2637,6 +2648,10 @@ pub const PROGRAM_TABLE_OFFSET: usize = 64;
 pub const PROGRAM_PHASE_BYTES: usize = 128;
 /// Largest number of phases in a program.
 pub const PROGRAM_MAX_PHASES: u32 = 2048;
+/// Phases after a phase among which its workers search for a matrix-vector
+/// product whose first weights they request in advance
+/// ([`ProgramArgs::advance_prefetch_bytes`]).
+pub const PROGRAM_ADVANCE_PREFETCH_PHASES: u32 = 8;
 /// Bytes of the record of a program: a phase count and a cycle total (two
 /// u64) for each operator code, rounded up to whole lines.
 pub const PROGRAM_RECORD_BYTES: u64 = (DECODE_OPERATORS as u64 * 16).div_ceil(64) * 64;

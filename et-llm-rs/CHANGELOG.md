@@ -58,7 +58,14 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   fewer cycles per token for 32 tokens than for one, and 5.1 to 5.7 times
   fewer for 64. `DecodeLauncher::set_routed_direct_tokens`
   (`RoutedMatmulArgs::direct_tokens`) selects matrix-vector products for the
-  matrices that at most a given number of tokens name; it is initially zero.
+  matrices that at most a given number of tokens name. The default of one
+  (`DEFAULT_ROUTED_DIRECT_TOKENS`) takes 0.92, 0.77 and 0.85 of the cycles of
+  the matrix-matrix products alone at 2, 3 and 4 tokens on aifoundry3.
+- `DecodeLauncher::set_advance_prefetch_bytes`: a worker that has completed its
+  part of a phase of a program requests up to this number of bytes of its
+  weights of the next matrix-vector product, up to
+  `PROGRAM_ADVANCE_PREFETCH_PHASES` ahead, before the barrier. The results do
+  not depend on it. Initially zero, and not yet measured on hardware.
 - `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
   RMS normalisation, the rotation of a token's queries and keys with the
   addition to the caches, the router, the scaled SwiGLU, the normalisation and

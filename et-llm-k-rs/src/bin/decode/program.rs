@@ -10,6 +10,15 @@
 //! Every worker validates the whole table before the first phase, so that
 //! all workers reach the same decision and none waits at a barrier that the
 //! others will not reach.
+//!
+//! # Advance prefetch
+//!
+//! With a nonzero `advance_prefetch_bytes`, a worker that has completed its
+//! part of a phase requests into the L2 of its shire the first weights that it
+//! will read in the next matrix-vector product, before it waits at the
+//! barrier. The operators between the large products read little from DRAM,
+//! which would otherwise be idle during them. Weights are only read, so the
+//! prefetch is independent of the barriers and cannot alter a result.
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -17,13 +26,16 @@ use et_abi::DeviceArgs;
 use et_kernel::cache::{cache_invalidate, cache_writeback};
 use et_kernel::timestamp;
 use et_llm::abi::{
-    DECODE_OPERATOR_ROUTED_MATVEC, DecodeHeader, MATVEC_JOINS_NEXT, MatvecArgs, PROGRAM_MAX_PHASES,
-    PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, RoutedMatvecArgs,
-    program_phase_allowed, program_phase_joinable, program_phase_record_bytes,
-    program_phase_record_offset, program_record_offset,
+    DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_ATTENTION_BATCH, DECODE_OPERATOR_MATMUL,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC,
+    DecodeHeader, MATVEC_JOINS_NEXT, MatvecArgs, PROGRAM_ADVANCE_PREFETCH_PHASES,
+    PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET,
+    ProgramArgs, RoutedMatvecArgs, program_phase_allowed, program_phase_joinable,
+    program_phase_record_bytes, program_phase_record_offset, program_record_offset,
 };
 
 use crate::barrier::{Barrier, barrier_arguments_valid};
+use crate::linear::{WeightFormat, prefetch_matvec, prefetch_routed_matvec};
 use crate::{STATUS_BAD_ARGUMENTS, STATUS_BARRIER_TIMEOUT, Worker, line_aligned, run_operator};
 
 /// Header of phase `phase` of the program whose arguments begin at
@@ -58,6 +70,77 @@ unsafe fn joins_next(operator: u32, pointer: *const u8) -> bool {
     product.links & MATVEC_JOINS_NEXT != 0
 }
 
+/// Requests the first weights that `worker` reads in the matrix-vector product
+/// that follows phase `phase`, or in the group of joined products, at most
+/// `args.advance_prefetch_bytes` in all. Returns the index of the last phase
+/// of the group, or `None` if no weights can be requested yet.
+///
+/// The search ends at a phase that itself reads much from DRAM, and at a
+/// routed product whose routing record is not yet final: the router is phase
+/// `phase`, which other workers may not have completed, or a later one.
+///
+/// # Safety
+/// `arguments` must address the arguments of a program that passed the
+/// validation of [`program`], and `phase` must be one of its phases.
+unsafe fn prefetch_next_product(
+    args: &ProgramArgs,
+    arguments: *const u8,
+    phase: u32,
+    worker: Worker,
+) -> Option<u32> {
+    // SAFETY: every index passed is below `args.phases`.
+    let slot = |index: u32| unsafe {
+        let pointer = phase_arguments(arguments, index);
+        (DecodeHeader::from_ptr(pointer).operator, pointer)
+    };
+    let mut routes = slot(phase).0 == DECODE_OPERATOR_ROUTE;
+    let mut next = phase + 1;
+    let end = args
+        .phases
+        .min(next.saturating_add(PROGRAM_ADVANCE_PREFETCH_PHASES));
+    loop {
+        if next >= end {
+            return None;
+        }
+        let (operator, _) = slot(next);
+        match operator {
+            DECODE_OPERATOR_ATTENTION
+            | DECODE_OPERATOR_ATTENTION_BATCH
+            | DECODE_OPERATOR_MATMUL
+            | DECODE_OPERATOR_ROUTED_MATMUL => return None,
+            DECODE_OPERATOR_ROUTED_MATVEC if routes => return None,
+            _ if program_phase_joinable(operator) => break,
+            _ => {}
+        }
+        routes |= operator == DECODE_OPERATOR_ROUTE;
+        next += 1;
+    }
+    let mut budget = args.advance_prefetch_bytes as usize;
+    // The validation admits no joined last phase, so the group ends within
+    // the program.
+    loop {
+        let (operator, pointer) = slot(next);
+        // SAFETY: the slot holds the arguments of `operator`, a matrix-vector
+        // product; a routing record that it names is final unless `routes`.
+        unsafe {
+            if operator == DECODE_OPERATOR_ROUTED_MATVEC {
+                if !routes && budget != 0 {
+                    let product = RoutedMatvecArgs::from_ptr(pointer);
+                    budget = prefetch_routed_matvec(product, worker, budget);
+                }
+            } else if let Some(format) = WeightFormat::of_operator(operator)
+                && budget != 0
+            {
+                budget = prefetch_matvec(MatvecArgs::from_ptr(pointer), format, worker, budget);
+            }
+            if !joins_next(operator, pointer) {
+                return Some(next);
+            }
+        }
+        next += 1;
+    }
+}
+
 /// Runs the program whose header `args` begins the arguments at
 /// `arguments`.
 ///
@@ -66,7 +149,6 @@ unsafe fn joins_next(operator: u32, pointer: *const u8) -> bool {
 /// launcher: the header and `args.phases` phase slots.
 pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) -> i64 {
     if !barrier_arguments_valid(args.n_shires)
-        || args.reserved != 0
         || args.phases == 0
         || args.phases > PROGRAM_MAX_PHASES
         || (args.record != 0 && !line_aligned(args.record))
@@ -116,6 +198,8 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
     }
     let mut barrier = Barrier::new(args.n_shires, worker);
     let mut status = 0;
+    // Last phase whose first weights this worker has requested in advance.
+    let mut prefetched_phase = 0;
     for phase in 0..args.phases {
         // SAFETY: as in the validation above.
         let pointer = unsafe { phase_arguments(arguments, phase) };
@@ -134,6 +218,11 @@ pub unsafe fn program(args: &ProgramArgs, arguments: *const u8, worker: Worker) 
         // every worker.
         // SAFETY: the slot is that of `operator`.
         let joins = unsafe { joins_next(operator, pointer) };
+        if args.advance_prefetch_bytes != 0 && status == 0 && !joins && phase >= prefetched_phase {
+            // SAFETY: the program passed the validation above.
+            let prefetched = unsafe { prefetch_next_product(args, arguments, phase, worker) };
+            prefetched_phase = prefetched.unwrap_or(prefetched_phase);
+        }
         if !joins && (phase + 1 < args.phases || timed) {
             // SAFETY: every worker passes the same number of barriers,
             // failed phases included, joined phases contain none, and no

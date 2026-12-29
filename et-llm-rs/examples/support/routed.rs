@@ -6,8 +6,8 @@
 
 use et_llm::abi::{ROUTING_BYTES, ROUTING_SLOTS};
 use et_llm::decode::{
-    DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, MatrixFormat, MatvecSplitPolicy, RoutedCombination,
-    RoutedMatmulBuffers, RoutedMatvecBuffers, TokenVectors,
+    DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, DEFAULT_ROUTED_DIRECT_TOKENS, MatrixFormat,
+    MatvecSplitPolicy, RoutedCombination, RoutedMatmulBuffers, RoutedMatvecBuffers, TokenVectors,
 };
 use et_soc1::{DeviceBuffer, LaunchResult, Result};
 
@@ -51,6 +51,10 @@ pub fn routed_cases(
     use BatchAddend::{InPlace, None, Separate, Shared};
     use MatrixFormat::{F16, Q4_K, Q6_K, Q8_0};
     use RoutedCombination::{Concatenate, Sum};
+
+    // The cases but those of DIRECT_CASES use the tensor operations for every
+    // matrix.
+    bench.launcher.set_routed_direct_tokens(0);
 
     // Few matrices, which most tokens share, and many, most of which one
     // token alone names.
@@ -113,6 +117,9 @@ pub fn routed_cases(
     outcomes.push(routed_program_case(bench)?);
     outcomes.push(rejected_records_case(bench, "index beyond the array", 4)?);
     outcomes.push(rejected_records_case(bench, "repeated index", 1)?);
+    bench
+        .launcher
+        .set_routed_direct_tokens(DEFAULT_ROUTED_DIRECT_TOKENS);
     if !timing {
         return Ok(());
     }
@@ -122,24 +129,28 @@ pub fn routed_cases(
     // 70 of 256 matrices are distinct at 32 tokens in measured prompts, which
     // uniform indices below 70 approach.
     // The two to four tokens of a step with draft proposals share few
-    // matrices, here of 256.
-    let batches = [16, 32, 64].map(TimedProduct::initial);
+    // matrices, here of 256. In batches of a prompt as well, one or two tokens
+    // alone name some of the matrices.
+    let batches: Vec<TimedProduct> = [16, 32, 64]
+        .into_iter()
+        .flat_map(|tokens| {
+            [0, 1, 2].map(|direct_tokens| TimedProduct {
+                tokens,
+                direct_tokens,
+                prefetch_lead_bytes: DEFAULT_MATMUL_PREFETCH_LEAD_BYTES,
+            })
+        })
+        .collect();
     let steps: Vec<TimedProduct> = [2, 3, 4]
         .into_iter()
         .flat_map(|tokens| {
-            [
-                (0, 2048),
-                (0, 1024),
-                (1, 2048),
-                (1, 1024),
-                (1, 512),
-                (2, 512),
-            ]
-            .map(|(direct_tokens, prefetch_lead_bytes)| TimedProduct {
-                tokens,
-                direct_tokens,
-                prefetch_lead_bytes,
-            })
+            [(0, 2048), (1, 2048), (1, 512), (2, 2048), (2, 512)].map(
+                |(direct_tokens, prefetch_lead_bytes)| TimedProduct {
+                    tokens,
+                    direct_tokens,
+                    prefetch_lead_bytes,
+                },
+            )
         })
         .collect();
     for (rows, columns, combination) in [(1024, 2048, Concatenate), (2048, 512, Sum)] {
@@ -436,18 +447,6 @@ struct TimedProduct {
     prefetch_lead_bytes: u32,
 }
 
-impl TimedProduct {
-    /// The product over `tokens` tokens with the initial settings of a
-    /// launcher.
-    fn initial(tokens: u32) -> Self {
-        Self {
-            tokens,
-            direct_tokens: 0,
-            prefetch_lead_bytes: DEFAULT_MATMUL_PREFETCH_LEAD_BYTES,
-        }
-    }
-}
-
 /// The cycles per token of each of `products`, in ascending order of their
 /// tokens, and of a product for each token, with 8 matrices for each token out
 /// of the `(matrices, rows, columns)` Q4_K matrices of an array, the weights
@@ -541,7 +540,7 @@ fn routed_timing_case(
             let outcome = run(&format!("{tokens} tokens"), 0..tokens, &|| {
                 launcher.routed_matmul(array, SLOTS, combination, &buffers, tokens)
             });
-            launcher.set_routed_direct_tokens(0);
+            launcher.set_routed_direct_tokens(DEFAULT_ROUTED_DIRECT_TOKENS);
             launcher.set_matmul_prefetch_lead_bytes(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES);
             runs.push(outcome?);
         }

@@ -1,7 +1,7 @@
 # Roadmap
 
 This document records the plan for the two groups of crates in this
-repository as of 2026-12-29: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.0)
+repository as of 2026-12-29: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.1)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
 0.12.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
@@ -11,8 +11,8 @@ their file formats and the order of work are in the
 [roadmap of et-llama-rs](https://github.com/mathsDOTearth/et-llama-rs/blob/main/ROADMAP.md);
 its milestones are cited below. Most of the kernel work falls to the et-llm
 crates. The SDK needs no new feature for it: the uploads of 20.2 GB that
-milestone 6 requires complete with 0.7.0. The corrections of 0.7.1 are written
-and await a run on hardware.
+milestone 6 requires complete with 0.7.0. The corrections of 0.7.1 are
+verified on hardware.
 
 ## Dependencies between the crates
 
@@ -28,7 +28,8 @@ and await a run on hardware.
 Found by a review of the source on 2026-12-23. None had been observed on
 hardware, and all concern errors, timeouts or early termination. Corrected on
 2026-12-29, with a test of each against the in-memory transport; the examples
-and the kernels of et-llm pass on the emulator. The run on hardware remains.
+and the kernels of et-llm pass on the emulator, and the examples named below on
+aifoundry3.
 
 `et-rs`:
 
@@ -47,8 +48,9 @@ and the kernels of et-llm pass on the emulator. The run on hardware remains.
 - [x] `Device::reset_to` spares the arguments of a pending launch; a kernel
       cannot overwrite an allocation made between two kernels; an oversized
       argument payload reserves nothing.
-- [ ] Verification on aifoundry3: `hello`, `reset_test`, `tensor_ext_test` and
-      `reset_device`. The reset after a DMA timeout itself cannot be provoked
+- [x] Verification on aifoundry3 (2026-12-29): `hello`, `reset_test` (reset of
+      the Compute Minions and of the ET-SoC-1), and `tensor_ext_test` before
+      and after it. The reset after a DMA timeout itself cannot be provoked
       at will, and is covered by the in-memory test alone.
 
 `et-k-rs`:
@@ -350,14 +352,39 @@ Complete; published 2026-12-28.
       aifoundry3 (2026-12-28), where the text of Qwen 4 does not depend on the
       number of proposals; the roadmap of et-llama has the rates. A step of
       two tokens takes 1.4 to 1.5 times the cycles of one token. Two
-      reductions are written and await measurement (2026-12-29): the proposals
-      may be limited to the first tokens of the vocabulary, for which the
-      layer reads a part of the output matrix (`Decoder::with_prediction`);
-      and the products of a matrix that few tokens of a batch name may be
-      those of the matrix-vector product, without the conversion of the
-      weights for the tensor operations
-      (`DecodeLauncher::set_routed_direct_tokens`, initially off; the `routed`
-      cases of the `decode` example time it for two to four tokens).
+      reductions were measured on aifoundry3 (2026-12-29). The proposals may
+      be limited to the first tokens of the vocabulary, for which the layer
+      reads a part of the output matrix (`Decoder::with_prediction`): 2.70 M
+      cycles are saved per proposal with 53 % of the matrix. The products of a
+      matrix that few tokens of a batch name may be those of the
+      matrix-vector product, without the conversion of the weights for the
+      tensor operations (`DecodeLauncher::set_routed_direct_tokens`). Median
+      cycles of the products of 8 of 256 matrices of Q4_K, by the greatest
+      number of tokens computed so and the prefetch lead in bytes:
+
+      | Product       | Tokens | 0, 2048 | 1, 2048 | 1, 1024 | 1, 512 | 2, 512 |
+      |---------------|--------|---------|---------|---------|--------|--------|
+      | Concatenation | 2      | 350 k   | 361 k   | 349 k   | 352 k  | 312 k  |
+      | Concatenation | 3      | 574 k   | 422 k   | 416 k   | 435 k  | 443 k  |
+      | Concatenation | 4      | 663 k   | 585 k   | 598 k   | 617 k  | 608 k  |
+      | Sum           | 2      | 227 k   | 171 k   | 164 k   | 163 k  | 163 k  |
+      | Sum           | 3      | 292 k   | 246 k   | 241 k   | 234 k  | 209 k  |
+      | Sum           | 4      | 368 k   | 294 k   | 273 k   | 267 k  | 253 k  |
+
+      With one token and a lead of 2048 the two products together take 0.92,
+      0.77 and 0.85 of the cycles at 2, 3 and 4 tokens, and one is therefore
+      the default. The lead has little effect on the two together. At a lead of
+      512, two tokens in place of one save a further 8, 3 and 3 %; the `routed`
+      cases of the `decode` example now measure two at a lead of 2048 also, and
+      batches of 16 to 64 tokens, before the default is raised.
+- [ ] Advance prefetch (2026-12-29): about 8 M of the 54.8 M cycles of a token
+      of Qwen 4 pass in small phases during which DRAM is idle. A worker that
+      has completed its part of such a phase may request the first weights of
+      its part of the next matrix-vector product, up to 8 phases ahead, before
+      it waits at the barrier (`DecodeLauncher::set_advance_prefetch_bytes`,
+      initially 0). The 8 M are an upper bound of the saving; 3 to 5 % of the
+      cycles is a guess. The results on the emulator do not depend on it. The
+      cycles are to be measured on aifoundry3.
 - [x] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
       reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
       phases take 53 to 58 M. Part of the difference is due to products of

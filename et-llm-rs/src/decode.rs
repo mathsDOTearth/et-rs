@@ -1700,6 +1700,15 @@ pub fn matmul_split_workspace_capacity(n_shires: u32) -> u64 {
 /// in each of six matrix shapes, and close to the fastest for 32 and 64.
 pub const DEFAULT_MATMUL_PREFETCH_LEAD_BYTES: u32 = 2048;
 
+/// Initial number of tokens up to which a [`DecodeLauncher`] evaluates a matrix
+/// of a routed matrix-matrix product by matrix-vector products (see
+/// [`RoutedMatmulArgs::direct_tokens`]). On aifoundry3 (32 shires, 2026-12-29),
+/// with 8 of 256 matrices for each token and the shapes of the experts of a
+/// 35B-parameter model, the value 1 takes 0.92, 0.77 and 0.85 of the cycles
+/// without such products for 2, 3 and 4 tokens, over the concatenated and the
+/// summed product together.
+pub const DEFAULT_ROUTED_DIRECT_TOKENS: u32 = 1;
+
 /// Estimated cost of combining one published partial sum (a flag read and
 /// a line read from L3, each a few hundred cycles), in units of the time a
 /// worker takes to process one column of a row group. A policy constant of
@@ -4672,6 +4681,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     /// precedence over `matvec_split_policy`.
     matvec_split_overrides: RefCell<Vec<(u32, u32, MatvecSplitPolicy)>>,
     matvec_prefetch_lead_bytes: Cell<u32>,
+    advance_prefetch_bytes: Cell<u32>,
     /// Whether programs join independent matrix-vector products.
     joined_products: Cell<bool>,
     matmul_workspace: DeviceRegion,
@@ -4739,10 +4749,11 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_split_policy: Cell::new(MatvecSplitPolicy::Auto),
             matvec_split_overrides: RefCell::new(Vec::new()),
             matvec_prefetch_lead_bytes: Cell::new(0),
+            advance_prefetch_bytes: Cell::new(0),
             joined_products: Cell::new(true),
             matmul_workspace,
             matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
-            routed_direct_tokens: Cell::new(0),
+            routed_direct_tokens: Cell::new(DEFAULT_ROUTED_DIRECT_TOKENS),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
@@ -4930,6 +4941,21 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.matvec_prefetch_lead_bytes.set(lead_bytes);
     }
 
+    /// Bytes of weights that each worker of a subsequent program requests into
+    /// L2 in advance of a matrix-vector product, during the phases that
+    /// precede it (see [`ProgramArgs::advance_prefetch_bytes`]); initially
+    /// zero.
+    pub fn advance_prefetch_bytes(&self) -> u32 {
+        self.advance_prefetch_bytes.get()
+    }
+
+    /// Sets the bytes of weights that each worker of a subsequent program
+    /// requests in advance of a matrix-vector product; zero for none. The L2
+    /// cache of a shire holds the requests of its 32 workers together.
+    pub fn set_advance_prefetch_bytes(&self, bytes: u32) {
+        self.advance_prefetch_bytes.set(bytes);
+    }
+
     /// The L2 prefetch lead of the weights in subsequent matrix-matrix
     /// products, in bytes (see [`MatmulArgs::prefetch_lead_bytes`]);
     /// initially [`DEFAULT_MATMUL_PREFETCH_LEAD_BYTES`].
@@ -4945,7 +4971,8 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
 
     /// Greatest number of tokens naming a matrix for which subsequent routed
     /// matrix-matrix products evaluate it as matrix-vector products (see
-    /// [`RoutedMatmulArgs::direct_tokens`]); initially zero.
+    /// [`RoutedMatmulArgs::direct_tokens`]); initially
+    /// [`DEFAULT_ROUTED_DIRECT_TOKENS`].
     pub fn routed_direct_tokens(&self) -> u32 {
         self.routed_direct_tokens.get()
     }
@@ -5140,7 +5167,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: self.n_shires,
             phases,
-            reserved: 0,
+            advance_prefetch_bytes: self.advance_prefetch_bytes.get(),
             record: self.record_address(),
             phase_record: if phase_profile {
                 self.phase_record_address()
@@ -7179,7 +7206,7 @@ mod tests {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 1,
             phases: phases.len() as u32,
-            reserved: 0,
+            advance_prefetch_bytes: 0,
             record: 0,
             phase_record: 0,
         };
@@ -7864,7 +7891,7 @@ mod tests {
             operator: DECODE_OPERATOR_PROGRAM,
             n_shires: 2,
             phases: 2,
-            reserved: 0,
+            advance_prefetch_bytes: 0,
             record: BASE,
             phase_record: BASE + 0x40000,
         };
