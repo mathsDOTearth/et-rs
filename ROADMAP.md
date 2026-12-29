@@ -80,10 +80,16 @@ card, so `et-k-rs` and the kernels of et-llm need no change for a division by
 layers, and `Device::open` already takes the index of a card.
 
 - [x] `Device::indices`, which lists the cards present (2026-12-29).
-- [ ] The `multi_card` example (2026-12-29; awaits aifoundry1): two cards open
-      in one process, the separation of their memories, simultaneous
-      launches, the cost of a handover through the host for 64 bytes to
-      4 MiB, and the transfer rate of each card alone and with the other.
+- [x] The `multi_card` example (verified on aifoundry1, 2026-12-29, ddb8977):
+      two cards open in one process, their memories separate at equal device
+      addresses. A launch on both takes 1701 us against 3328 us in turn, a
+      ratio of 1.96. A handover through the host takes 63 to 65 us for 64
+      bytes, 72 to 75 us for 32 KiB and 257 to 283 us for 512 KiB; pinned
+      buffers are faster only at 4 MiB (1.57 against 1.88 ms). Each card
+      transfers 7.8 to 7.9 GB/s alone and 7.1 to 7.8 GB/s with the other.
+      The cards differ in memory: card 0 reports 34.27 GB of user DRAM and
+      card 1 17.09 GB, so that a division must take the size of each card
+      from `Device::dram_info`.
 - [ ] `et-llm-rs`: a decoder over a range of layers, which takes a residual in
       place of a token and returns one in place of the logits.
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
