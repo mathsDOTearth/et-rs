@@ -90,8 +90,10 @@ layers, and `Device::open` already takes the index of a card.
       The cards differ in memory: card 0 reports 34.27 GB of user DRAM and
       card 1 17.09 GB, so that a division must take the size of each card
       from `Device::dram_info`.
-- [ ] `et-llm-rs`: a decoder over a range of layers, which takes a residual in
-      place of a token and returns one in place of the logits.
+- [x] `et-llm-rs`: a decoder over a range of layers (2026-12-29), which takes a
+      residual in place of a token and leaves one in place of the logits. The
+      kernels are unchanged. et-llama divides a model with it (milestone 10 of
+      its roadmap).
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
       through the host proves to matter. The driver and the firmware define
       the commands, but the driver admits them only between cards for which

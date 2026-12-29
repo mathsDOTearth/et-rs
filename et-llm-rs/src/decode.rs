@@ -4621,6 +4621,21 @@ impl LaunchProfile {
     }
 }
 
+/// Adds the totals of another profile, as of the decoder of another range of
+/// layers.
+impl core::ops::AddAssign for LaunchProfile {
+    fn add_assign(&mut self, other: Self) {
+        for (total, added) in self.totals.iter_mut().zip(other.totals) {
+            total.launches += added.launches;
+            total.cycles += added.cycles;
+        }
+        for (total, added) in self.phase_totals.iter_mut().zip(other.phase_totals) {
+            total.phases += added.phases;
+            total.cycles += added.cycles;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Launcher
 // ---------------------------------------------------------------------------
@@ -7002,6 +7017,33 @@ mod tests {
 
     fn is_limit<T>(result: Result<T>) -> bool {
         matches!(result, Err(Error::Limit(_)))
+    }
+
+    #[test]
+    fn profiles_add_by_operator() {
+        let [first, second] = [DecodeOperator::ALL[0], DecodeOperator::ALL[1]];
+        let mut sum = LaunchProfile::default();
+        sum.record(first, 5);
+        let mut added = LaunchProfile::default();
+        added.record(first, 7);
+        added.record(second, 11);
+        added.phase_totals[second.index()] = PhaseTotal {
+            phases: 2,
+            cycles: 13,
+        };
+        sum += added;
+        sum += added;
+        let total = |launches, cycles| OperatorTotal { launches, cycles };
+        assert_eq!(sum.total(first), total(3, 19));
+        assert_eq!(sum.total(second), total(2, 22));
+        assert_eq!(sum.phase_total(first), PhaseTotal::default());
+        assert_eq!(
+            sum.phase_total(second),
+            PhaseTotal {
+                phases: 4,
+                cycles: 26
+            }
+        );
     }
 
     #[test]

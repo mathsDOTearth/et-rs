@@ -94,6 +94,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   of a Gated DeltaNet layer of Qwen 4, 0.85 for those of its attention and
   indexer, and 0.78 for the router and the shared expert; the routed products
   are to be measured.
+- Decoders over a range of the layers of a model, for a model divided between
+  cards. A `DecoderWeights` whose `output` is `None` is a range that others
+  follow: its steps leave the residual after its last layer in
+  `DecoderActivations::residual`, from which the caller copies it to that of the
+  next range. `AddAssign` for `LaunchProfile` sums the profiles of the ranges.
 - SwiGLU over the vectors of several tokens (`swiglu_vectors` of
   `DecodeLauncher` and `DecodeProgram`), and `DecodeProgram::append`, which
   joins two programs.
@@ -107,6 +112,10 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ### Changed
 
+- `DecoderWeights::output` is an `Option<OutputWeights>`, which holds the
+  `input` and the `projection` that were the fields `output_input` and
+  `output`. A step that requires logits of a decoder without it fails with
+  `Error::Limit` before the first launch.
 - `decode_attention_chunk_blocks`, which divides the attention of one token
   under `AttentionSplitPolicy::Auto`, gives chunks of at least
   `sqrt(blocks / 12)` blocks, rounded to the nearest integer: at least 2

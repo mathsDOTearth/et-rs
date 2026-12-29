@@ -170,6 +170,27 @@
 //! device caches once after upload ([`DecodeLauncher::evict`]), since the
 //! operators read them without invalidating them.
 //!
+//! # Ranges of layers
+//!
+//! A model may be divided into consecutive ranges of layers, each evaluated by
+//! a decoder of its own, on one device or on several. The first range takes the
+//! embeddings of the tokens. Every range but the last is given no output
+//! projection ([`DecoderWeights::output`]), and its steps leave in
+//! [`DecoderActivations::residual`] the residual that the next range takes
+//! there in place of the embeddings: [`DecoderShape::residual_length`] f32 for
+//! each token, copied by the caller. In a model of several streams the
+//! addition of the output of the last part of such a range is issued as a
+//! phase of its own, a `STREAM_NORM` whose normalised streams are not used, so
+//! that nothing else is handed over. The operators are otherwise those of the
+//! undivided model, and the logits equal its logits bit for bit under the same
+//! division of the work of each operator.
+//!
+//! Each range has the caches and the recurrent states of its own layers alone,
+//! and must evaluate every token of the sequence at the same positions. A
+//! range without an injection needs no [`DecoderShape::ngram`], and the
+//! prediction layer belongs to the last range. For a trial, every range but the
+//! last evaluates the tokens with [`Decoder::step_batch`].
+//!
 //! [`pack_f16_matrix`]: crate::decode::pack_f16_matrix
 //! [`pack_q8_0_matrix`]: crate::decode::pack_q8_0_matrix
 //! [`pack_q4_k_matrix`]: crate::decode::pack_q4_k_matrix
@@ -818,7 +839,18 @@ pub struct DecoderLayer {
     pub feed_forward: FeedForward,
 }
 
-/// Device addresses of the weights of a model.
+/// Device addresses of the weights that follow the last layer of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputWeights {
+    /// Input of the output projection.
+    pub input: ResidualInput,
+    /// Packed output projection: `vocabulary_size` rows of
+    /// `embedding_length` columns.
+    pub projection: DeviceMatrix,
+}
+
+/// Device addresses of the weights of a model, or of a range of its layers
+/// (see the [module documentation](self)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecoderWeights {
     /// Rotation table of [`rope_table`](crate::decode::rope_table) for
@@ -826,11 +858,22 @@ pub struct DecoderWeights {
     pub rope_table: DeviceRegion,
     /// The layers, in order of evaluation.
     pub layers: Vec<DecoderLayer>,
-    /// Input of the output projection.
-    pub output_input: ResidualInput,
-    /// Packed output projection: `vocabulary_size` rows of
-    /// `embedding_length` columns.
-    pub output: DeviceMatrix,
+    /// The final normalisation and the output projection; `None` for a range
+    /// of layers that others follow, whose steps leave the complete residual of
+    /// every token in [`DecoderActivations::residual`] and compute no logits.
+    pub output: Option<OutputWeights>,
+}
+
+impl DecoderWeights {
+    /// The weights that follow the last layer.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when the decoder has none.
+    fn output_weights(&self) -> Result<&OutputWeights> {
+        self.output
+            .as_ref()
+            .ok_or_else(|| limit("logits of a decoder without an output projection".to_owned()))
+    }
 }
 
 /// Device addresses of the weights of a multi-token prediction layer, which
@@ -1313,6 +1356,10 @@ impl Prediction {
     /// Allocates the buffers of the prediction layer `weights` on `dev`, for the
     /// model `model` of `shape` with the buffers `shared`. The residual that
     /// precedes a sequence remains to be written.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] when `model` has no output projection, which
+    /// the prediction layer shares; allocation errors.
     fn allocate<Tr: Transport>(
         dev: &Device<Tr>,
         shape: &DecoderShape,
@@ -1320,6 +1367,12 @@ impl Prediction {
         shared: &DecoderActivations,
         weights: PredictionWeights,
     ) -> Result<Self> {
+        let projection = model
+            .output
+            .ok_or_else(|| {
+                limit("a prediction layer in a decoder without an output projection".to_owned())
+            })?
+            .projection;
         let tokens = shared.batch_capacity as usize;
         let residual_length = shape.residual_length() as usize;
         let activations = PredictionActivations {
@@ -1333,8 +1386,10 @@ impl Prediction {
             model: DecoderWeights {
                 rope_table: model.rope_table,
                 layers: vec![weights.layer],
-                output_input: weights.output_input,
-                output: model.output,
+                output: Some(OutputWeights {
+                    input: weights.output_input,
+                    projection,
+                }),
             },
             activations,
             model_activations: DecoderActivations {
@@ -1528,7 +1583,9 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         for (index, layer) in weights.layers.iter().enumerate() {
             check_layer(&shape, index, layer)?;
         }
-        check_input(&shape, "the output projection", &weights.output_input)?;
+        if let Some(output) = &weights.output {
+            check_input(&shape, "the output projection", &output.input)?;
+        }
         let activations = DecoderActivations::alloc(&launcher, &shape, capacity)?;
         let trials = match capacity.trial_tokens {
             0 => None,
@@ -1552,8 +1609,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// streams have one further phase when they compute no logits.
     ///
     /// # Errors
-    /// [`et_soc1::Error::Limit`] when the layer has an injection or a recurrent
-    /// state, or differs from the shape of the model as in
+    /// [`et_soc1::Error::Limit`] when the decoder has no output projection, or
+    /// the layer has an injection or a recurrent state, or differs from the shape of the model as in
     /// [`new`](Self::new); allocation and transport errors.
     pub fn with_prediction(mut self, weights: PredictionWeights) -> Result<Self> {
         let shape = &self.shape;
@@ -1658,7 +1715,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             return Ok(Vec::new());
         }
         // The phases of a step do not depend on its position.
-        let program = self.program(0, true)?;
+        let program = self.program(0, self.weights.output.is_some())?;
         Ok(totals
             .into_iter()
             .zip(program.operators().iter().zip(program.matrices()))
@@ -1723,8 +1780,10 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// issued as [`schedule`](Self::schedule) gives.
     ///
     /// # Errors
-    /// As [`layers`](Self::layers) and [`logits`](Self::logits); with
-    /// [`DecodeSchedule::Program`], as
+    /// [`et_soc1::Error::Limit`] when `logits` are required of a decoder
+    /// without an output projection ([`DecoderWeights::output`]), before the
+    /// first launch; as [`layers`](Self::layers) and
+    /// [`logits`](Self::logits); with [`DecodeSchedule::Program`], as
     /// [`DecodeProgram::run`](crate::decode::DecodeProgram::run).
     pub fn step(&self, position: u32, logits: bool) -> Result<()> {
         self.run_step(position, 1, last_logits(1, logits))
@@ -1733,6 +1792,10 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// Runs the step of `tokens` tokens from `position` with the logits of
     /// those in the range `logits`, and records the updates of the states.
     fn run_step(&self, position: u32, tokens: u32, logits: Range<u32>) -> Result<()> {
+        if !logits.is_empty() {
+            // Reported before the first launch under every schedule.
+            self.weights.output_weights()?;
+        }
         match self.schedule {
             DecodeSchedule::Launches => {
                 self.issuer()
@@ -1975,8 +2038,8 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`DecoderActivations::logits`].
     ///
     /// # Errors
-    /// As the argument builders of [`crate::decode`]; launch and transport
-    /// errors.
+    /// [`et_soc1::Error::Limit`] for a decoder without an output projection; as
+    /// the argument builders of [`crate::decode`]; launch and transport errors.
     pub fn logits(&self) -> Result<()> {
         self.issuer().issue_logits(&mut &self.launcher, 0..1, 0..1)
     }
@@ -1988,7 +2051,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             weights: &self.weights,
             activations: &self.activations,
             trials: self.trials.as_ref(),
-            completes_residual: self.prediction.is_some(),
+            completes_residual: self.prediction.is_some() || self.weights.output.is_none(),
         }
     }
 }
@@ -2163,6 +2226,9 @@ impl OperatorIssuer<'_> {
         tokens: u32,
         logits: Range<u32>,
     ) -> Result<()> {
+        if self.weights.output.is_none() && logits.is_empty() {
+            return self.issue_completion(queue, tokens);
+        }
         let completed = if self.completes_residual {
             0..tokens
         } else {
@@ -3077,6 +3143,34 @@ impl OperatorIssuer<'_> {
         Ok(())
     }
 
+    /// Issues to `queue` the addition of the output of the last layer to the
+    /// streams of `tokens` tokens, by a normalisation of which the result is not
+    /// used; nothing in a model of one stream, whose residual is complete.
+    fn issue_completion<Q: OperatorQueue>(&self, queue: &mut Q, tokens: u32) -> Result<()> {
+        let Some(buffers) = &self.activations.streams else {
+            return Ok(());
+        };
+        // Any weight of a normalisation of the streams serves.
+        let Some(DecoderLayer {
+            feed_forward_input: ResidualInput::Streams(mixer),
+            ..
+        }) = self.weights.layers.last()
+        else {
+            return Err(limit(
+                "a range of layers without a mixer of its residual streams".to_owned(),
+            ));
+        };
+        let residual_length = self.shape.residual_length();
+        let read = StreamRead {
+            residual: TokenVectors::packed(self.activations.residual.addr(), residual_length)?,
+            weight: mixer.norm,
+            output: TokenVectors::packed(buffers.normalised.addr(), residual_length)?,
+            follows: true,
+            first: 0,
+        };
+        queue.batch(&read.operator(self.shape, buffers)?, tokens)
+    }
+
     /// Issues the operators of [`Decoder::logits`] to `queue`, for the tokens
     /// of the batch in the range `tokens`, whose logits are written
     /// consecutively from the first. The output of the last layer is added to
@@ -3091,8 +3185,8 @@ impl OperatorIssuer<'_> {
         if read.is_empty() {
             return Ok(());
         }
-        let output_input = &self.weights.output_input;
-        self.issue_input(queue, output_input, true, false, read, tokens.clone())?;
+        let output = self.weights.output_weights()?;
+        self.issue_input(queue, &output.input, true, false, read, tokens.clone())?;
         if tokens.is_empty() {
             return Ok(());
         }
@@ -3105,7 +3199,7 @@ impl OperatorIssuer<'_> {
         }
         issue_product(
             queue,
-            self.weights.output,
+            output.projection,
             self.normalised()?.from_token(tokens.start),
             None,
             TokenVectors::packed(self.activations.logits.addr(), shape.vocabulary_size)?,
@@ -4010,8 +4104,10 @@ mod tests {
                 size: 1 << 20,
             },
             layers: layers.to_vec(),
-            output_input: input,
-            output: matrix,
+            output: Some(OutputWeights {
+                input,
+                projection: matrix,
+            }),
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
         let activations =
@@ -4407,8 +4503,10 @@ mod tests {
                 size: 1 << 20,
             },
             layers: Vec::new(),
-            output_input: ResidualInput::Norm(0x1000),
-            output: qkv,
+            output: Some(OutputWeights {
+                input: ResidualInput::Norm(0x1000),
+                projection: qkv,
+            }),
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
         let activations =
@@ -4571,8 +4669,10 @@ mod tests {
                 };
                 2
             ],
-            output_input: ResidualInput::Norm(0x1000),
-            output: matrix,
+            output: Some(OutputWeights {
+                input: ResidualInput::Norm(0x1000),
+                projection: matrix,
+            }),
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
         let activations =
@@ -4670,8 +4770,10 @@ mod tests {
                     size: 1 << 20,
                 },
                 layers: vec![layer; 2],
-                output_input: input,
-                output: matrix,
+                output: Some(OutputWeights {
+                    input,
+                    projection: matrix,
+                }),
             };
             let device = Device::with_transport(AllocationTransport).unwrap();
             let capacity = DecoderCapacity {
@@ -4747,6 +4849,107 @@ mod tests {
         }
     }
 
+    /// Two ranges of layers issue the operators of the undivided model, apart
+    /// from the addition of the pending output, which ends the first range
+    /// where there are several streams and otherwise begins the second.
+    #[test]
+    fn ranges_of_layers_issue_the_operators_of_the_model() {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let streams = ResidualInput::Streams(StreamMixer {
+            norm: 0x10_0000,
+            down: matrix,
+            up: matrix,
+        });
+        let injection = NgramInjection {
+            key: matrix,
+            value: matrix,
+            key_norm: 0x1000,
+            query_norm: 0x1000,
+            convolution_norm: 0x1000,
+            convolution: 0x1000,
+            ring: 0x20_0000,
+        };
+        for (shape, input, injection) in [
+            (qwen2_shape(), ResidualInput::Norm(0x1000), None),
+            (ngram_model_shape(), streams, None),
+            (ngram_model_shape(), streams, Some(injection)),
+        ] {
+            // The caches distinguish the layers.
+            let layer = |index: u64| DecoderLayer {
+                injection: injection.filter(|_| index == 1),
+                mixer_input: input,
+                mixer: TokenMixer::Attention(AttentionLayer {
+                    query: matrix,
+                    key: matrix,
+                    value: matrix,
+                    output_gate: None,
+                    qkv_bias: None,
+                    query_norm: None,
+                    key_norm: None,
+                    output: matrix,
+                    key_cache: (1 + index) << 36,
+                    value_cache: (9 + index) << 36,
+                    indexer: None,
+                }),
+                feed_forward_input: input,
+                feed_forward: FeedForward::Dense {
+                    gate_up: matrix,
+                    down: matrix,
+                },
+            };
+            let output = Some(OutputWeights {
+                input,
+                projection: matrix,
+            });
+            let range = |layers: Range<u64>, output| DecoderWeights {
+                rope_table: DeviceRegion {
+                    addr: 0x1000,
+                    size: 1 << 20,
+                },
+                layers: layers.map(layer).collect(),
+                output,
+            };
+            let device = Device::with_transport(AllocationTransport).unwrap();
+            let activations =
+                DecoderActivations::allocate(&device, &shape, DecoderCapacity::batch(4)).unwrap();
+            let issue = |weights: &DecoderWeights, tokens, logits| {
+                let mut recorder = Recorder::default();
+                OperatorIssuer {
+                    shape: &shape,
+                    weights,
+                    activations: &activations,
+                    trials: None,
+                    completes_residual: weights.output.is_none(),
+                }
+                .issue_step(&mut recorder, POSITION, tokens, logits)
+                .map(|()| recorder.issued)
+            };
+            let (whole, first, second) =
+                (range(0..3, output), range(0..1, None), range(1..3, output));
+            for tokens in [1, 4] {
+                let logits = last_logits(tokens, true);
+                assert!(matches!(
+                    issue(&first, tokens, logits.clone()),
+                    Err(Error::Limit(_))
+                ));
+                let whole = issue(&whole, tokens, logits.clone()).unwrap();
+                let mut first = issue(&first, tokens, 0..0).unwrap();
+                let mut second = issue(&second, tokens, logits).unwrap();
+                if let Some(streams) = &activations.streams {
+                    let completion = first.pop().unwrap();
+                    let addend = Some(streams.part_output.addr());
+                    assert_eq!(completion.operator, DecodeOperator::StreamNorm);
+                    assert_eq!(completion.addend, addend);
+                    assert_eq!(second[0].operator, DecodeOperator::StreamNorm);
+                    assert_eq!(second[0].addend, None);
+                    second[0].addend = addend;
+                }
+                first.append(&mut second);
+                assert_eq!(first, whole);
+            }
+        }
+    }
+
     /// A trial has the logits of every token in one product, and a step whose
     /// residuals a prediction layer reads completes them without logits.
     #[test]
@@ -4759,12 +4962,14 @@ mod tests {
                 size: 1 << 20,
             },
             layers: Vec::new(),
-            output_input: ResidualInput::Streams(StreamMixer {
-                norm: 0x10_0000,
-                down: matrix,
-                up: matrix,
+            output: Some(OutputWeights {
+                input: ResidualInput::Streams(StreamMixer {
+                    norm: 0x10_0000,
+                    down: matrix,
+                    up: matrix,
+                }),
+                projection: matrix,
             }),
-            output: matrix,
         };
         let device = Device::with_transport(AllocationTransport).unwrap();
         let capacity = DecoderCapacity {
