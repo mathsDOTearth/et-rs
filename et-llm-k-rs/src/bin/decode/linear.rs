@@ -569,65 +569,15 @@ impl Product<'_> {
     unsafe fn partial_sums(&self, group: usize, (first, count): (usize, usize)) {
         let matrix = self.args.weights as usize;
         let (start, end) = self.weights.range(self.format, group, (first, count));
-        let mut weights = matrix + start;
-        let weights_end = matrix + end;
-        let mut input = self.args.input as usize + first * 4;
-        // SAFETY: per the caller; the code between the PS instructions uses
-        // no floating point, and the prefetches lie within the matrix.
+        // SAFETY: per the caller.
         unsafe {
-            let mut prefetch = RollingPrefetch::start(
-                weights,
-                weights_end,
+            row_group_sums(
+                self.format,
+                (matrix + start, matrix + end),
+                self.args.input as usize + first * 4,
+                count,
                 self.args.prefetch_lead_bytes as usize,
             );
-            zero_accumulators();
-            match self.format {
-                WeightFormat::F16 => {
-                    for _ in 0..count / COLUMNS_PER_BLOCK {
-                        prefetch.advance(weights);
-                        accumulate_four_columns(weights, input);
-                        weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
-                        input += COLUMNS_PER_BLOCK * 4;
-                    }
-                    sum_accumulators();
-                }
-                WeightFormat::Q8_0 => {
-                    let blocks = count / Q8_0_BLOCK_COLUMNS as usize;
-                    let input_bytes = Q8_0_BLOCK_COLUMNS as usize * 4;
-                    load_q8_0_scale_block(weights);
-                    load_q8_0_columns::<8, 9, 10>(weights + Q8_0_SCALE_BYTES, input);
-                    for block in 0..blocks {
-                        let (next_weights, next_input) = if block + 1 < blocks {
-                            (
-                                weights + Q8_0_GROUP_BLOCK_BYTES as usize,
-                                input + input_bytes,
-                            )
-                        } else {
-                            (weights, input)
-                        };
-                        prefetch.advance(weights);
-                        accumulate_q8_0_block(weights, input, next_weights, next_input);
-                        weights += Q8_0_GROUP_BLOCK_BYTES as usize;
-                        input += input_bytes;
-                    }
-                    sum_accumulators();
-                    broadcast_ps_bits(Q8_0_UNBIAS_BITS, 8);
-                    fmul_ps::<0, 0, 8>();
-                    fmul_ps::<1, 1, 8>();
-                }
-                WeightFormat::Q4_K => q4_k_partial_sums(
-                    weights,
-                    input,
-                    count / Q4_K_BLOCK_COLUMNS as usize,
-                    &mut prefetch,
-                ),
-                WeightFormat::Q6_K => q6_k_partial_sums(
-                    weights,
-                    input,
-                    count / Q6_K_BLOCK_COLUMNS as usize,
-                    &mut prefetch,
-                ),
-            }
         }
     }
 
@@ -722,6 +672,77 @@ impl Product<'_> {
             }
         }
         arrived
+    }
+}
+
+/// Leaves in f0 and f1 the products of a row group with `count` columns of the
+/// input at `input`, a multiple of the granularity of `format`. The weights of
+/// these columns occupy the range `(start, end)`, whose L2 prefetch has the
+/// lead `prefetch_lead`, in bytes.
+///
+/// # Safety
+/// The weights and the input must be readable, the input lines current in this
+/// hart's caches, and no FP register may hold a live value.
+pub(crate) unsafe fn row_group_sums(
+    format: WeightFormat,
+    (start, end): (usize, usize),
+    input: usize,
+    count: usize,
+    prefetch_lead: usize,
+) {
+    let (mut weights, mut input) = (start, input);
+    // SAFETY: per the caller; the code between the PS instructions uses
+    // no floating point, and the prefetches lie within the matrix.
+    unsafe {
+        let mut prefetch = RollingPrefetch::start(weights, end, prefetch_lead);
+        zero_accumulators();
+        match format {
+            WeightFormat::F16 => {
+                for _ in 0..count / COLUMNS_PER_BLOCK {
+                    prefetch.advance(weights);
+                    accumulate_four_columns(weights, input);
+                    weights += COLUMNS_PER_BLOCK * COLUMN_BYTES;
+                    input += COLUMNS_PER_BLOCK * 4;
+                }
+                sum_accumulators();
+            }
+            WeightFormat::Q8_0 => {
+                let blocks = count / Q8_0_BLOCK_COLUMNS as usize;
+                let input_bytes = Q8_0_BLOCK_COLUMNS as usize * 4;
+                load_q8_0_scale_block(weights);
+                load_q8_0_columns::<8, 9, 10>(weights + Q8_0_SCALE_BYTES, input);
+                for block in 0..blocks {
+                    let (next_weights, next_input) = if block + 1 < blocks {
+                        (
+                            weights + Q8_0_GROUP_BLOCK_BYTES as usize,
+                            input + input_bytes,
+                        )
+                    } else {
+                        (weights, input)
+                    };
+                    prefetch.advance(weights);
+                    accumulate_q8_0_block(weights, input, next_weights, next_input);
+                    weights += Q8_0_GROUP_BLOCK_BYTES as usize;
+                    input += input_bytes;
+                }
+                sum_accumulators();
+                broadcast_ps_bits(Q8_0_UNBIAS_BITS, 8);
+                fmul_ps::<0, 0, 8>();
+                fmul_ps::<1, 1, 8>();
+            }
+            WeightFormat::Q4_K => q4_k_partial_sums(
+                weights,
+                input,
+                count / Q4_K_BLOCK_COLUMNS as usize,
+                &mut prefetch,
+            ),
+            WeightFormat::Q6_K => q6_k_partial_sums(
+                weights,
+                input,
+                count / Q6_K_BLOCK_COLUMNS as usize,
+                &mut prefetch,
+            ),
+        }
     }
 }
 

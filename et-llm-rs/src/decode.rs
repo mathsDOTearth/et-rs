@@ -2223,7 +2223,7 @@ pub fn routed_matmul_args(
         addend_stride: addend.map_or(0, |addend| addend.stride_bytes),
         output_stride: output.stride_bytes,
         prefetch_lead_bytes: 0,
-        reserved: 0,
+        direct_tokens: 0,
     })
 }
 
@@ -4676,6 +4676,7 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     joined_products: Cell<bool>,
     matmul_workspace: DeviceRegion,
     matmul_prefetch_lead_bytes: Cell<u32>,
+    routed_direct_tokens: Cell<u32>,
     rms_norm_workspace: DeviceRegion,
     cooperative_rms_norm: Cell<bool>,
     attention_split_policy: Cell<AttentionSplitPolicy>,
@@ -4741,6 +4742,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             joined_products: Cell::new(true),
             matmul_workspace,
             matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
+            routed_direct_tokens: Cell::new(0),
             rms_norm_workspace,
             cooperative_rms_norm: Cell::new(true),
             attention_split_policy: Cell::new(AttentionSplitPolicy::Auto),
@@ -4941,6 +4943,20 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.matmul_prefetch_lead_bytes.set(lead_bytes);
     }
 
+    /// Greatest number of tokens naming a matrix for which subsequent routed
+    /// matrix-matrix products evaluate it as matrix-vector products (see
+    /// [`RoutedMatmulArgs::direct_tokens`]); initially zero.
+    pub fn routed_direct_tokens(&self) -> u32 {
+        self.routed_direct_tokens.get()
+    }
+
+    /// Sets the greatest number of tokens naming a matrix for which subsequent
+    /// routed matrix-matrix products evaluate it as matrix-vector products;
+    /// zero for none.
+    pub fn set_routed_direct_tokens(&self, tokens: u32) {
+        self.routed_direct_tokens.set(tokens);
+    }
+
     /// Columns of each split of a `rows x cols` product in `format` under
     /// its policy ([`matvec_split_policy_of`](Self::matvec_split_policy_of));
     /// `cols` when the product is unsplit.
@@ -5088,6 +5104,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         let workspace = self.matmul_workspace;
         Ok(RoutedMatmulArgs {
             prefetch_lead_bytes: self.matmul_prefetch_lead_bytes.get(),
+            direct_tokens: self.routed_direct_tokens.get(),
             ..routed_matmul_args(
                 self.n_shires,
                 weights,

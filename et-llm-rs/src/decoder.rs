@@ -913,7 +913,8 @@ pub struct PredictionActivations {
     /// The residual of the layer, [`DecoderShape::residual_length`] f32 for
     /// each token.
     pub residual: DeviceBuffer<f32>,
-    /// The logits of the last token evaluated.
+    /// The logits of the last token evaluated, for the tokens of the vocabulary
+    /// that the layer may propose ([`Decoder::with_prediction`]).
     pub logits: DeviceBuffer<f32>,
     /// The residual that precedes the first token of a sequence: zero.
     zero_residual: DeviceBuffer<f32>,
@@ -1344,6 +1345,9 @@ impl Trials {
 /// The prediction layer of a decoder.
 struct Prediction {
     weights: PredictionWeights,
+    /// The shape of the model with the part of the vocabulary that the layer
+    /// may propose.
+    shape: DecoderShape,
     /// The layer as a model of its own.
     model: DecoderWeights,
     activations: PredictionActivations,
@@ -1354,19 +1358,35 @@ struct Prediction {
 
 impl Prediction {
     /// Allocates the buffers of the prediction layer `weights` on `dev`, for the
-    /// model `model` of `shape` with the buffers `shared`. The residual that
-    /// precedes a sequence remains to be written.
+    /// model `model` of `shape` with the buffers `shared`, to propose the first
+    /// `vocabulary_size` tokens of the vocabulary. The residual that precedes a
+    /// sequence remains to be written.
     ///
     /// # Errors
     /// [`et_soc1::Error::Limit`] when `model` has no output projection, which
-    /// the prediction layer shares; allocation errors.
+    /// the prediction layer shares, or `vocabulary_size` is zero, exceeds that
+    /// of `shape` or is not that of whole cache lines; allocation errors.
     fn allocate<Tr: Transport>(
         dev: &Device<Tr>,
         shape: &DecoderShape,
         model: &DecoderWeights,
         shared: &DecoderActivations,
         weights: PredictionWeights,
+        vocabulary_size: u32,
     ) -> Result<Self> {
+        check_whole_lines("vocabulary_size of the prediction layer", vocabulary_size)?;
+        if vocabulary_size > shape.vocabulary_size {
+            return Err(limit(format!(
+                "a prediction layer that proposes {vocabulary_size} tokens of a vocabulary of {}",
+                shape.vocabulary_size
+            )));
+        }
+        // The layouts of a matrix store its groups of 16 rows consecutively, so
+        // that the first rows are a matrix at the same address.
+        let shape = DecoderShape {
+            vocabulary_size,
+            ..*shape
+        };
         let projection = model
             .output
             .ok_or_else(|| {
@@ -1383,6 +1403,7 @@ impl Prediction {
         };
         Ok(Self {
             weights,
+            shape,
             model: DecoderWeights {
                 rope_table: model.rope_table,
                 layers: vec![weights.layer],
@@ -1399,6 +1420,17 @@ impl Prediction {
                 ..*shared
             },
         })
+    }
+
+    /// The issuer of the operators of the layer, as a model of its own.
+    fn issuer(&self) -> OperatorIssuer<'_> {
+        OperatorIssuer {
+            shape: &self.shape,
+            weights: &self.model,
+            activations: &self.model_activations,
+            trials: None,
+            completes_residual: true,
+        }
     }
 }
 
@@ -1608,11 +1640,23 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`DecoderActivations::residual`], for which those of a model of several
     /// streams have one further phase when they compute no logits.
     ///
+    /// The layer proposes the first `vocabulary_size` tokens of the vocabulary
+    /// alone, a multiple of 16: its output projection reads only these rows of
+    /// that of the model. Where the later tokens are the rarer ones, as in a
+    /// vocabulary of byte pairs in the order of their merges, a part of the
+    /// vocabulary proposes nearly as well at a fraction of the cycles.
+    ///
     /// # Errors
-    /// [`et_soc1::Error::Limit`] when the decoder has no output projection, or
-    /// the layer has an injection or a recurrent state, or differs from the shape of the model as in
-    /// [`new`](Self::new); allocation and transport errors.
-    pub fn with_prediction(mut self, weights: PredictionWeights) -> Result<Self> {
+    /// [`et_soc1::Error::Limit`] when the decoder has no output projection,
+    /// `vocabulary_size` is zero, exceeds that of the model or is not a
+    /// multiple of 16, or the layer has an injection or a recurrent state, or
+    /// differs from the shape of the model as in [`new`](Self::new);
+    /// allocation and transport errors.
+    pub fn with_prediction(
+        mut self,
+        weights: PredictionWeights,
+        vocabulary_size: u32,
+    ) -> Result<Self> {
         let shape = &self.shape;
         check_layer(shape, 0, &weights.layer)?;
         check_input(shape, "the prediction layer", &weights.output_input)?;
@@ -1624,8 +1668,14 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             ));
         }
         let dev = self.launcher.device();
-        let prediction =
-            Prediction::allocate(dev, shape, &self.weights, &self.activations, weights)?;
+        let prediction = Prediction::allocate(
+            dev,
+            shape,
+            &self.weights,
+            &self.activations,
+            weights,
+            vocabulary_size,
+        )?;
         let zeros = vec![0.0; shape.residual_length() as usize];
         dev.write_buffer(&prediction.activations.zero_residual, &zeros)?;
         self.prediction = Some(prediction);
@@ -1973,13 +2023,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             )));
         }
         let residuals = TokenVectors::packed(buffer.addr(), residual_length)?.from_token(first);
-        let issuer = OperatorIssuer {
-            shape: &self.shape,
-            weights: &prediction.model,
-            activations: &prediction.model_activations,
-            trials: None,
-            completes_residual: true,
-        };
+        let issuer = prediction.issuer();
         let queue = &mut &self.launcher;
         let logits = last_logits(tokens, logits);
         match self.schedule {
@@ -4789,15 +4833,15 @@ mod tests {
                 layer,
                 output_input: input,
             };
-            let prediction =
-                Prediction::allocate(&device, &shape, &model, &shared, weights).unwrap();
-            let issuer = OperatorIssuer {
-                shape: &shape,
-                weights: &prediction.model,
-                activations: &prediction.model_activations,
-                trials: None,
-                completes_residual: true,
+            let allocate = |vocabulary_size| {
+                Prediction::allocate(&device, &shape, &model, &shared, weights, vocabulary_size)
             };
+            for refused in [0, 40, shape.vocabulary_size + 16] {
+                assert!(allocate(refused).is_err());
+            }
+            let proposed = shape.vocabulary_size / 32 * 16;
+            let prediction = allocate(proposed).unwrap();
+            let issuer = prediction.issuer();
             let n_streams = shape.residual_length() / shape.embedding_length;
             let preceding =
                 TokenVectors::packed(shared.residual.addr(), shape.residual_length()).unwrap();
@@ -4841,10 +4885,9 @@ mod tests {
                 issuer
                     .issue_step(&mut recorder, POSITION, tokens, last_logits(tokens, true))
                     .unwrap();
-                assert_eq!(
-                    recorder.issued.last().unwrap().output,
-                    prediction.activations.logits.addr()
-                );
+                let projected = recorder.issued.last().unwrap();
+                assert_eq!(projected.output, prediction.activations.logits.addr());
+                assert_eq!(prediction.activations.logits.len(), proposed as usize);
             }
         }
     }

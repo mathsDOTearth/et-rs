@@ -6,8 +6,8 @@
 
 use et_llm::abi::{ROUTING_BYTES, ROUTING_SLOTS};
 use et_llm::decode::{
-    MatrixFormat, MatvecSplitPolicy, RoutedCombination, RoutedMatmulBuffers, RoutedMatvecBuffers,
-    TokenVectors,
+    DEFAULT_MATMUL_PREFETCH_LEAD_BYTES, MatrixFormat, MatvecSplitPolicy, RoutedCombination,
+    RoutedMatmulBuffers, RoutedMatvecBuffers, TokenVectors,
 };
 use et_soc1::{DeviceBuffer, LaunchResult, Result};
 
@@ -20,6 +20,11 @@ use super::{
 /// kernel computes as five; tiles that are full and that leave one token; and
 /// the largest batch.
 pub const ROUTED_TOKEN_COUNTS: [u32; 6] = [1, 4, 5, 16, 33, 128];
+
+/// Token counts and values of `RoutedMatmulArgs::direct_tokens` of the
+/// correctness cases of the direct products: some matrices alone are computed
+/// directly, and all of them.
+const DIRECT_CASES: [(u32, u32); 3] = [(2, 1), (5, 1), (5, 5)];
 
 /// Runs of each configuration of a timing case.
 const TIMING_REPEATS: usize = 3;
@@ -68,6 +73,19 @@ pub fn routed_cases(
                     };
                     routed_case(bench, outcomes, &experts, shape)?;
                 }
+                for (tokens, direct_tokens) in DIRECT_CASES {
+                    let shape = Shape {
+                        slots,
+                        combination,
+                        addend,
+                        gap: 0,
+                        tokens,
+                    };
+                    bench.launcher.set_routed_direct_tokens(direct_tokens);
+                    let outcome = routed_case(bench, outcomes, &experts, shape);
+                    bench.launcher.set_routed_direct_tokens(0);
+                    outcome?;
+                }
             }
         }
     }
@@ -103,8 +121,32 @@ pub fn routed_cases(
     // projections of an expert as one matrix, and its down projection. About
     // 70 of 256 matrices are distinct at 32 tokens in measured prompts, which
     // uniform indices below 70 approach.
+    // The two to four tokens of a step with draft proposals share few
+    // matrices, here of 256.
+    let batches = [16, 32, 64].map(TimedProduct::initial);
+    let steps: Vec<TimedProduct> = [2, 3, 4]
+        .into_iter()
+        .flat_map(|tokens| {
+            [
+                (0, 2048),
+                (0, 1024),
+                (1, 2048),
+                (1, 1024),
+                (1, 512),
+                (2, 512),
+            ]
+            .map(|(direct_tokens, prefetch_lead_bytes)| TimedProduct {
+                tokens,
+                direct_tokens,
+                prefetch_lead_bytes,
+            })
+        })
+        .collect();
     for (rows, columns, combination) in [(1024, 2048, Concatenate), (2048, 512, Sum)] {
-        outcomes.push(routed_timing_case(bench, rows, columns, combination)?);
+        for (matrices, products) in [(70, &batches[..]), (256, &steps[..])] {
+            let shape = (matrices, rows, columns);
+            outcomes.push(routed_timing_case(bench, shape, combination, products)?);
+        }
     }
     Ok(())
 }
@@ -184,8 +226,15 @@ fn routed_case(
     let array = &experts.array;
     let composite = combination.composite(array, slots)?;
     let name = format!(
-        "routed {combination:?} {slots} of {} x {} x {} {:?}, {tokens} tokens",
-        array.count, array.rows, array.columns, array.matrix.format
+        "routed {combination:?} {slots} of {} x {} x {} {:?}, {tokens} tokens{}",
+        array.count,
+        array.rows,
+        array.columns,
+        array.matrix.format,
+        match bench.launcher.routed_direct_tokens() {
+            0 => String::new(),
+            direct_tokens => format!(", direct to {direct_tokens}"),
+        }
     );
     let most_tokens = bench
         .launcher
@@ -379,34 +428,56 @@ fn rejected_records_case(bench: &Bench, name: &str, index: u32) -> Result<bool> 
     Ok(report_rejection(&format!("routed batch, {name}"), outcome))
 }
 
-/// The cycles per token of the product over a batch and of a product for each
-/// token, with 8 of 70 Q4_K matrices for each token, the weights being evicted
-/// before every run. The runs of the configurations alternate; each is
-/// checked, and the medians are reported.
+/// A configuration of a timing case.
+#[derive(Clone, Copy)]
+struct TimedProduct {
+    tokens: u32,
+    direct_tokens: u32,
+    prefetch_lead_bytes: u32,
+}
+
+impl TimedProduct {
+    /// The product over `tokens` tokens with the initial settings of a
+    /// launcher.
+    fn initial(tokens: u32) -> Self {
+        Self {
+            tokens,
+            direct_tokens: 0,
+            prefetch_lead_bytes: DEFAULT_MATMUL_PREFETCH_LEAD_BYTES,
+        }
+    }
+}
+
+/// The cycles per token of each of `products`, in ascending order of their
+/// tokens, and of a product for each token, with 8 matrices for each token out
+/// of the `(matrices, rows, columns)` Q4_K matrices of an array, the weights
+/// being evicted before every run. The runs of the configurations alternate;
+/// each is checked, and the medians are reported.
 fn routed_timing_case(
     bench: &Bench,
-    rows: u32,
-    columns: u32,
+    (matrices, rows, columns): (u32, u32, u32),
     combination: RoutedCombination,
+    products: &[TimedProduct],
 ) -> Result<bool> {
     const SLOTS: u32 = 8;
-    const MATRICES: u32 = 70;
     /// Matrices of distinct contents, which the array repeats: those of the
     /// whole array would exceed the memory of a small host in f64.
     const CONTENTS: u32 = 5;
-    const TIMING_TOKENS: [u32; 3] = [16, 32, 64];
     /// Tokens of the products of one token that are measured.
     const SINGLE_TOKENS: u32 = 4;
-    let most_tokens = TIMING_TOKENS[TIMING_TOKENS.len() - 1];
+    let most_tokens = products
+        .iter()
+        .map(|product| product.tokens)
+        .fold(SINGLE_TOKENS, u32::max);
     bench
         .launcher
         .set_matvec_split_policy(MatvecSplitPolicy::Auto);
     let experts =
-        ExpertMatrices::repeating(bench, MatrixFormat::Q4_K, rows, columns, MATRICES, CONTENTS)?;
+        ExpertMatrices::repeating(bench, MatrixFormat::Q4_K, rows, columns, matrices, CONTENTS)?;
     let array = &experts.array;
     let composite = combination.composite(array, SLOTS)?;
     let mut generator = XorShift(0x3C6E_F372_FE94_F82B ^ u64::from(rows));
-    let indices = random_indices(&mut generator, MATRICES, SLOTS, most_tokens);
+    let indices = random_indices(&mut generator, matrices, SLOTS, most_tokens);
     let inputs = generator.vector((most_tokens * composite.cols) as usize, 1.0);
     let routing = upload_records(bench, &indices)?;
     let input = bench.dev.upload(&inputs)?;
@@ -425,7 +496,7 @@ fn routed_timing_case(
     };
 
     let mut check = Check::new(format!(
-        "routed {combination:?} {SLOTS} x {rows} x {columns} Q4_K timing"
+        "routed {combination:?} {SLOTS} of {matrices} x {rows} x {columns} Q4_K timing"
     ));
     let mut run = |what: &str,
                    tokens: std::ops::Range<u32>,
@@ -447,7 +518,8 @@ fn routed_timing_case(
         Ok(result.timing.execute_dur)
     };
     let mut single_cycles = Vec::new();
-    let mut cycles = [const { Vec::new() }; TIMING_TOKENS.len()];
+    let mut cycles = vec![Vec::new(); products.len()];
+    let launcher = &bench.launcher;
     for _ in 0..TIMING_REPEATS {
         for token in 0..SINGLE_TOKENS {
             let single = RoutedMatvecBuffers {
@@ -462,12 +534,16 @@ fn routed_timing_case(
                     .routed_matvec(array, SLOTS, combination, &single)
             })?);
         }
-        for (runs, tokens) in cycles.iter_mut().zip(TIMING_TOKENS) {
-            runs.push(run(&format!("{tokens} tokens"), 0..tokens, &|| {
-                bench
-                    .launcher
-                    .routed_matmul(array, SLOTS, combination, &buffers, tokens)
-            })?);
+        for (runs, product) in cycles.iter_mut().zip(products) {
+            let tokens = product.tokens;
+            launcher.set_routed_direct_tokens(product.direct_tokens);
+            launcher.set_matmul_prefetch_lead_bytes(product.prefetch_lead_bytes);
+            let outcome = run(&format!("{tokens} tokens"), 0..tokens, &|| {
+                launcher.routed_matmul(array, SLOTS, combination, &buffers, tokens)
+            });
+            launcher.set_routed_direct_tokens(0);
+            launcher.set_matmul_prefetch_lead_bytes(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES);
+            runs.push(outcome?);
         }
     }
     let single = median(&mut single_cycles);
@@ -475,12 +551,18 @@ fn routed_timing_case(
         "one token: median {single} cycles{}",
         bench.rates(experts.weight_bytes(SLOTS as usize), single)
     ));
-    for (runs, tokens) in cycles.iter_mut().zip(TIMING_TOKENS) {
+    for (runs, product) in cycles.iter_mut().zip(products) {
+        let TimedProduct {
+            tokens,
+            direct_tokens,
+            prefetch_lead_bytes,
+        } = *product;
         let median = median(runs);
         let distinct = distinct_matrices(&indices[..tokens as usize]);
         println!(
-            "    {tokens:>3} tokens, {distinct} distinct: median {median} cycles, {:.0} per \
-             token, {:.2} times the rate of one token{}",
+            "    {tokens:>3} tokens, {distinct} distinct, direct to {direct_tokens}, lead \
+             {prefetch_lead_bytes}: median {median} cycles, {:.0} per token, {:.2} times the \
+             rate of one token{}",
             median as f64 / f64::from(tokens),
             (single * u64::from(tokens)) as f64 / median.max(1) as f64,
             bench.rates(experts.weight_bytes(distinct), median),

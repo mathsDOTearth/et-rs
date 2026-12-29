@@ -25,6 +25,16 @@
 //! each under the event of its block, of which one load is outstanding at a
 //! time.
 //!
+//! # Matrices of few tokens
+//!
+//! The tensor operations require the weights as f32 in the scratchpad. The
+//! conversion takes about as many instructions as a matrix-vector product,
+//! and most matrices of a batch of two to four tokens have a single pair. The
+//! products of a matrix with at most `direct_tokens` pairs are therefore
+//! those of [`crate::linear`], for each pair in turn, without a conversion.
+//! They read the input vector through the L1 data cache, from which the
+//! Minion first invalidates it.
+//!
 //! # Records
 //!
 //! The indices are copied from the records to scratchpad lines of the Minion
@@ -40,7 +50,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use et_kernel::cache::cache_invalidate;
+use et_kernel::cache::{CacheDest, cache_invalidate, cache_invalidate_to};
 use et_kernel::tensor::{TensorEvent, tensor_load, tensor_wait};
 use et_llm::abi::{
     MATMUL_MAX_TOKENS, MATMUL_SCRATCHPAD_LINES, ROUTED_MATMUL_CONCATENATE,
@@ -49,7 +59,7 @@ use et_llm::abi::{
 };
 
 use crate::barrier::{Barrier, barrier_arguments_valid, wait_shire};
-use crate::linear::WeightFormat;
+use crate::linear::{WeightFormat, row_group_sums};
 use crate::matmul::{
     Accumulator, FREE_OFFSET, InputRows, TILE, combine_partials, finish_line, invalidate_share,
     publish_partial,
@@ -153,6 +163,7 @@ pub fn routed_matmul(args: &RoutedMatmulArgs, worker: Worker) -> i64 {
         count: 0,
     };
     let mut present = None;
+    let mut direct = false;
     for item in worker.items(distinct * groups) {
         let (ordinal, group) = (item / groups, item % groups);
         if present != Some(ordinal) {
@@ -164,16 +175,35 @@ pub fn routed_matmul(args: &RoutedMatmulArgs, worker: Worker) -> i64 {
             present = Some(ordinal);
             matrices.advance(ordinal);
             rows.gather(&matrices);
+            direct = rows.count <= args.direct_tokens as usize;
+            if direct {
+                for row in 0..rows.count {
+                    // SAFETY: the vector is readable, and current in the L2 of
+                    // the shire since the barrier.
+                    unsafe { cache_invalidate_to(CacheDest::L2, rows.vector(row), columns * 4) };
+                }
+            }
         }
         let weights = args.weights as usize + matrices.matrix * args.matrix_stride as usize;
         // SAFETY: as above; the index is less than `matrices`, and the output
         // or workspace line of each (token, slot, group) belongs to this
         // worker alone.
         unsafe {
-            accumulator.accumulate(weights, group, (0, columns), rows.count, &rows);
+            if !direct {
+                accumulator.accumulate(weights, group, (0, columns), rows.count, &rows);
+            }
             for (row, &(token, slot)) in rows.pairs[..rows.count].iter().enumerate() {
                 let (token, slot) = (usize::from(token), usize::from(slot));
-                accumulator.load(row);
+                if direct {
+                    let range = (
+                        weights + format.weights_offset(group, 0, columns),
+                        weights + format.weights_offset(group, columns, columns),
+                    );
+                    let lead = args.prefetch_lead_bytes as usize;
+                    row_group_sums(format, range, rows.vector(row), columns, lead);
+                } else {
+                    accumulator.load(row);
+                }
                 if sum {
                     publish_partial(partial_address(args, group, token, slot));
                 } else {

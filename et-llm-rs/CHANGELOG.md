@@ -56,7 +56,9 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   indices of a record must be distinct; a launch with a repeated index fails.
   On aifoundry3 the products of the experts of Qwen 4 take 3.2 to 3.7 times
   fewer cycles per token for 32 tokens than for one, and 5.1 to 5.7 times
-  fewer for 64.
+  fewer for 64. `DecodeLauncher::set_routed_direct_tokens`
+  (`RoutedMatmulArgs::direct_tokens`) selects matrix-vector products for the
+  matrices that at most a given number of tokens name; it is initially zero.
 - `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
   RMS normalisation, the rotation of a token's queries and keys with the
   addition to the caches, the router, the scaled SwiGLU, the normalisation and
@@ -77,6 +79,8 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   `Decoder::with_prediction`, `Decoder::predict`), which proposes the token
   after the next from the embedding of the next and the residual of the
   decoder, or from the residual of its own last proposal (`PrecedingResidual`).
+  It may be restricted to the first tokens of the vocabulary, whose rows are
+  then the only ones of the output matrix that a proposal reads.
 - Joined matrix-vector products: `DecodeProgram::matvec` and
   `DecodeProgram::routed_matvec` omit the barrier before a product that neither
   reads nor writes what the preceding products of the program write, nor writes

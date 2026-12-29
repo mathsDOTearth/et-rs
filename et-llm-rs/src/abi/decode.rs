@@ -1396,8 +1396,12 @@ pub struct RoutedMatmulArgs {
     /// Lead of the L2 prefetch of the weights, in bytes, as
     /// [`MatvecArgs::prefetch_lead_bytes`]; zero for none.
     pub prefetch_lead_bytes: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// Greatest number of tokens naming a matrix for which its products are
+    /// those of the matrix-vector product, one token after another; zero for
+    /// none. The conversion of the weights for the tensor operations takes
+    /// about as many instructions as such a product, and is repaid only by
+    /// several tokens. The results of the two differ in rounding.
+    pub direct_tokens: u32,
 }
 
 // SAFETY: repr(C), two u32, seven u64 and twelve u32 fields, no padding.
