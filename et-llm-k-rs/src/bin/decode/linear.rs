@@ -71,15 +71,18 @@
 //! format. The worker of a split `s > 0` publishes its partial sums, f0
 //! and f1, to the workspace slot of the group (indexed from the first
 //! split group), writes the slot back to L3 and then raises the slot's
-//! flag (the launch epoch, written in L3). The worker of split
-//! 0 computes its own partial sums, then, for `s = 1, 2, ..`, polls the
-//! flag of slot `s` in L3, invalidates the slot and adds it, and finally
-//! adds the addend and writes the output line. A worker computes its whole
-//! items and publishes all of its split items before it combines any, so
-//! no wait is circular. Between polls the worker pauses (see
-//! [`polling`](crate::polling)). A flag not seen within the timeout
-//! leaves the output line NaN and the launch returns
-//! `STATUS_COMBINE_TIMEOUT`.
+//! flag (the launch epoch, written in L3). The sums are combined in two
+//! levels: the worker of a split that is a nonzero multiple of
+//! `MATVEC_COMBINE_FAN_IN` first adds the partial sums of the splits up to
+//! the next multiple to its own, and the worker of split 0 those of the
+//! splits below the first multiple and then the totals of the multiples. To
+//! add a slot, a worker polls its flag in L3, invalidates the slot and loads
+//! it. The worker of split 0 finally adds the addend and writes the output
+//! line. A worker completes its items in the order of [`Stage`], each of
+//! which awaits only items of earlier stages, so no wait is circular.
+//! Between polls the worker pauses (see [`polling`](crate::polling)). A flag
+//! not seen within the timeout leaves the output line NaN and the launch
+//! returns `STATUS_COMBINE_TIMEOUT`.
 //!
 //! # Joined products
 //!
@@ -128,10 +131,10 @@ use et_kernel::timestamp;
 use et_llm::abi::{
     ConvertF16Args, DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K,
     DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0, MATVEC_AWAITS_LINE_FLAGS,
-    MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MatvecArgs, Q4_K_BLOCK_COLUMNS,
-    Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS,
-    Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_SLOTS, RoutedMatvecArgs,
-    matvec_partial_offset, matvec_splits, routed_matvec_slots,
+    MATVEC_COMBINE_FAN_IN, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MATVEC_SPREADS_ITEMS,
+    MatvecArgs, Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
+    Q6_K_GROUP_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS,
+    ROUTING_SLOTS, RoutedMatvecArgs, matvec_partial_offset, matvec_splits, routed_matvec_slots,
 };
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
@@ -367,6 +370,7 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
     let Some(product) = Product::new(args, format, weights, worker) else {
         return STATUS_BAD_ARGUMENTS;
     };
+    let worker = product.position(worker);
     let splits = product.splits;
     let groups = args.rows as usize / 16;
     let whole_groups = args.whole_groups as usize;
@@ -393,61 +397,49 @@ fn compute(args: &MatvecArgs, format: WeightFormat, weights: Weights, worker: Wo
         return status;
     }
 
-    // Item `whole_groups + j` is split row group `j / splits` (row group
-    // `whole_groups + j / splits`) over split `j % splits`.
-    let items = whole_groups + (groups - whole_groups) * product.splits;
+    let items = whole_groups + (groups - whole_groups) * splits;
     let mut input_current = false;
     let mut status = 0;
-    for item in worker.items_from(first_worker, items) {
-        if item < whole_groups {
-            // SAFETY: as above; the output line of the group belongs to this
-            // worker alone.
-            unsafe {
-                if !input_current {
-                    product.invalidate_input(product.all_columns());
-                    input_current = true;
-                }
-                product.partial_sums(item, product.all_columns());
-                if !product.finish(item) {
-                    status = STATUS_COMBINE_TIMEOUT;
-                }
+    for group in worker
+        .items_from(first_worker, items)
+        .take_while(|&item| item < whole_groups)
+    {
+        // SAFETY: as above; the output line of the group belongs to this
+        // worker alone.
+        unsafe {
+            if !input_current {
+                product.invalidate_input(product.all_columns());
+                input_current = true;
             }
-            continue;
-        }
-        let (split_group, split) = (
-            (item - whole_groups) / product.splits,
-            (item - whole_groups) % product.splits,
-        );
-        if split != 0 {
-            // SAFETY: as above; the slot of (split_group, split) is written
-            // by this worker alone.
-            unsafe {
-                product.invalidate_input(product.columns(split));
-                product.partial_sums(whole_groups + split_group, product.columns(split));
-                product.publish(split_group, split);
+            product.partial_sums(group, product.all_columns());
+            if !product.finish(group) {
+                status = STATUS_COMBINE_TIMEOUT;
             }
         }
     }
-    for item in worker.items_from(first_worker, items) {
-        if item < whole_groups {
-            continue;
-        }
-        let (split_group, split) = (
-            (item - whole_groups) / product.splits,
-            (item - whole_groups) % product.splits,
-        );
-        if split == 0 {
+    for stage in Stage::ORDER {
+        for item in worker.items_from(first_worker, items) {
+            let Some((split_group, split)) = product.split_item(item) else {
+                continue;
+            };
+            if Stage::of(split) != stage {
+                continue;
+            }
             let group = whole_groups + split_group;
-            // SAFETY: as above; the slots of the group are only read.
+            // SAFETY: as above; the slot of (split_group, split), or for split
+            // 0 the output line of the group, is written by this worker alone,
+            // and the slots combined are only read.
             unsafe {
-                product.invalidate_input(product.columns(0));
-                product.partial_sums(group, product.columns(0));
-                if !product.combine(split_group) {
+                product.invalidate_input(product.columns(split));
+                product.partial_sums(group, product.columns(split));
+                if !product.combine(split_group, split) {
                     broadcast_ps_bits(QUIET_NAN_BITS, 0);
                     broadcast_ps_bits(QUIET_NAN_BITS, 1);
                     status = STATUS_COMBINE_TIMEOUT;
                 }
-                if !product.finish(group) {
+                if split != 0 {
+                    product.publish(split_group, split);
+                } else if !product.finish(group) {
                     status = STATUS_COMBINE_TIMEOUT;
                 }
             }
@@ -540,6 +532,38 @@ impl Weights {
     }
 }
 
+/// Splits combined by one worker at the first level, its own included.
+const COMBINE_FAN_IN: usize = MATVEC_COMBINE_FAN_IN as usize;
+
+/// The stage in which a worker evaluates an item of a split row group: every
+/// item awaits only items of earlier stages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// A split that combines no other.
+    Independent,
+    /// A split that combines those up to the next multiple of the fan-in and
+    /// publishes the total.
+    Intermediate,
+    /// Split 0, which combines the remainder and writes the output line.
+    Final,
+}
+
+impl Stage {
+    /// The stages in the order of evaluation.
+    const ORDER: [Self; 3] = [Self::Independent, Self::Intermediate, Self::Final];
+
+    /// The stage of split `split`.
+    fn of(split: usize) -> Self {
+        if split == 0 {
+            Self::Final
+        } else if split.is_multiple_of(COMBINE_FAN_IN) {
+            Self::Intermediate
+        } else {
+            Self::Independent
+        }
+    }
+}
+
 /// The validated shape of one matrix-vector product.
 struct Product<'a> {
     args: &'a MatvecArgs,
@@ -605,20 +629,20 @@ impl<'a> Product<'a> {
         };
         let items = whole_groups + (groups - whole_groups) * self.splits;
         let matrix = self.args.weights as usize;
-        // The items of split 0 follow all others.
-        for combining in [false, true] {
+        let worker = self.position(worker);
+        // The whole items have the lowest indices, and so precede the others
+        // of the first stage as they do in `compute`.
+        for stage in Stage::ORDER {
             for item in worker.items_from(self.args.first_worker as usize, items) {
-                let (group, columns, combines) = if item < whole_groups {
-                    (item, self.all_columns(), false)
-                } else {
-                    let split = (item - whole_groups) % self.splits;
-                    (
-                        whole_groups + (item - whole_groups) / self.splits,
+                let (group, columns, item_stage) = match self.split_item(item) {
+                    Some((split_group, split)) if self.splits > 1 => (
+                        whole_groups + split_group,
                         self.columns(split),
-                        split == 0,
-                    )
+                        Stage::of(split),
+                    ),
+                    _ => (item, self.all_columns(), Stage::Independent),
                 };
-                if combines != combining {
+                if item_stage != stage {
                     continue;
                 }
                 let (start, end) = self.weights.range(self.format, group, columns);
@@ -635,6 +659,22 @@ impl<'a> Product<'a> {
             }
         }
         budget
+    }
+
+    /// `worker` in the numbering that the distribution of the items uses.
+    fn position(&self, worker: Worker) -> Worker {
+        if self.args.links & MATVEC_SPREADS_ITEMS != 0 {
+            worker.across_shires()
+        } else {
+            worker
+        }
+    }
+
+    /// The split row group, counted from the first, and the split of item
+    /// `item` of a product of several splits; `None` for a whole row group.
+    fn split_item(&self, item: usize) -> Option<(usize, usize)> {
+        let split_item = item.checked_sub(self.args.whole_groups as usize)?;
+        Some((split_item / self.splits, split_item % self.splits))
     }
 
     /// First column and number of columns of split `split`.
@@ -706,17 +746,25 @@ impl<'a> Product<'a> {
         }
     }
 
-    /// Adds to f0 and f1 the partial sums of splits `1 .. splits` of split
-    /// row group `split_group`, in that order, waiting for each flag to hold the
-    /// epoch. Returns `false` if a flag does not arrive within the timeout
-    /// of [`polling`](crate::polling).
+    /// Adds to f0 and f1, which hold the partial sums of split `split` of
+    /// split row group `split_group`, the partial sums and totals that this
+    /// split combines, in the order of the splits, waiting for each flag to
+    /// hold the epoch; a split of [`Stage::Independent`] combines none.
+    /// Returns `false` if a flag does not arrive within the timeout of
+    /// [`polling`](crate::polling).
     ///
     /// # Safety
     /// The slots of the group must lie in the workspace, and are not
     /// written by this hart.
-    unsafe fn combine(&self, split_group: usize) -> bool {
-        for split in 1..self.splits {
-            let slot = self.slot(split_group, split);
+    unsafe fn combine(&self, split_group: usize, split: usize) -> bool {
+        let (own, totals) = match Stage::of(split) {
+            Stage::Independent => return true,
+            Stage::Intermediate => (split + 1..split + COMBINE_FAN_IN, self.splits),
+            Stage::Final => (1..COMBINE_FAN_IN, COMBINE_FAN_IN),
+        };
+        let own = own.start..own.end.min(self.splits);
+        for source in own.chain((totals..self.splits).step_by(COMBINE_FAN_IN)) {
+            let slot = self.slot(split_group, source);
             // SAFETY: per the caller; this hart never writes the slot, so
             // invalidating it discards no data.
             unsafe {

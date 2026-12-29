@@ -58,14 +58,20 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   fewer cycles per token for 32 tokens than for one, and 5.1 to 5.7 times
   fewer for 64. `DecodeLauncher::set_routed_direct_tokens`
   (`RoutedMatmulArgs::direct_tokens`) selects matrix-vector products for the
-  matrices that at most a given number of tokens name. The default of one
-  (`DEFAULT_ROUTED_DIRECT_TOKENS`) takes 0.92, 0.77 and 0.85 of the cycles of
+  matrices that at most a given number of tokens name. The default of two
+  (`DEFAULT_ROUTED_DIRECT_TOKENS`) takes 0.83, 0.72 and 0.85 of the cycles of
   the matrix-matrix products alone at 2, 3 and 4 tokens on aifoundry3.
+- `DecodeLauncher::set_spread_matvec_items` (`MATVEC_SPREADS_ITEMS`): the
+  items of a matrix-vector product are dealt to one Minion of every shire
+  before a second of any, so that a product of fewer items than workers
+  occupies every shire. Off by default.
 - `DecodeLauncher::set_advance_prefetch_bytes`: a worker that has completed its
-  part of a phase of a program requests up to this number of bytes of its
+  part of a phase of a program that reads little from DRAM requests up to this number of bytes of its
   weights of the next matrix-vector product, up to
   `PROGRAM_ADVANCE_PREFETCH_PHASES` ahead, before the barrier. The results do
-  not depend on it. Initially zero, and not yet measured on hardware.
+  not depend on it. Initially zero: requests after every phase, as first
+  implemented, did not reduce the cycles of a token of Qwen 4, and the present
+  form is not yet measured on hardware.
 - `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
   RMS normalisation, the rotation of a token's queries and keys with the
   addition to the caches, the router, the scaled SwiGLU, the normalisation and
@@ -124,6 +130,11 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ### Changed
 
+- The partial sums of a matrix-vector product of more than
+  `MATVEC_COMBINE_FAN_IN` (8) splits are combined in two levels, which shortens
+  the serial chain of reads from L3 of a product of many splits. The order of
+  summation, and hence the rounding of such a product, differs from before;
+  products of at most 8 splits are unaffected.
 - `DecoderWeights::output` is an `Option<OutputWeights>`, which holds the
   `input` and the `projection` that were the fields `output_input` and
   `output`. A step that requires logits of a decoder without it fails with

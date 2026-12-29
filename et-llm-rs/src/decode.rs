@@ -162,15 +162,15 @@ use crate::abi::{
     DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
     DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
     EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_AWAITS_LINE_FLAGS,
-    MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MatmulArgs, MatvecArgs,
-    NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES, PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES,
-    PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_COLUMNS,
-    Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_FACTOR_EXPONENT_BIAS,
-    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS, ROUTED_MATMUL_CONCATENATE,
-    ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES, ROUTING_SLOTS, RmsNormArgs,
-    RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs, ScaledSiluArgs,
-    ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs, SwigluArgs,
-    attention_batch_workspace_bytes, block_key_bytes, convolution_ring_row_offset,
+    MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MATVEC_SPREADS_ITEMS,
+    MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
+    PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES,
+    Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
+    Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS,
+    ROUTED_MATMUL_CONCATENATE, ROUTED_MATMUL_MAX_MATRICES, ROUTED_MATMUL_SUM, ROUTING_BYTES,
+    ROUTING_SLOTS, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs,
+    ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamSumArgs,
+    SwigluArgs, attention_batch_workspace_bytes, block_key_bytes, convolution_ring_row_offset,
     decode_attention_chunks, decode_attention_pairs_per_shire, decode_attention_workspace_bytes,
     delta_rule_record_bytes, delta_rule_state_bytes, delta_rule_workspace_bytes,
     f16_bits_flushed_from_f32_bits, f16_bits_from_f32_bits, f16_matrix_bytes,
@@ -1704,10 +1704,12 @@ pub const DEFAULT_MATMUL_PREFETCH_LEAD_BYTES: u32 = 2048;
 /// of a routed matrix-matrix product by matrix-vector products (see
 /// [`RoutedMatmulArgs::direct_tokens`]). On aifoundry3 (32 shires, 2026-12-29),
 /// with 8 of 256 matrices for each token and the shapes of the experts of a
-/// 35B-parameter model, the value 1 takes 0.92, 0.77 and 0.85 of the cycles
+/// 35B-parameter model, the value 2 takes 0.83, 0.72 and 0.85 of the cycles
 /// without such products for 2, 3 and 4 tokens, over the concatenated and the
-/// summed product together.
-pub const DEFAULT_ROUTED_DIRECT_TOKENS: u32 = 1;
+/// summed product together, and the value 1 takes 0.91, 0.73 and 0.88; with 8 of
+/// 70 matrices for each of 16 to 64 tokens the two lie within 0.01 of each
+/// other.
+pub const DEFAULT_ROUTED_DIRECT_TOKENS: u32 = 2;
 
 /// Estimated cost of combining one published partial sum (a flag read and
 /// a line read from L3, each a few hundred cycles), in units of the time a
@@ -4682,6 +4684,8 @@ pub struct DecodeLauncher<'a, Tr: Transport> {
     matvec_split_overrides: RefCell<Vec<(u32, u32, MatvecSplitPolicy)>>,
     matvec_prefetch_lead_bytes: Cell<u32>,
     advance_prefetch_bytes: Cell<u32>,
+    /// Whether few items of a matrix-vector product occupy every shire.
+    spread_matvec_items: Cell<bool>,
     /// Whether programs join independent matrix-vector products.
     joined_products: Cell<bool>,
     matmul_workspace: DeviceRegion,
@@ -4750,6 +4754,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             matvec_split_overrides: RefCell::new(Vec::new()),
             matvec_prefetch_lead_bytes: Cell::new(0),
             advance_prefetch_bytes: Cell::new(0),
+            spread_matvec_items: Cell::new(false),
             joined_products: Cell::new(true),
             matmul_workspace,
             matmul_prefetch_lead_bytes: Cell::new(DEFAULT_MATMUL_PREFETCH_LEAD_BYTES),
@@ -4956,6 +4961,29 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         self.advance_prefetch_bytes.set(bytes);
     }
 
+    /// Whether the items of subsequent matrix-vector products are dealt to one
+    /// Minion of every shire before a second of any (see
+    /// [`MATVEC_SPREADS_ITEMS`]); initially false.
+    pub fn spread_matvec_items(&self) -> bool {
+        self.spread_matvec_items.get()
+    }
+
+    /// Sets whether the items of subsequent matrix-vector products are dealt to
+    /// one Minion of every shire before a second of any, rather than to every
+    /// Minion of a shire before those of the next. The results are unaffected.
+    pub fn set_spread_matvec_items(&self, spread: bool) {
+        self.spread_matvec_items.set(spread);
+    }
+
+    /// The links of a matrix-vector product that no other joins.
+    fn matvec_links(&self) -> u32 {
+        if self.spread_matvec_items.get() {
+            MATVEC_SPREADS_ITEMS
+        } else {
+            0
+        }
+    }
+
     /// The L2 prefetch lead of the weights in subsequent matrix-matrix
     /// products, in bytes (see [`MatmulArgs::prefetch_lead_bytes`]);
     /// initially [`DEFAULT_MATMUL_PREFETCH_LEAD_BYTES`].
@@ -5032,6 +5060,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     ) -> Result<MatvecArgs> {
         let args = MatvecArgs {
             prefetch_lead_bytes: self.matvec_prefetch_lead_bytes.get(),
+            links: self.matvec_links(),
             ..matvec_args(self.n_shires, weights, input, addend, output, rows, cols)?
         };
         let split = MatvecSplit {
@@ -5115,6 +5144,7 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
         let mut args =
             routed_matvec_args(self.n_shires, weights, slots, combination, buffers, split)?;
         args.product.prefetch_lead_bytes = self.matvec_prefetch_lead_bytes.get();
+        args.product.links = self.matvec_links();
         Ok(args)
     }
 

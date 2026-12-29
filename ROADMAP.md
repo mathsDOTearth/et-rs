@@ -374,17 +374,41 @@ Complete; published 2026-12-28.
       With one token and a lead of 2048 the two products together take 0.92,
       0.77 and 0.85 of the cycles at 2, 3 and 4 tokens, and one is therefore
       the default. The lead has little effect on the two together. At a lead of
-      512, two tokens in place of one save a further 8, 3 and 3 %; the `routed`
-      cases of the `decode` example now measure two at a lead of 2048 also, and
-      batches of 16 to 64 tokens, before the default is raised.
+      512, two tokens in place of one save a further 8, 3 and 3 %, and at a
+      lead of 2048, in a second run, 10, 1 and 3 %. For batches of 16, 32 and 64
+      tokens with 70 matrices the difference is within 1 %, and the default is
+      therefore two.
+- [ ] Products of few items (2026-12-29): the stream mixers of Qwen 4 (272 x
+      8192, 40 in f16 and 40 in Q8_0 for each token) are divided into 19 or 20
+      splits, and thus occupy 323 or 340 of the 1024 workers, those of the
+      first 11 shires. They read 55 and 44 bytes per cycle, so that the
+      mixers as a whole take about 3.7 M of 54.8 M cycles more than at 90
+      bytes per cycle. The partial sums of more than 8 splits are now combined
+      in two levels, which makes narrower splits cheaper, and the items may be
+      dealt over all shires (`DecodeLauncher::set_spread_matvec_items`,
+      initially off). The `distributions` cases of the `decode` example
+      measure both at several widths; the cost of the split policy
+      (`MATVEC_COMBINE_COST_COLUMNS`) and the default distribution are to be
+      set from them.
 - [ ] Advance prefetch (2026-12-29): about 8 M of the 54.8 M cycles of a token
       of Qwen 4 pass in small phases during which DRAM is idle. A worker that
       has completed its part of such a phase may request the first weights of
       its part of the next matrix-vector product, up to 8 phases ahead, before
       it waits at the barrier (`DecodeLauncher::set_advance_prefetch_bytes`,
       initially 0). The 8 M are an upper bound of the saving; 3 to 5 % of the
-      cycles is a guess. The results on the emulator do not depend on it. The
-      cycles are to be measured on aifoundry3.
+      cycles is a guess. The results do not depend on it. On aifoundry3
+      (2026-12-29, d7f05f7, Qwen 4, 127 steps of one token) no setting reduced
+      the cycles: 53.1 M per token without requests, and 55.4, 55.4, 54.5 and
+      56.7 M with 1024, 2048, 4096 and 8192 bytes. The mean clock varied from
+      722 to 783 MHz between the runs, and the cycles of a phase limited by
+      DRAM grow with the clock, so that differences of a few per cent are not
+      established. Within a layer, however, the products that gained did so at
+      the cost of those before them: with 8192 bytes the 2048 x 4096 Q8_0
+      product took 65 k cycles in place of 116 k, but the 8192 x 256 product
+      100 k in place of 35 k and that of 64 x 2048 in f16 87 k in place of
+      17 k. Requests were then made after every phase, products included, and
+      competed with the workers still computing. They are now made only after
+      phases that read little from DRAM; this form is to be measured.
 - [x] Joined matrix-vector products (2026-12-28): a generated token of Qwen 4
       reads about 2.7 GB, about 31 M cycles at 88 bytes per cycle, but its
       phases take 53 to 58 M. Part of the difference is due to products of

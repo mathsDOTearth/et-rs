@@ -122,6 +122,9 @@
 //!   32768 positions;
 //! - the indexer and its attention as one program for each token of a
 //!   sequence, every stage checked as for the mixture;
+//! - matrix-vector products in up to 32 splits, whose partial sums are combined
+//!   in two levels, with the items on the first shires and over all of them,
+//!   which must agree bit for bit (only on request, see below);
 //! - matrix-matrix products over batches of 1 to 128 tokens in every weight
 //!   format, unsplit, split over columns and with whole row groups for the
 //!   complete rounds, with each kind of addend, with gaps between the
@@ -152,7 +155,7 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
@@ -165,7 +168,9 @@
 //! `deferred`, only the evaluations of tokens that are withdrawn; with
 //! `programs`, only the mixture and the stream mixers as programs, whose
 //! matrix-vector products follow other operators, which requires at least 8
-//! shires for the workspace. For
+//! shires for the workspace; with `distributions`, only matrix-vector products
+//! of fewer items than workers, in splits of several widths and with their items
+//! on the first shires or over all of them. For
 //! `routed`, `batch` and `attention` the small shapes are run for `tokens`
 //! tokens alone if that number is given.
 //!
@@ -214,6 +219,9 @@ use batch::{TOKEN_COUNTS, batch_cases};
 mod deferred;
 use deferred::deferred_cases;
 
+#[path = "support/distribution.rs"]
+mod distribution;
+use distribution::distribution_cases;
 #[path = "support/joined.rs"]
 mod joined;
 use joined::joined_product_cases;
@@ -437,7 +445,7 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments.next().expect(
         "usage: decode <decode-rs> [n_shires] \
-             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs]",
+             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions]",
     );
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
@@ -521,10 +529,15 @@ fn main() -> Result<()> {
             ];
             return summary(&outcomes);
         }
+        Some("distributions") => {
+            let mut outcomes = Vec::new();
+            distribution_cases(&bench, &mut outcomes)?;
+            return summary(&outcomes);
+        }
         Some(other) => {
             panic!(
                 "unknown group of cases {other:?}: matmul, routed, batch, attention, divisions, \
-                 joined, deferred or programs may be selected"
+                 joined, deferred, programs or distributions may be selected"
             )
         }
     }

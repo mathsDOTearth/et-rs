@@ -420,22 +420,28 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// `split_columns` columns (the last may be shorter). With `W = whole_groups`
 /// and `S` splits, item `i < W` is whole row group `i`, and item `i >= W`
 /// is row group `W + (i - W) / S` over split `(i - W) % S`; item `i` is
-/// computed by worker `(first_worker + i) % (32 n_shires)`. With one split
+/// computed by worker `(first_worker + i) % (32 n_shires)`, the workers being
+/// numbered as [`MATVEC_SPREADS_ITEMS`] describes. With one split
 /// every row group is whole. The worker of a whole row group writes its output line
 /// directly. Of a split row group, the worker of split `s > 0` *publishes*
 /// its 16 partial sums: it writes them to slot `s - 1` of split row group
 /// `g - W` in the workspace ([`matvec_partial_offset`]), writes the slot
 /// back to L3, then writes `epoch` to the slot's flag line and writes that
-/// back. The worker of split 0 *combines*: it adds the partial sums of
-/// splits `1, 2, ..` in that order to its own, once each flag holds
-/// `epoch`, adds the addend and writes the output line. The order of
-/// summation is fixed, so the result does not depend on the order of
-/// arrival.
+/// back. The partial sums are *combined* in two levels, so that the serial
+/// chain of L3 reads grows with `S / F + F` rather than `S`, with `F` =
+/// [`MATVEC_COMBINE_FAN_IN`]. The worker of a split `h > 0` that is a multiple
+/// of `F` adds to its own partial sums those of splits `h + 1 .. h + F`, in
+/// that order, once each flag holds `epoch`, and publishes the total. The
+/// worker of split 0 adds to its own those of splits `1 .. F` and then the
+/// totals of splits `F, 2 F, ..`, adds the addend and writes the output line.
+/// The order of summation is fixed, so the result does not depend on the
+/// order of arrival; with at most `F` splits it is that of the splits.
 ///
-/// Every worker computes its whole items and publishes all of its items of
-/// a split `s > 0` before it combines any item of split 0, so that no
-/// worker waits on one that is itself waiting: the schedule is free of
-/// deadlock for any number of items per worker.
+/// Every worker computes its whole items and publishes all of its items that
+/// await no other, then those of the splits `F, 2 F, ..`, and then combines
+/// those of split 0. An item thus awaits only items of earlier stages, which
+/// every worker completes before it waits in a later one: the schedule is free
+/// of deadlock for any number of items per worker.
 ///
 /// Whole row groups serve products of more row groups than workers: the
 /// rounds in which every worker has a row group are left whole, and only
@@ -500,7 +506,8 @@ pub struct MatvecArgs {
     /// The relation to the adjacent products of a program, a union of
     /// [`MATVEC_JOINS_NEXT`], [`MATVEC_RAISES_LINE_FLAGS`] and
     /// [`MATVEC_AWAITS_LINE_FLAGS`], of which the last two exclude each
-    /// other; zero outside a program. See [`ProgramArgs`].
+    /// other and all three are zero outside a program (see [`ProgramArgs`]),
+    /// and [`MATVEC_SPREADS_ITEMS`], which any product may have.
     pub links: u32,
     /// Device address of the line flags, that of row group `g` being the line
     /// `g` [`MATVEC_SLOT_BYTES`] beyond it; zero, and ignored, for a product
@@ -519,6 +526,17 @@ pub const MATVEC_RAISES_LINE_FLAGS: u32 = 2;
 /// until the line flag of the row group holds `epoch`, which must be that of
 /// the product that raises it, and only then reads the addend.
 pub const MATVEC_AWAITS_LINE_FLAGS: u32 = 4;
+/// [`MatvecArgs::links`]: worker `w` of the distribution is Minion `w /
+/// n_shires` of shire `w % n_shires`, so that a product of fewer items than
+/// workers occupies every shire. Without it worker `w` is Minion `w % 32` of
+/// shire `w / 32`, and such a product occupies the first shires alone. The
+/// products of a joined group should agree in it, since the first worker of
+/// each presupposes the numbering of the one before.
+pub const MATVEC_SPREADS_ITEMS: u32 = 8;
+
+/// Splits whose partial sums one worker of a matrix-vector product combines
+/// at the first level, its own included (see [`MatvecArgs`]).
+pub const MATVEC_COMBINE_FAN_IN: u32 = 8;
 
 /// Bytes of the line flags of a product of `rows` rows (see
 /// [`MatvecArgs::line_flags`]): a slot for each row group, of which the
@@ -2612,10 +2630,11 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// part of a phase requests into L2, before the barrier, the first weights of
 /// its items of the next matrix-vector product, or group of joined products,
 /// if one lies within [`PROGRAM_ADVANCE_PREFETCH_PHASES`] phases: at most that
-/// many bytes, once for each product or group. The search ends at an attention
-/// or a matrix-matrix product, which read much from DRAM themselves, and a
-/// routed product is considered only once its routing record is final. The
-/// results do not depend on the prefetch.
+/// many bytes, once for each product or group. Phases that read much from DRAM
+/// themselves (products, attention, block scores and the delta rule) make no
+/// such request, and the search ends at one that is not a matrix-vector
+/// product. A routed product is considered only once its routing record is
+/// final. The results do not depend on the prefetch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
