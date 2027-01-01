@@ -3,7 +3,7 @@
 This document records the plan for the two groups of crates in this
 repository as of 2027-01-01: the SDK (`et-abi`, `et-rs`, `et-k-rs`, at 0.7.1)
 and the transformer operators above it (`et-llm-rs`, `et-llm-k-rs`, at
-0.13.0, in preparation). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
+0.13.0). Completed work is recorded in [CHANGELOG.md](CHANGELOG.md) and
 [et-llm-rs/CHANGELOG.md](et-llm-rs/CHANGELOG.md).
 
 The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1. The models,
