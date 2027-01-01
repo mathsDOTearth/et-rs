@@ -34,11 +34,12 @@ with the host through `et_llm::abi` (`et-llm-rs` with
 | rescaling of the running sum and output | `FMADD.PS` |
 | normalisation | `FRCP.PS`, `FMUL.PS` |
 
-- **`decode-rs`** (`src/bin/decode/`): the operators of a single-token decode
-  step in one image, selected by the operator code at the head of the
+- **`decode-rs`** (`src/bin/decode/`): the operators of a decoding step
+  in one image, for one token or a batch of up to 128, selected by the operator code at the head of the
   arguments: matrix-vector products of f16, Q8_0, Q4_K and Q6_K matrices
   with an optional addend (bias or residual), split over columns and with
-  an optional rolling L2 prefetch of the weights, RMS normalisation
+  an optional rolling L2 prefetch of the weights, matrix-matrix products over
+  a batch in the same formats (TensorFMA32), RMS normalisation
   (cooperative within each shire for a single vector), RoPE fused with the
   KV cache append, SwiGLU, decode attention over an f32 or f16 KV cache (split
   over blocks of positions and combined by online softmax, the items of a
@@ -54,7 +55,8 @@ with the host through `et_llm::abi` (`et-llm-rs` with
   and selection) and attention over the positions that it selects, cache
   eviction of uploaded weights, an `FCVT.PS.F16` probe, and a stream probe
   that measures weight-streaming rates under several loading schemes. The `PROGRAM` operator runs a table
-  of these operators in one launch, separated by a device-wide barrier
+  of these operators in one launch, separated, except between independent
+  matrix-vector products, by a device-wide barrier
   built from the fast local barriers and credit counters of the shires
   (`src/bin/decode/barrier.rs`), which
   `BARRIER_PROBE` checks and times; worker 0 can record the cycles of

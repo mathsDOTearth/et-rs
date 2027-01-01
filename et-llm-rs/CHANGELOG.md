@@ -8,6 +8,22 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
+Version 0.13.0, requiring the SDK crates at 0.7.1: the evaluation of a prompt
+in batches of tokens, speculative decoding with the prediction layer of Qwen 4,
+and decoders over a range of layers, for a model divided between cards. The
+arguments of most operators of `decode-rs` have changed, so that the host crate
+and the kernel image must both be of this version. Source changes are required
+where a `DecoderWeights`, `DeltaNetShape`, `NgramShape`, `IndexerShape` or an
+argument struct is written, and where `DecoderActivations::alloc` or
+`swiglu_args` is called.
+
+On aifoundry3 (32 shires), through et-llama, batches of 128 tokens raise the
+prompt rate of Qwen4-35B-A3B Q4_K_M from 14.5 to 126.4 tokens/s, and that of
+Qwen2.5 0.5B Q8_0 from 102.0 to 1333.3. Qwen 4 generates 13.2 tokens/s, and 14
+to 19 with the proposals of its prediction layer, depending on the text.
+
 ### Added
 
 - Matrix-matrix products over a batch of 1 to 128 tokens, in every weight
@@ -34,12 +50,6 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   prompt rate of Qwen2.5 0.5B from 102.0 to 1333.3 tokens/s, of Qwen3.5 0.8B
   from 77.3 to 680.7 (726.2 in batches of 64, at a higher clock), and of Qwen 4
   35B-A3B from 14.5 to 126.4.
-- `MatvecPool` and `DecodeLauncher::set_matvec_pool`: the last columns of every
-  split of a matrix-vector product may be claimed, by the workers that complete
-  the columns dealt to them, rather than dealt in advance, so that the end of
-  the product need not await the slowest stream of weights. The result does not
-  depend on the order of the claims. None by default. Verified in the
-  emulator; its effect on the device has not been measured.
 - Attention of a batch of 1 to 128 consecutive tokens in one phase, each token
   over the positions up to its own (`DECODE_OPERATOR_ATTENTION_BATCH`,
   `AttentionBatchArgs`, `AttentionBatchBuffers`, `attention_batch` of
@@ -67,17 +77,6 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   matrices that at most a given number of tokens name. The default of two
   (`DEFAULT_ROUTED_DIRECT_TOKENS`) takes 0.83, 0.72 and 0.85 of the cycles of
   the matrix-matrix products alone at 2, 3 and 4 tokens on aifoundry3.
-- `DecodeLauncher::set_spread_matvec_items` (`MATVEC_SPREADS_ITEMS`): the
-  items of a matrix-vector product are dealt to one Minion of every shire
-  before a second of any, so that a product of fewer items than workers
-  occupies every shire. Off by default: no product measured on aifoundry3 gained
-  from it, and some took up to 33 % more cycles.
-- `DecodeLauncher::set_advance_prefetch_bytes`: a worker that has completed its
-  part of a phase of a program that reads little from DRAM requests up to this number of bytes of its
-  weights of the next matrix-vector product, up to
-  `PROGRAM_ADVANCE_PREFETCH_PHASES` ahead, before the barrier. The results do
-  not depend on it. Initially zero: on aifoundry3 a token of Qwen 4 takes 3
-  to 5 % more cycles with 1024 or 4096 bytes than without.
 - `BatchOperator`, with `DecodeLauncher::batch` and `DecodeProgram::batch`: the
   RMS normalisation, the rotation of a token's queries and keys with the
   addition to the caches, the router, the scaled SwiGLU, the normalisation and
@@ -132,7 +131,9 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   with the matrices of its routing records (`routed`), the operators over a
   batch of tokens (`batch`), the attentions of a batch (`attention`) or the
   deferred updates of the delta rule and the indexer (`deferred`). The arguments
-  `joined` and `divisions` select the groups described under those changes.
+  `joined`, `divisions` and `distributions` select the groups described
+  under those changes, and `programs` the programs of a mixture of experts and
+  of a residual of several streams.
 
 ### Changed
 
@@ -146,7 +147,9 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   8: a 272 x 8192 product on 32 shires has splits of 208 columns in f16 and 256
   in Q8_0, in place of 432 and 416. In whole tokens on aifoundry3, splits of
   160 to 320 columns took 13 to 15 % fewer cycles than the former ones in f16,
-  and between 11 % fewer and 1 % more in Q8_0. Matrix-matrix products retain
+  and between 11 % fewer and 1 % more in Q8_0. With the new default a token of
+  Qwen 4 as a whole takes as many cycles as with the former splits, within the
+  variation between runs. Matrix-matrix products retain
   the former splits, which `MatrixFormat::matmul_split_columns`,
   `MatvecSplitPolicy::matmul_split` and `DecodeLauncher::matmul_split_columns`
   give.
@@ -193,13 +196,21 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
   evict, write back and request their lines with one strided cache operation per
   vector and one wait, in place of a wait for each line, and prefetch the lines
   that they read to L2, so that the misses overlap. The outputs are unchanged.
-  The cycles are to be measured on hardware.
+  Launched alone on aifoundry3, where the launch accounts for most of the
+  time, the effect is small and not uniform: the normalisation of four streams
+  takes 53.9 k cycles in place of 58.5 k with an addend and 50.8 k in place of
+  50.5 k without, and that of 65 streams 86.8 k in place of 78.2 k.
 - The flags with which a Minion announces a partial result to another
   (attention divided over positions, products split over columns, and
   `attention-rs`) are raised by a global atomic swap in L3 instead of a store
   and a write-back. A reader that polled the flag could evict its unmodified copy
   while the L1 cache of the writer held the new value. No data was lost, but the
   coherence checker of the emulator ended the run.
+
+### Fixed
+
+- The example `barrier_probe` requires the feature `host`, without which the
+  examples of the crate did not build.
 
 ## [0.12.0] - 2026-12-28
 
@@ -1345,7 +1356,8 @@ First release, requiring the SDK crates at 0.7.0.
   16-query item per Minion the last query block still visits every key
   block.
 
-[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.12.0...HEAD
+[Unreleased]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.13.0...HEAD
+[0.13.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.12.0...et-llm-v0.13.0
 [0.12.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.11.0...et-llm-v0.12.0
 [0.11.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.10.0...et-llm-v0.11.0
 [0.10.0]: https://github.com/mathsDOTearth/et-rs/compare/et-llm-v0.9.0...et-llm-v0.10.0

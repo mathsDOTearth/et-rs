@@ -14,13 +14,13 @@ run without it.
 |--------|---------|----------|
 | `et_llm::abi` | always (`no_std`) | `AttentionArgs`, `ATTENTION_*` constants, workspace sizing, and `AttentionSchedule`, the work schedule shared by host and kernel; the decode argument structs, `DECODE_*` constants, the f16, Q8_0, Q4_K and Q6_K weight layouts, the f32 and f16 KV cache layouts and the layout of the recurrent state. |
 | `et_llm::attention` | `host` (default) | `AttentionShape`, `AttentionBuffers`, `VLayout`, `Schedule`, `alloc_workspace`, `attention_args`, `next_launch_epoch`, `attention`. |
-| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the single-token decode operators of `decode-rs`, `HeadShape`, `KvCacheFormat` (f32 or f16 key/value caches), `RopeStyle`, `rope_table`, `pack_f16_matrix`, `pack_q8_0_matrix`, `pack_q4_k_matrix`, `pack_q6_k_matrix` and f16 conversions; the operators of Gated DeltaNet layers (`ConvolutionShape`, `DeltaRuleShape`) the output gates (`GateActivation`, `GateNorm`); the operators of mixtures of experts (`RouterShape`, `MatrixArray`, `RoutedCombination`); the operators of residuals of several streams (`StreamNormBuffers`, `StreamAddend`) and of the injection of an n-gram embedding into them (`NgramGateBuffers`, `NgramInjectBuffers`, `NgramConvolution`); the block indexer of a sparse attention (`IndexerShape`, `IndexAppendBuffers`, `BlockSelectBuffers`) and attention over the positions that it selects (`PositionSelection`); the column split (with overrides per matrix shape), attention split and L2 prefetch policies of the launcher; `DecodeProgram`, which runs many operators in one launch with a device-wide barrier between them; `LaunchProfile`, the launches and cycles of each operator, and the phases and cycles of each within programs; the per-phase cycle record of programs, with the matrix shape of each phase (`MatrixShape`). |
-| `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer operator sequence of a decoding step of the Llama family or of the hybrid Qwen3.5 family, the token mixer of each layer an attention or a Gated DeltaNet (`TokenMixer`) and its feed-forward network dense or a mixture of experts (`FeedForward`), over weights placed by the caller, issued as one launch per operator or as one program (`DecodeSchedule`); the cycles of each phase of the program with its operator and matrix shape (`StepPhaseTotal`). |
+| `et_llm::decode` | `host` (default) | `DecodeLauncher` and argument builders for the operators of `decode-rs`, for one token and for a batch of up to 128 (`matmul`, `routed_matmul`, `attention_batch`, `BatchOperator`), `HeadShape`, `KvCacheFormat` (f32 or f16 key/value caches), `RopeStyle`, `rope_table`, `pack_f16_matrix`, `pack_q8_0_matrix`, `pack_q4_k_matrix`, `pack_q6_k_matrix` and f16 conversions; the operators of Gated DeltaNet layers (`ConvolutionShape`, `DeltaRuleShape`), the output gates (`GateActivation`, `GateNorm`); the operators of mixtures of experts (`RouterShape`, `MatrixArray`, `RoutedCombination`); the operators of residuals of several streams (`StreamNormBuffers`, `StreamAddend`) and of the injection of an n-gram embedding into them (`NgramGateBuffers`, `NgramInjectBuffers`, `NgramConvolution`); the block indexer of a sparse attention (`IndexerShape`, `IndexAppendBuffers`, `BlockSelectBuffers`) and attention over the positions that it selects (`PositionSelection`); the column split (with overrides per matrix shape), attention split and L2 prefetch policies of the launcher; `DecodeProgram`, which runs many operators in one launch with a device-wide barrier between them, except between independent matrix-vector products; `LaunchProfile`, the launches and cycles of each operator, and the phases and cycles of each within programs; the per-phase cycle record of programs, with the matrix shape of each phase (`MatrixShape`). |
+| `et_llm::decoder` | `host` (default) | `Decoder`, `DecoderShape`, `DecoderLayer`, `DecoderWeights`, `DecoderActivations`: the per-layer operator sequence of a decoding step of the Llama family, of the hybrid Qwen3.5 and Qwen3.6 families or of Qwen 4, over one token (`step`), a batch of a prompt (`step_batch`) or tokens of which the last can be withdrawn (`step_trial`); the prediction layer that proposes such tokens (`predict`); decoders over a range of the layers, for a model divided between cards; the token mixer of each layer an attention or a Gated DeltaNet (`TokenMixer`) and its feed-forward network dense or a mixture of experts (`FeedForward`), over weights placed by the caller, issued as one launch per operator or as one program (`DecodeSchedule`); the cycles of each phase of the program with its operator and matrix shape (`StepPhaseTotal`). |
 
 A kernel crate uses only the ABI, without `et-rs`:
 
 ```toml
-et-llm-rs = { version = "0.12", default-features = false }
+et-llm-rs = { version = "0.13", default-features = false }
 ```
 
 ## Fused attention
@@ -124,8 +124,16 @@ reference (exact where the operator is exact, otherwise with a stated
 tolerance) and reports cycles and bandwidth:
 
 ```bash
-cargo run --release -p et-llm-rs --example decode -- $L/decode-rs [n_shires]
+cargo run --release -p et-llm-rs --example decode -- $L/decode-rs [n_shires] [group]
 ```
+
+A group restricts the run: `matmul`, `routed`, `batch` and `attention` are the
+operators over a batch of tokens, `deferred` the deferred updates of the delta
+rule and the indexer, `joined` the products without a barrier between them,
+`programs` programs of a mixture of experts and of a residual of several
+streams, and `divisions` and `distributions` measure the division of attention
+and of the products. With the feature `emu` the example runs in the software
+emulator of the SDK, whose cycle counts are not those of the device.
 
 `examples/stream_probe.rs` measures the rate at which harts read f16 weights
 from DRAM under each loading scheme of the `STREAM_PROBE` operator, from one

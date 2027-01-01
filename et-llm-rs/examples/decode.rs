@@ -155,7 +155,7 @@
 //! its check.
 //!
 //! Run on hardware:
-//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions | pools]
+//!   cargo run --release -p et-llm-rs --example decode -- <decode-rs> [n_shires] [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions]
 //!
 //! `n_shires` defaults to the number of consecutive shires present from shire 0.
 //! With `matmul`, only the matrix-matrix products and SwiGLU over several
@@ -164,15 +164,12 @@
 //! batch of tokens; with `attention`, only the attentions of a batch; with
 //! `divisions`, only the timing of attention in chunks of several lengths; with
 //! `joined`, only the products that a program runs without a barrier between
-//! them; with
-//! `deferred`, only the evaluations of tokens that are withdrawn; with
-//! `programs`, only the mixture and the stream mixers as programs, whose
+//! them; with `deferred`, only the evaluations of tokens that are withdrawn;
+//! with `programs`, only the mixture and the stream mixers as programs, whose
 //! matrix-vector products follow other operators, which requires at least 8
 //! shires for the workspace; with `distributions`, only matrix-vector products
-//! of fewer items than workers, in splits of several widths and with their items
-//! on the first shires or over all of them; with `pools`, only matrix-vector
-//! products of which a part is claimed by the workers. For
-//! `routed`, `batch` and `attention` the small shapes are run for `tokens`
+//! of fewer items than workers, in splits of several widths. For `routed`,
+//! `batch` and `attention` the small shapes are run for `tokens`
 //! tokens alone if that number is given.
 //!
 //! Run in the software emulator of the SDK (small shapes on few shires; cycle
@@ -194,13 +191,13 @@ use et_llm::decode::{
     AttentionPrefetchScope, AttentionSplitPolicy, AttentionValuePrefetch, BlockSelectBuffers,
     ConvolutionShape, DecodeAttentionBuffers, DecodeLauncher, DeltaRuleBuffers, DeltaRuleShape,
     DeviceMatrix, GateActivation, GateBuffers, GateNorm, HeadShape, IndexAppendBuffers,
-    IndexerShape, KvCacheFormat, MatrixArray, MatrixFormat, MatvecPool, MatvecSplitPolicy,
-    NgramConvolution, NgramGateBuffers, NgramInjectBuffers, PositionSelection, RopeAppendBuffers,
-    RopeStyle, RoutedCombination, RoutedMatvecBuffers, RouterShape, StreamAddend,
-    StreamNormBuffers, decode_attention_chunk_blocks, f16_bits_flushed, f16_round,
-    f32_from_f16_bits, is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel,
-    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min,
-    q6_k_block_quant, q8_0_block_value, rope_table,
+    IndexerShape, KvCacheFormat, MatrixArray, MatrixFormat, MatvecSplitPolicy, NgramConvolution,
+    NgramGateBuffers, NgramInjectBuffers, PositionSelection, RopeAppendBuffers, RopeStyle,
+    RoutedCombination, RoutedMatvecBuffers, RouterShape, StreamAddend, StreamNormBuffers,
+    decode_attention_chunk_blocks, f16_bits_flushed, f16_round, f32_from_f16_bits,
+    is_f16_subnormal, matvec_split_workspace_capacity, pack_convolution_kernel, pack_f16_matrix,
+    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, q4_k_scale_min, q6_k_block_quant,
+    q8_0_block_value, rope_table,
 };
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Error, LaunchResult, LoadedKernel, Result};
 
@@ -223,9 +220,6 @@ use deferred::deferred_cases;
 #[path = "support/distribution.rs"]
 mod distribution;
 use distribution::distribution_cases;
-#[path = "support/pool.rs"]
-mod pool;
-use pool::pool_cases;
 #[path = "support/joined.rs"]
 mod joined;
 use joined::joined_product_cases;
@@ -449,7 +443,7 @@ fn main() -> Result<()> {
     let mut arguments = env::args().skip(1);
     let elf_path = arguments.next().expect(
         "usage: decode <decode-rs> [n_shires] \
-             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions | pools]",
+             [matmul | routed [tokens] | batch [tokens] | attention [tokens] | divisions | joined | deferred | programs | distributions]",
     );
     let elf = std::fs::read(&elf_path).map_err(|e| Error::io("read decode ELF", e))?;
 
@@ -538,15 +532,10 @@ fn main() -> Result<()> {
             distribution_cases(&bench, &mut outcomes)?;
             return summary(&outcomes);
         }
-        Some("pools") => {
-            let mut outcomes = Vec::new();
-            pool_cases(&bench, &mut outcomes)?;
-            return summary(&outcomes);
-        }
         Some(other) => {
             panic!(
                 "unknown group of cases {other:?}: matmul, routed, batch, attention, divisions, \
-                 joined, deferred, programs, distributions or pools may be selected"
+                 joined, deferred, programs or distributions may be selected"
             )
         }
     }
@@ -3782,13 +3771,6 @@ fn scaled_swiglu_case(
     Ok(check.report(&bench.timing(&result, None)))
 }
 
-/// Bytes of weights that each worker requests in advance of a product
-/// (`DecodeLauncher::set_advance_prefetch_bytes`) for token `token` of the
-/// cases of programs: none, part of an item, or more than an item.
-fn advance_prefetch(token: usize) -> u32 {
-    [0, 1024, 4096, 1 << 17][token % 4]
-}
-
 /// The mixture of a 35B-parameter model (width 2048, 8 experts of 512 and a
 /// shared one, in Q4_K and Q8_0) as one program over `tokens` tokens of
 /// random input, its experts selected from 16.
@@ -3865,9 +3847,6 @@ fn mixture_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
         let gate_up = bench.nan_buffer(2 * gated_length)?;
         let gated = bench.nan_buffer(gated_length)?;
 
-        bench
-            .launcher
-            .set_advance_prefetch_bytes(advance_prefetch(token));
         let mut program = bench.launcher.program();
         program.matvec(
             router.array.matrix,
@@ -4251,9 +4230,6 @@ fn stream_program_case(bench: &Bench, tokens: usize) -> Result<bool> {
             });
         }
 
-        bench
-            .launcher
-            .set_advance_prefetch_bytes(advance_prefetch(token));
         let mut program = bench.launcher.program();
         let mut addend = None;
         for buffers in &mixers {

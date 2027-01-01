@@ -1,6 +1,6 @@
 [package]
 name = "et-llm-rs"
-version = "0.12.0"
+version = "0.13.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Transformer (LLM) operators for the Esperanto ET-SoC-1: launch arguments and host launchers"
@@ -30,8 +30,8 @@ host = ["dep:et-rs"]
 emu = ["host", "et-rs/emu"]
 
 [dependencies]
-et-abi = { path = "../et-abi", version = "0.7.0" }
-et-rs = { path = "../et-rs", version = "0.7.0", optional = true }
+et-abi = { path = "../et-abi", version = "0.7.1" }
+et-rs = { path = "../et-rs", version = "0.7.1", optional = true }
 
 # Fused attention on hardware: checks every output against an f64 CPU reference
 # and reports the throughput. Run with the `attention-rs` image of et-llm-k-rs.
@@ -59,6 +59,11 @@ required-features = ["host"]
 # Stage durations of repeated attentions over a long context on hardware, to
 # locate sporadic stalls. Run with the `decode-rs` image of et-llm-k-rs built
 # with the feature `attention-timing`.
+[[example]]
+name = "barrier_probe"
+path = "examples/barrier_probe.rs"
+required-features = ["host"]
+
 [[example]]
 name = "attention_timing"
 path = "examples/attention_timing.rs"

@@ -420,10 +420,9 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// `split_columns` columns (the last may be shorter). With `W = whole_groups`
 /// and `S` splits, item `i < W` is whole row group `i`, and item `i >= W`
 /// is row group `W + (i - W) / S` over split `(i - W) % S`; item `i` is
-/// computed by worker `(first_worker + i) % (32 n_shires)`, the workers being
-/// numbered as [`MATVEC_SPREADS_ITEMS`] describes. With one split
-/// every row group is whole. The worker of a whole row group writes its output line
-/// directly. Of a split row group, the worker of split `s > 0` *publishes*
+/// computed by worker `(first_worker + i) % (32 n_shires)`. With one split
+/// every row group is whole. The worker of a whole row group writes its output
+/// line directly. Of a split row group, the worker of split `s > 0` *publishes*
 /// its 16 partial sums: it writes them to slot `s - 1` of split row group
 /// `g - W` in the workspace ([`matvec_partial_offset`]), writes the slot
 /// back to L3, then writes `epoch` to the slot's flag line and writes that
@@ -447,28 +446,6 @@ const _: () = assert!(core::mem::size_of::<ConvertF16Args>() == 48);
 /// rounds in which every worker has a row group are left whole, and only
 /// the row groups of the last, partial round are split, so that its items
 /// are shorter and occupy more workers.
-///
-/// # Pool
-/// With a nonzero count of pool chunks in `links` ([`matvec_pool`]) the last
-/// `p` chunks of `c` columns of every split, `S` splits of equal width in each
-/// row group, are not dealt to a worker but claimed: a worker computes the
-/// first `split_columns - p c` columns of its item, if it has one, and then
-/// takes chunks of any split until none is left, so that the end of the
-/// product does not await the slowest stream. No row group may be whole, and
-/// no worker may have two items. Each row group then has `S (1 + p)` *parts*,
-/// part `s (1 + p)` being the dealt columns of split `s` and part `s (1 + p) +
-/// 1 + j` its chunk `j`. The parts are published and combined as the splits of
-/// a product without a pool, `1 + p` dividing [`MATVEC_COMBINE_FAN_IN`] so that
-/// only dealt parts combine others. Each part is summed from zero and the
-/// order of combination is fixed: the result does not depend on which worker
-/// computes a chunk.
-///
-/// The chunks, numbered `p S g + p s + j`, are divided among `n_shires`
-/// counters, chunk `k` belonging to counter `k % n_shires`. A counter is the
-/// 64-bit word at byte offset [`MATVEC_POOL_COUNTER_OFFSET`] of a slot of the
-/// workspace following those of the parts: its high half holds the epoch and
-/// its low half the number of claims, and a counter with any other high half
-/// is taken to be zero.
 ///
 /// # Aliasing
 /// `addend` may equal `output` (an in-place residual addition); `input` must
@@ -528,9 +505,7 @@ pub struct MatvecArgs {
     /// The relation to the adjacent products of a program, a union of
     /// [`MATVEC_JOINS_NEXT`], [`MATVEC_RAISES_LINE_FLAGS`] and
     /// [`MATVEC_AWAITS_LINE_FLAGS`], of which the last two exclude each
-    /// other and all three are zero outside a program (see [`ProgramArgs`]),
-    /// and [`MATVEC_SPREADS_ITEMS`], which any product may have; bits 16 to
-    /// 31 describe the pool ([`matvec_pool_links`]).
+    /// other and all three are zero outside a program (see [`ProgramArgs`]).
     pub links: u32,
     /// Device address of the line flags, that of row group `g` being the line
     /// `g` [`MATVEC_SLOT_BYTES`] beyond it; zero, and ignored, for a product
@@ -549,41 +524,6 @@ pub const MATVEC_RAISES_LINE_FLAGS: u32 = 2;
 /// until the line flag of the row group holds `epoch`, which must be that of
 /// the product that raises it, and only then reads the addend.
 pub const MATVEC_AWAITS_LINE_FLAGS: u32 = 4;
-/// [`MatvecArgs::links`]: worker `w` of the distribution is Minion `w /
-/// n_shires` of shire `w % n_shires`, so that a product of fewer items than
-/// workers occupies every shire. Without it worker `w` is Minion `w % 32` of
-/// shire `w / 32`, and such a product occupies the first shires alone. The
-/// products of a joined group should agree in it, since the first worker of
-/// each presupposes the numbering of the one before.
-pub const MATVEC_SPREADS_ITEMS: u32 = 8;
-
-/// Bits of [`MatvecArgs::links`] of a pool of `chunks` chunks of
-/// `chunk_columns` columns in each split, both below 256 and the latter in
-/// units of [`DECODE_BLOCK`]; zero for no pool.
-pub const fn matvec_pool_links(chunks: u32, chunk_columns: u32) -> u32 {
-    if chunks == 0 {
-        0
-    } else {
-        (chunk_columns / DECODE_BLOCK) << 24 | chunks << 16
-    }
-}
-
-/// Chunks of each split that belong to the pool, and the columns of each
-/// chunk, of a product with the links `links`; `(0, 0)` without a pool.
-pub const fn matvec_pool(links: u32) -> (u32, u32) {
-    ((links >> 16) & 0xff, (links >> 24) * DECODE_BLOCK)
-}
-
-/// Byte offset of the counter within its slot of the workspace: in the line
-/// that holds the flag when the slot serves a part, beyond the flag.
-pub const MATVEC_POOL_COUNTER_OFFSET: u64 = 72;
-
-/// Bytes of the workspace of a product with a pool, `parts` being the parts of
-/// each of its `rows / 16` row groups: the slots of the parts and one for the
-/// counter of each shire.
-pub const fn matvec_pool_workspace_bytes(rows: u32, parts: u32, n_shires: u32) -> u64 {
-    matvec_workspace_bytes(rows, parts) + n_shires as u64 * MATVEC_SLOT_BYTES
-}
 
 /// Splits whose partial sums one worker of a matrix-vector product combines
 /// at the first level, its own included (see [`MatvecArgs`]).
@@ -2675,17 +2615,6 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
 /// its items of a product before it begins the next, and the items of a product
 /// that raises flags await only partial sums of that product, so that no wait
 /// is circular.
-///
-/// # Advance prefetch
-/// When `advance_prefetch_bytes` is nonzero, a worker that has completed its
-/// part of a phase requests into L2, before the barrier, the first weights of
-/// its items of the next matrix-vector product, or group of joined products,
-/// if one lies within [`PROGRAM_ADVANCE_PREFETCH_PHASES`] phases: at most that
-/// many bytes, once for each product or group. Phases that read much from DRAM
-/// themselves (products, attention, block scores and the delta rule) make no
-/// such request, and the search ends at one that is not a matrix-vector
-/// product. A routed product is considered only once its routing record is
-/// final. The results do not depend on the prefetch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramArgs {
@@ -2695,9 +2624,8 @@ pub struct ProgramArgs {
     pub n_shires: u32,
     /// Phases; nonzero and at most [`PROGRAM_MAX_PHASES`].
     pub phases: u32,
-    /// Greatest number of bytes of weights that a worker requests in advance
-    /// of a matrix-vector product; zero for none.
-    pub advance_prefetch_bytes: u32,
+    /// Reserved; zero.
+    pub reserved: u32,
     /// Device address of the record, [`PROGRAM_RECORD_BYTES`] bytes; zero
     /// for none.
     pub record: u64,
@@ -2718,10 +2646,6 @@ pub const PROGRAM_TABLE_OFFSET: usize = 64;
 pub const PROGRAM_PHASE_BYTES: usize = 128;
 /// Largest number of phases in a program.
 pub const PROGRAM_MAX_PHASES: u32 = 2048;
-/// Phases after a phase among which its workers search for a matrix-vector
-/// product whose first weights they request in advance
-/// ([`ProgramArgs::advance_prefetch_bytes`]).
-pub const PROGRAM_ADVANCE_PREFETCH_PHASES: u32 = 8;
 /// Bytes of the record of a program: a phase count and a cycle total (two
 /// u64) for each operator code, rounded up to whole lines.
 pub const PROGRAM_RECORD_BYTES: u64 = (DECODE_OPERATORS as u64 * 16).div_ceil(64) * 64;

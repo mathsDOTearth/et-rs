@@ -66,7 +66,6 @@
 
 mod attention;
 mod barrier;
-mod claims;
 mod delta_net;
 mod elementwise;
 mod indexer;
@@ -145,17 +144,6 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// The same hart with `index` counting the Minions of equal number of all
-    /// shires before those of the next number, so that consecutive indices lie
-    /// on different shires.
-    pub fn across_shires(&self) -> Self {
-        let shires = self.count / MINIONS_PER_SHIRE as usize;
-        Self {
-            index: self.minion as usize * shires + self.shire as usize,
-            ..*self
-        }
-    }
-
     /// Indices `index, index + count, ..` below `items`: the items dealt to
     /// this worker in turn.
     pub fn items(&self, items: usize) -> impl Iterator<Item = usize> {
@@ -173,7 +161,9 @@ impl Worker {
     /// that visits every shire before a second Minion of any, which spreads
     /// few items over the L2 caches of many shires.
     pub fn spread_items(&self, items: usize) -> impl Iterator<Item = usize> {
-        (self.across_shires().index..items).step_by(self.count)
+        let shires = self.count / MINIONS_PER_SHIRE as usize;
+        let position = self.minion as usize * shires + self.shire as usize;
+        (position..items).step_by(self.count)
     }
 }
 

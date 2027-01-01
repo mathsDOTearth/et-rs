@@ -1,10 +1,8 @@
-//! Matrix-vector products under several widths of split, with the items on the
-//! first shires and over all of them
-//! (`DecodeLauncher::set_spread_matvec_items`).
+//! Matrix-vector products under several widths of split.
 
 use super::*;
 
-/// Runs of each arrangement in [`distribution_case`]. The arrangements
+/// Runs of each width in [`distribution_case`]. The widths
 /// alternate within each repeat, so that a drift of the clock between runs
 /// affects every one alike.
 const DISTRIBUTION_REPEATS: usize = if cfg!(feature = "emu") { 1 } else { 5 };
@@ -72,9 +70,8 @@ pub fn distribution_cases(bench: &Bench, outcomes: &mut Vec<bool>) -> Result<()>
 }
 
 /// The product of a `rows x cols` matrix in `format` under each of `policies`,
-/// with its items on the first shires and over all of them, the weights evicted
-/// and the output refilled with NaN before every run. Each run is checked, and
-/// the results of one policy must not depend on the distribution.
+/// the weights evicted and the output refilled with NaN before every run. Each
+/// run is checked.
 fn distribution_case(
     bench: &Bench,
     format: MatrixFormat,
@@ -98,78 +95,58 @@ fn distribution_case(
     let reference = weighted_reference(&exact_weights, &magnitudes, &input_host, None, bound);
 
     let mut check = Check::new(format!("matvec {rows} x {cols} {format:?} distribution"));
-    let mut cycles = vec![[const { Vec::new() }; 2]; policies.len()];
+    let mut cycles = vec![Vec::new(); policies.len()];
     let launcher = &bench.launcher;
     launcher.set_matvec_prefetch_lead_bytes(DISTRIBUTION_PREFETCH_LEAD_BYTES);
     for _ in 0..DISTRIBUTION_REPEATS {
         for (runs, &policy) in cycles.iter_mut().zip(policies) {
             launcher.set_matvec_split_policy(policy);
-            let mut contiguous: Option<Vec<f32>> = None;
-            for spread in [false, true] {
-                bench.dev.write_buffer(&output, &unwritten)?;
-                launcher.evict(packed, matrix_bytes)?;
-                launcher.set_spread_matvec_items(spread);
-                let result = launcher.matvec(
-                    DeviceMatrix {
-                        address: packed,
-                        format,
-                    },
-                    input.addr(),
-                    None,
-                    output.addr(),
-                    rows,
-                    cols,
-                )?;
-                let device = bench.dev.download(&output)?;
-                for (row, (&(expected, tolerance), &value)) in
-                    reference.iter().zip(&device).enumerate()
-                {
-                    check.near(
-                        || format!("{policy:?}, spread {spread}, row {row}"),
-                        expected,
-                        value,
-                        tolerance,
-                    );
-                }
-                let expected = contiguous.get_or_insert_with(|| device.clone());
-                let differing = expected
-                    .iter()
-                    .zip(&device)
-                    .filter(|(expected, value)| expected.to_bits() != value.to_bits())
-                    .count();
+            bench.dev.write_buffer(&output, &unwritten)?;
+            launcher.evict(packed, matrix_bytes)?;
+            let result = launcher.matvec(
+                DeviceMatrix {
+                    address: packed,
+                    format,
+                },
+                input.addr(),
+                None,
+                output.addr(),
+                rows,
+                cols,
+            )?;
+            let device = bench.dev.download(&output)?;
+            for (row, (&(expected, tolerance), &value)) in reference.iter().zip(&device).enumerate()
+            {
                 check.near(
-                    || format!("{policy:?}: rows that depend on the distribution"),
-                    0.0,
-                    differing as f32,
-                    0.0,
+                    || format!("{policy:?}, row {row}"),
+                    expected,
+                    value,
+                    tolerance,
                 );
-                runs[usize::from(spread)].push(result.timing.execute_dur);
             }
+            runs.push(result.timing.execute_dur);
         }
     }
-    launcher.set_spread_matvec_items(false);
     launcher.set_matvec_prefetch_lead_bytes(0);
 
     let passed = check.report(&format!(
-        "{} splits x 2 distributions x {DISTRIBUTION_REPEATS} runs",
+        "{} policies x {DISTRIBUTION_REPEATS} runs",
         policies.len()
     ));
     for (runs, &policy) in cycles.iter_mut().zip(policies) {
         launcher.set_matvec_split_policy(policy);
         let columns = launcher.matvec_split_columns(format, rows, cols);
         let splits = matvec_splits(cols, columns);
-        for (distribution, runs) in ["first shires", "all shires"].iter().zip(runs) {
-            runs.sort_unstable();
-            let median = runs[runs.len() / 2];
-            let rate = bench.rates(matrix_bytes, median);
-            println!(
-                "    {splits:>3} splits of {columns:>4}, {:>4} items, {distribution:<12}: median \
+        runs.sort_unstable();
+        let median = runs[runs.len() / 2];
+        let rate = bench.rates(matrix_bytes, median);
+        println!(
+            "    {splits:>3} splits of {columns:>4}, {:>4} items: median \
                  {median} cycles{rate} (min {}, max {})",
-                rows / 16 * splits,
-                runs[0],
-                runs[runs.len() - 1],
-            );
-        }
+            rows / 16 * splits,
+            runs[0],
+            runs[runs.len() - 1],
+        );
     }
     launcher.set_matvec_split_policy(MatvecSplitPolicy::Auto);
     Ok(passed)
