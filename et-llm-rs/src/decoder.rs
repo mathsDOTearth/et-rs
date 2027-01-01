@@ -3498,7 +3498,10 @@ mod tests {
         let matrix = DeviceMatrix::q4_k(0x1000);
         let gate_up = mixture.gate_up_array(matrix, 2048);
         assert_eq!((gate_up.rows, gate_up.columns), (1024, 2048));
-        assert_eq!((gate_up.count, gate_up.stride), (256, 1024 * 2048 / 16 * 9));
+        assert_eq!(
+            (gate_up.count, gate_up.stride),
+            (256, matrix.format.matrix_bytes(1024, 2048))
+        );
         let down = mixture.down_array(matrix, 2048);
         assert_eq!((down.rows, down.columns), (2048, 512));
 

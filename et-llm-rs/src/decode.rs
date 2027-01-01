@@ -178,9 +178,10 @@ use crate::abi::{
     matvec_line_flags_bytes, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
     program_args_bytes, program_phase_allowed, program_phase_record_bytes,
     program_phase_record_offset, program_record_offset, q4_k_chunk_word_offset, q4_k_matrix_bytes,
-    q4_k_quant_byte_offset, q6_k_factor_byte_offset, q6_k_matrix_bytes, q6_k_quant_word_offset,
-    q6_k_scale_byte_offset, q8_0_matrix_bytes, q8_0_quant_byte_offset, q8_0_scale_byte_offset,
-    rms_norm_workspace_bytes, selection_block_length_allowed, selection_bytes,
+    q4_k_quant_byte_offset, q4_k_tensor_bytes, q6_k_factor_byte_offset, q6_k_matrix_bytes,
+    q6_k_quant_word_offset, q6_k_scale_byte_offset, q6_k_tensor_bytes, q8_0_matrix_bytes,
+    q8_0_quant_byte_offset, q8_0_scale_byte_offset, q8_0_tensor_bytes, rms_norm_workspace_bytes,
+    selection_block_length_allowed, selection_bytes,
 };
 use crate::attention::next_launch_epoch;
 
@@ -244,7 +245,7 @@ pub fn f16_round(value: f32) -> f32 {
 
 /// Packs the row-major `rows x cols` matrix `values` into the f16 layout of
 /// [`MatvecArgs`] (see [`f16_matrix_word_index`]), with each element
-/// rounded by [`f16_bits_flushed`]. The result has `rows cols / 2` words,
+/// rounded by [`f16_bits_flushed`]. The result has
 /// [`f16_matrix_bytes`]`(rows, cols)` bytes.
 ///
 /// # Errors
@@ -260,7 +261,7 @@ pub fn pack_f16_matrix(rows: u32, cols: u32, values: &[f32]) -> Result<Vec<u32>>
             values.len()
         )));
     }
-    let mut words = vec![0_u32; elements / 2];
+    let mut words = vec![0_u32; (f16_matrix_bytes(rows, cols) / 4) as usize];
     for (row, row_values) in values.chunks_exact(cols as usize).enumerate() {
         for (column, &value) in row_values.iter().enumerate() {
             let (word, high) = f16_matrix_word_index(row as u32, column as u32, cols);
@@ -286,21 +287,21 @@ pub fn q8_0_block_value(block: &[u8; Q8_0_BLOCK_BYTES as usize], index: usize) -
 /// `cols / 32` blocks of an f16 scale and 32 signed bytes) into the device
 /// layout of [`DECODE_OPERATOR_MATVEC_Q8_0`] (see [`q8_0_scale_byte_offset`]
 /// and [`q8_0_quant_byte_offset`]). The result has [`q8_0_matrix_bytes`]
-/// bytes, as the input does. Each scale is stored multiplied by
+/// bytes, those of the input and the padding of the row groups. Each scale is stored multiplied by
 /// `2^`[`Q8_0_SCALE_EXPONENT_BIAS`], exactly, so that every element `d q`
 /// is multiplied on the device by exactly its GGUF value.
 ///
 /// # Errors
 /// [`Error::Limit`] when `rows` is not a nonzero multiple of
 /// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
-/// [`Q8_0_BLOCK_COLUMNS`], `tensor` does not have `q8_0_matrix_bytes(rows,
+/// [`Q8_0_BLOCK_COLUMNS`], `tensor` does not have `q8_0_tensor_bytes(rows,
 /// cols)` bytes, or a scale is infinite, NaN or too large to be biased
 /// within the f16 range (`2^6` or more, for weights of magnitude about 8000
 /// and above).
 pub fn pack_q8_0_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
     check_whole_lines("rows", rows)?;
     check_q8_0_columns("cols", cols)?;
-    let bytes = q8_0_matrix_bytes(rows, cols);
+    let bytes = q8_0_tensor_bytes(rows, cols);
     if tensor.len() as u64 != bytes {
         return Err(limit(format!(
             "a {rows} x {cols} Q8_0 matrix has {bytes} bytes, not {}",
@@ -309,7 +310,7 @@ pub fn pack_q8_0_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> 
     }
     let blocks_per_row = (cols / Q8_0_BLOCK_COLUMNS) as usize;
     let block_bytes = Q8_0_BLOCK_BYTES as usize;
-    let mut packed = vec![0_u8; bytes as usize];
+    let mut packed = vec![0_u8; q8_0_matrix_bytes(rows, cols) as usize];
     for (row, row_bytes) in tensor
         .chunks_exact(blocks_per_row * block_bytes)
         .enumerate()
@@ -447,17 +448,17 @@ pub fn q4_k_block_value(block: &[u8; Q4_K_BLOCK_BYTES as usize], index: usize) -
 /// `cols / 256` super-blocks of [`Q4_K_BLOCK_BYTES`] bytes) into the device
 /// layout of [`DECODE_OPERATOR_MATVEC_Q4_K`] (see [`q4_k_quant_byte_offset`]
 /// and [`q4_k_chunk_word_offset`]). The result has [`q4_k_matrix_bytes`]
-/// bytes, as the input does. The factors `d` and `-dmin` are stored
+/// bytes, those of the input and the padding of the row groups. The factors `d` and `-dmin` are stored
 /// multiplied by `2^`[`Q4_K_FACTOR_EXPONENT_BIAS`], exactly.
 ///
 /// # Errors
 /// [`Error::Limit`] when `rows` is not a nonzero multiple of
 /// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
-/// [`Q4_K_BLOCK_COLUMNS`], `tensor` does not have `q4_k_matrix_bytes(rows,
+/// [`Q4_K_BLOCK_COLUMNS`], `tensor` does not have `q4_k_tensor_bytes(rows,
 /// cols)` bytes, or a factor is infinite, NaN or too large to be biased
 /// within the f16 range (`2^6` or more).
 pub fn pack_q4_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
-    let bytes = q4_k_matrix_bytes(rows, cols);
+    let bytes = q4_k_tensor_bytes(rows, cols);
     check_k_quant_tensor(
         "Q4_K",
         Q4_K_BLOCK_COLUMNS,
@@ -468,7 +469,7 @@ pub fn pack_q4_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> 
     let blocks_per_row = (cols / Q4_K_BLOCK_COLUMNS) as usize;
     let block_bytes = Q4_K_BLOCK_BYTES as usize;
     let bias = Q4_K_FACTOR_EXPONENT_BIAS;
-    let mut packed = vec![0_u8; bytes as usize];
+    let mut packed = vec![0_u8; q4_k_matrix_bytes(rows, cols) as usize];
     for (row, row_bytes) in tensor
         .chunks_exact(blocks_per_row * block_bytes)
         .enumerate()
@@ -537,17 +538,18 @@ pub fn q6_k_block_value(block: &[u8; Q6_K_BLOCK_BYTES as usize], index: usize) -
 /// `cols / 256` super-blocks of [`Q6_K_BLOCK_BYTES`] bytes) into the device
 /// layout of [`DECODE_OPERATOR_MATVEC_Q6_K`] (see [`q6_k_scale_byte_offset`],
 /// [`q6_k_quant_word_offset`] and [`q6_k_factor_byte_offset`]). The result
-/// has [`q6_k_matrix_bytes`] bytes, as the input does. The factor `d` is
+/// has [`q6_k_matrix_bytes`] bytes, those of the input and the padding of
+/// the row groups. The factor `d` is
 /// stored multiplied by `2^`[`Q6_K_FACTOR_EXPONENT_BIAS`], exactly.
 ///
 /// # Errors
 /// [`Error::Limit`] when `rows` is not a nonzero multiple of
 /// [`DECODE_BLOCK`], `cols` is not a nonzero multiple of
-/// [`Q6_K_BLOCK_COLUMNS`], `tensor` does not have `q6_k_matrix_bytes(rows,
+/// [`Q6_K_BLOCK_COLUMNS`], `tensor` does not have `q6_k_tensor_bytes(rows,
 /// cols)` bytes, or a factor is infinite, NaN or too large to be biased
 /// within the f16 range (`2^6` or more).
 pub fn pack_q6_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> {
-    let bytes = q6_k_matrix_bytes(rows, cols);
+    let bytes = q6_k_tensor_bytes(rows, cols);
     check_k_quant_tensor(
         "Q6_K",
         Q6_K_BLOCK_COLUMNS,
@@ -557,7 +559,7 @@ pub fn pack_q6_k_matrix(rows: u32, cols: u32, tensor: &[u8]) -> Result<Vec<u8>> 
     )?;
     let blocks_per_row = (cols / Q6_K_BLOCK_COLUMNS) as usize;
     let block_bytes = Q6_K_BLOCK_BYTES as usize;
-    let mut packed = vec![0_u8; bytes as usize];
+    let mut packed = vec![0_u8; q6_k_matrix_bytes(rows, cols) as usize];
     for (row, row_bytes) in tensor
         .chunks_exact(blocks_per_row * block_bytes)
         .enumerate()
@@ -651,14 +653,26 @@ impl MatrixFormat {
         }
     }
 
-    /// Bytes of a packed `rows x cols` matrix; `u64::MAX` if the count
-    /// overflows.
+    /// Bytes of a packed `rows x cols` matrix, the padding of its row groups
+    /// included; `u64::MAX` if the count overflows.
     pub const fn matrix_bytes(self, rows: u32, cols: u32) -> u64 {
         match self {
             MatrixFormat::F16 => f16_matrix_bytes(rows, cols),
             MatrixFormat::Q8_0 => q8_0_matrix_bytes(rows, cols),
             MatrixFormat::Q4_K => q4_k_matrix_bytes(rows, cols),
             MatrixFormat::Q6_K => q6_k_matrix_bytes(rows, cols),
+        }
+    }
+
+    /// Bytes of the weights of a `rows x cols` matrix, which a product reads:
+    /// [`matrix_bytes`](Self::matrix_bytes) without the padding of the row
+    /// groups. `u64::MAX` if the count overflows.
+    pub const fn tensor_bytes(self, rows: u32, cols: u32) -> u64 {
+        match self {
+            MatrixFormat::F16 => (rows as u64 * cols as u64).saturating_mul(2),
+            MatrixFormat::Q8_0 => q8_0_tensor_bytes(rows, cols),
+            MatrixFormat::Q4_K => q4_k_tensor_bytes(rows, cols),
+            MatrixFormat::Q6_K => q6_k_tensor_bytes(rows, cols),
         }
     }
 
@@ -7129,6 +7143,7 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::row_group_stride;
 
     const BASE: u64 = 0x0080_0000_0000;
 
@@ -7341,7 +7356,7 @@ mod tests {
     #[test]
     fn routed_products_compose_matrices_of_an_array() {
         let (down, buffers, split) = expert_down();
-        assert_eq!(down.stride, 2048 * 512 / 16 * 9);
+        assert_eq!(down.stride, 128 * row_group_stride(512 * 9));
         let sum = RoutedCombination::Sum;
         let args = routed_matvec_args(32, &down, 8, sum, &buffers, split).unwrap();
         assert_eq!((args.product.rows, args.product.cols), (2048, 4096));
@@ -8126,9 +8141,9 @@ mod tests {
         let (rows, cols) = (32_u32, 96_u32);
         let scale = |row: u32, block: u32| 0x2000 + (row * 3 + block) as u16;
         let tensor = q8_0_tensor(rows, cols, scale);
-        assert_eq!(tensor.len() as u64, q8_0_matrix_bytes(rows, cols));
+        assert_eq!(tensor.len() as u64, q8_0_tensor_bytes(rows, cols));
         let packed = pack_q8_0_matrix(rows, cols, &tensor).unwrap();
-        assert_eq!(packed.len(), tensor.len());
+        assert_eq!(packed.len() as u64, q8_0_matrix_bytes(rows, cols));
         let bias = (1 << Q8_0_SCALE_EXPONENT_BIAS) as f32;
         let block_bytes = Q8_0_BLOCK_BYTES as usize;
         for row in 0..rows {
@@ -8183,7 +8198,7 @@ mod tests {
         assert!(is_limit(pack_q8_0_matrix(
             16,
             48,
-            &vec![0; q8_0_matrix_bytes(16, 32) as usize * 3 / 2]
+            &vec![0; q8_0_tensor_bytes(16, 32) as usize * 3 / 2]
         )));
         assert!(is_limit(pack_q8_0_matrix(16, 0, &[])));
         assert!(is_limit(pack_q8_0_matrix(
@@ -8191,7 +8206,7 @@ mod tests {
             32,
             &vec![0; 24 * Q8_0_BLOCK_BYTES as usize]
         )));
-        let bytes = q8_0_matrix_bytes(16, 64) as usize;
+        let bytes = q8_0_tensor_bytes(16, 64) as usize;
         assert!(is_limit(pack_q8_0_matrix(16, 64, &vec![0; bytes - 1])));
         assert!(is_limit(pack_q8_0_matrix(16, 64, &vec![0; bytes + 1])));
         assert!(pack_q8_0_matrix(16, 64, &vec![0; bytes]).is_ok());
@@ -9409,10 +9424,11 @@ mod tests {
             (MatrixFormat::F16, u32::MAX - 15, u32::MAX - 15),
             (MatrixFormat::Q8_0, u32::MAX - 15, u32::MAX - 31),
         ] {
-            let exact = match format {
-                MatrixFormat::Q8_0 => u128::from(rows) * u128::from(cols / 32) * 34,
-                _ => u128::from(rows) * u128::from(cols) * 2,
+            let group_bytes = match format {
+                MatrixFormat::Q8_0 => u64::from(cols / 32) * 544,
+                _ => u64::from(cols) * 32,
             };
+            let exact = u128::from(rows / 16) * u128::from(row_group_stride(group_bytes));
             let expected = u64::try_from(exact).unwrap_or(u64::MAX);
             assert_eq!(format.matrix_bytes(rows, cols), expected);
             let weights = DeviceMatrix {
@@ -9433,7 +9449,10 @@ mod tests {
             let blocks = u32::MAX / 256;
             assert_eq!(
                 u128::from(format.matrix_bytes(u32::MAX, u32::MAX)),
-                u128::from(u32::MAX) * u128::from(blocks) * u128::from(block_bytes)
+                u128::from(u32::MAX.div_ceil(16))
+                    * u128::from(row_group_stride(
+                        u64::from(blocks) * u64::from(block_bytes) * 16
+                    ))
             );
         }
 

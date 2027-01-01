@@ -27,12 +27,15 @@
 //! The weights of a matrix-vector product are f16 in a layout prepared by the
 //! host at load time ([`f16_matrix_word_index`]). The rows are taken in groups
 //! of 16; for group `g` and column `c` a 32-byte block at byte offset
-//! `(g cols + c) 32` holds eight 32-bit words, word `i` holding row
+//! `g S + 32 c` holds eight 32-bit words, word `i` holding row
 //! `16 g + i` in its low half and row `16 g + 8 + i` in its high half. One
 //! 32-byte load thus delivers one column of a row group, and the worker that
 //! owns the group reads its weights as one contiguous stream of `32 cols`
 //! bytes. Each output lane accumulates one row, so the product needs no
-//! reduction across lanes.
+//! reduction across lanes. The stride `S` of the row groups of a matrix, in
+//! this format and in those below, is the size of a group with the padding
+//! that spreads the groups over the channels and banks of the DRAM
+//! ([`row_group_stride`]).
 //!
 //! # Q8_0 matrices
 //!
@@ -42,7 +45,7 @@
 //! [`Q8_0_BLOCK_COLUMNS`] consecutive elements, a block being an f16 scale
 //! `d` followed by 32 signed bytes `q`, with element `d q`. On the device,
 //! row group `g` and column block `b` occupy [`Q8_0_GROUP_BLOCK_BYTES`]
-//! contiguous bytes at offset `(g cols / 32 + b) 544`, the 16 GGUF blocks of
+//! contiguous bytes at offset `g S + 544 b`, the 16 GGUF blocks of
 //! the group's rows over those columns:
 //!
 //! - a 32-byte scale block whose word `i` holds the scale of row `16 g + i`
@@ -72,7 +75,7 @@
 //! and its high nibble for `h = 1`, and has the value `d sc q - dmin m` with
 //! the scale and minimum of sub-block `2 c + h`. On the device, row group
 //! `g` and super-block `b` occupy [`Q4_K_GROUP_BLOCK_BYTES`] contiguous
-//! bytes at offset `(g cols / 256 + b) 2304`, the 16 GGUF super-blocks of
+//! bytes at offset `g S + 2304 b`, the 16 GGUF super-blocks of
 //! the group's rows over those columns, as four *chunks* of
 //! [`Q4_K_CHUNK_BYTES`] bytes, chunk `c` being
 //!
@@ -108,8 +111,8 @@
 //! `d`. Element `e` has the value `d sc (q - 32)`, with the scale of group
 //! `e / 16`. The host stores `v = q - 32` of each element as a 6-bit two's
 //! complement field. On the device, row group `g` and super-block `b`
-//! occupy [`Q6_K_GROUP_BLOCK_BYTES`] contiguous bytes at offset `(g cols /
-//! 256 + b) 3360`: four *quarters* of [`Q6_K_QUARTER_BYTES`] bytes followed
+//! occupy [`Q6_K_GROUP_BLOCK_BYTES`] contiguous bytes at offset `g S +
+//! 3360 b`: four *quarters* of [`Q6_K_QUARTER_BYTES`] bytes followed
 //! by a 32-byte factor block. Quarter `k` holds
 //!
 //! - 64 bytes of scale words: 32 bytes whose word `i` holds bytes `4 k ..
@@ -2820,6 +2823,44 @@ pub const fn delta_rule_workspace_bytes(n_shires: u32, head_length: u32) -> u64 
     n_shires as u64 * MINIONS_PER_SHIRE as u64 * head_length as u64 * 64
 }
 
+/// Residue and modulus, in lines, of the distance between consecutive row
+/// groups of a packed matrix (see [`row_group_stride`]). The variable
+/// `ET_LLM_ROW_SPREAD` of the build, which must be the same for the host and
+/// the kernel, selects another rule for measurements.
+const ROW_GROUP_STRIDE_LINES: (u64, u64) = match option_env!("ET_LLM_ROW_SPREAD") {
+    None => (17, 32),
+    Some(rule) => match rule.as_bytes() {
+        b"none" => (0, 1),
+        b"line" => (1, 2),
+        b"bank" => (16, 32),
+        b"both" => (17, 32),
+        _ => panic!("ET_LLM_ROW_SPREAD must be none, line, bank or both"),
+    },
+};
+
+/// Bytes from one row group of a packed matrix to the next, for row groups of
+/// `bytes` bytes: the least number of lines, no smaller than `bytes`, that is
+/// congruent to 17 modulo 32. Address bits 6 to 9 select the DRAM channel
+/// and bits 10 to 12 the bank, so that row groups which begin 17 lines apart,
+/// modulo 32, and are read in step are spread over the channels and the banks;
+/// at multiples of 8 KB they would begin in one bank of one channel. The
+/// padding is never read. Saturates at the greatest multiple of 64.
+pub const fn row_group_stride(bytes: u64) -> u64 {
+    let (residue, modulus) = ROW_GROUP_STRIDE_LINES;
+    let lines = bytes.div_ceil(64);
+    let padding = (residue + modulus - lines % modulus) % modulus;
+    match (lines + padding).checked_mul(64) {
+        Some(stride) => stride,
+        None => u64::MAX - 63,
+    }
+}
+
+/// Bytes of a packed matrix of `rows` rows whose row groups have `bytes` bytes
+/// without padding; `u64::MAX` if the count overflows.
+const fn packed_matrix_bytes(rows: u32, bytes: u64) -> u64 {
+    (rows.div_ceil(DECODE_BLOCK) as u64).saturating_mul(row_group_stride(bytes))
+}
+
 /// Index of the 32-bit word, and the half within it (`false` for the low
 /// half), that holds element `(row, column)` of an f16 matrix of `cols`
 /// columns in the layout of [`MatvecArgs`].
@@ -2828,13 +2869,20 @@ pub const fn f16_matrix_word_index(row: u32, column: u32, cols: u32) -> (u64, bo
     let group = row as u64 / block;
     let within = row as u64 % block;
     let half = block / 2;
-    let word = (group * cols as u64 + column as u64) * half + within % half;
+    let word = group * (f16_row_group_stride(cols) / 4) + column as u64 * half + within % half;
     (word, within >= half)
 }
 
-/// Bytes of a `rows x cols` f16 matrix; `u64::MAX` if the count overflows.
+/// Bytes from one row group of an f16 matrix of `cols` columns to the next
+/// ([`row_group_stride`]).
+pub const fn f16_row_group_stride(cols: u32) -> u64 {
+    row_group_stride(cols as u64 * DECODE_BLOCK as u64 * 2)
+}
+
+/// Bytes of a packed `rows x cols` f16 matrix; `u64::MAX` if the count
+/// overflows.
 pub const fn f16_matrix_bytes(rows: u32, cols: u32) -> u64 {
-    (rows as u64 * cols as u64).saturating_mul(2)
+    packed_matrix_bytes(rows, cols as u64 * DECODE_BLOCK as u64 * 2)
 }
 
 /// Elements of a Q8_0 block, and the granularity of the columns of a Q8_0
@@ -2852,18 +2900,33 @@ pub const Q8_0_GROUP_BLOCK_BYTES: u32 = DECODE_BLOCK * Q8_0_BLOCK_BYTES;
 /// representable.
 pub const Q8_0_SCALE_EXPONENT_BIAS: u32 = 10;
 
-/// Bytes of a `rows x cols` Q8_0 matrix, in GGUF and in the device layout
-/// alike; `cols` must be a multiple of [`Q8_0_BLOCK_COLUMNS`].
-/// `u64::MAX` if the count overflows.
-pub const fn q8_0_matrix_bytes(rows: u32, cols: u32) -> u64 {
+/// Bytes of a `rows x cols` Q8_0 tensor in GGUF; `cols` must be a multiple of
+/// [`Q8_0_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
+pub const fn q8_0_tensor_bytes(rows: u32, cols: u32) -> u64 {
     (rows as u64 * (cols / Q8_0_BLOCK_COLUMNS) as u64).saturating_mul(Q8_0_BLOCK_BYTES as u64)
+}
+
+/// Bytes from one row group of a Q8_0 matrix of `cols` columns to the next
+/// ([`row_group_stride`]).
+pub const fn q8_0_row_group_stride(cols: u32) -> u64 {
+    row_group_stride((cols / Q8_0_BLOCK_COLUMNS) as u64 * Q8_0_GROUP_BLOCK_BYTES as u64)
+}
+
+/// Bytes of a `rows x cols` Q8_0 matrix in the device layout, the padding of its
+/// row groups included; `cols` must be a multiple of
+/// [`Q8_0_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
+pub const fn q8_0_matrix_bytes(rows: u32, cols: u32) -> u64 {
+    packed_matrix_bytes(
+        rows,
+        (cols / Q8_0_BLOCK_COLUMNS) as u64 * Q8_0_GROUP_BLOCK_BYTES as u64,
+    )
 }
 
 /// Byte offset of the device block of row group `row / 16` and column block
 /// `block` of a Q8_0 matrix of `cols` columns.
 const fn q8_0_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
-    let blocks = (cols / Q8_0_BLOCK_COLUMNS) as u64;
-    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q8_0_GROUP_BLOCK_BYTES as u64
+    (row / DECODE_BLOCK) as u64 * q8_0_row_group_stride(cols)
+        + block as u64 * Q8_0_GROUP_BLOCK_BYTES as u64
 }
 
 /// Byte offset, in the device layout of a Q8_0 matrix of `cols` columns, of
@@ -2915,17 +2978,33 @@ pub const Q4_K_CHUNK_BYTES: u32 = Q4_K_GROUP_BLOCK_BYTES / 4;
 /// factors whose product would exceed the f16 range are not representable.
 pub const Q4_K_FACTOR_EXPONENT_BIAS: u32 = 10;
 
-/// Bytes of a `rows x cols` Q4_K matrix, in GGUF and in the device layout
-/// alike; `cols` must be a multiple of [`Q4_K_BLOCK_COLUMNS`].
+/// Bytes of a `rows x cols` Q4_K tensor in GGUF; `cols` must be a multiple of
+/// [`Q4_K_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
+pub const fn q4_k_tensor_bytes(rows: u32, cols: u32) -> u64 {
+    (rows as u64 * (cols / Q4_K_BLOCK_COLUMNS) as u64).saturating_mul(Q4_K_BLOCK_BYTES as u64)
+}
+
+/// Bytes from one row group of a Q4_K matrix of `cols` columns to the next
+/// ([`row_group_stride`]).
+pub const fn q4_k_row_group_stride(cols: u32) -> u64 {
+    row_group_stride((cols / Q4_K_BLOCK_COLUMNS) as u64 * Q4_K_GROUP_BLOCK_BYTES as u64)
+}
+
+/// Bytes of a `rows x cols` Q4_K matrix in the device layout, the padding of its
+/// row groups included; `cols` must be a multiple of
+/// [`Q4_K_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
 pub const fn q4_k_matrix_bytes(rows: u32, cols: u32) -> u64 {
-    rows as u64 * (cols / Q4_K_BLOCK_COLUMNS) as u64 * Q4_K_BLOCK_BYTES as u64
+    packed_matrix_bytes(
+        rows,
+        (cols / Q4_K_BLOCK_COLUMNS) as u64 * Q4_K_GROUP_BLOCK_BYTES as u64,
+    )
 }
 
 /// Byte offset of the device super-block of row group `row / 16` and
 /// super-block `block` of a Q4_K matrix of `cols` columns.
 const fn q4_k_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
-    let blocks = (cols / Q4_K_BLOCK_COLUMNS) as u64;
-    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q4_K_GROUP_BLOCK_BYTES as u64
+    (row / DECODE_BLOCK) as u64 * q4_k_row_group_stride(cols)
+        + block as u64 * Q4_K_GROUP_BLOCK_BYTES as u64
 }
 
 /// Byte offset, in the device layout of a Q4_K matrix of `cols` columns, of
@@ -2970,17 +3049,33 @@ pub const Q6_K_QUARTER_BYTES: u32 = 13 * 64;
 /// product would exceed the f16 range are not representable.
 pub const Q6_K_FACTOR_EXPONENT_BIAS: u32 = 10;
 
-/// Bytes of a `rows x cols` Q6_K matrix, in GGUF and in the device layout
-/// alike; `cols` must be a multiple of [`Q6_K_BLOCK_COLUMNS`].
+/// Bytes of a `rows x cols` Q6_K tensor in GGUF; `cols` must be a multiple of
+/// [`Q6_K_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
+pub const fn q6_k_tensor_bytes(rows: u32, cols: u32) -> u64 {
+    (rows as u64 * (cols / Q6_K_BLOCK_COLUMNS) as u64).saturating_mul(Q6_K_BLOCK_BYTES as u64)
+}
+
+/// Bytes from one row group of a Q6_K matrix of `cols` columns to the next
+/// ([`row_group_stride`]).
+pub const fn q6_k_row_group_stride(cols: u32) -> u64 {
+    row_group_stride((cols / Q6_K_BLOCK_COLUMNS) as u64 * Q6_K_GROUP_BLOCK_BYTES as u64)
+}
+
+/// Bytes of a `rows x cols` Q6_K matrix in the device layout, the padding of its
+/// row groups included; `cols` must be a multiple of
+/// [`Q6_K_BLOCK_COLUMNS`]. `u64::MAX` if the count overflows.
 pub const fn q6_k_matrix_bytes(rows: u32, cols: u32) -> u64 {
-    rows as u64 * (cols / Q6_K_BLOCK_COLUMNS) as u64 * Q6_K_BLOCK_BYTES as u64
+    packed_matrix_bytes(
+        rows,
+        (cols / Q6_K_BLOCK_COLUMNS) as u64 * Q6_K_GROUP_BLOCK_BYTES as u64,
+    )
 }
 
 /// Byte offset of the device super-block of row group `row / 16` and
 /// super-block `block` of a Q6_K matrix of `cols` columns.
 const fn q6_k_group_block_offset(row: u32, block: u32, cols: u32) -> u64 {
-    let blocks = (cols / Q6_K_BLOCK_COLUMNS) as u64;
-    ((row / DECODE_BLOCK) as u64 * blocks + block as u64) * Q6_K_GROUP_BLOCK_BYTES as u64
+    (row / DECODE_BLOCK) as u64 * q6_k_row_group_stride(cols)
+        + block as u64 * Q6_K_GROUP_BLOCK_BYTES as u64
 }
 
 /// Byte offset, in the device layout of a Q6_K matrix of `cols` columns, of
@@ -3687,7 +3782,7 @@ mod tests {
         assert!(seen.iter().all(|halves| halves[0] && halves[1]));
         // A row group occupies the same 32 cols bytes in both layouts.
         let (first, _) = stream_probe_tensor_word_index(16, 0, cols);
-        assert_eq!(first, f16_matrix_word_index(16, 0, cols).0);
+        assert_eq!(first, 16 * u64::from(cols) / 2);
     }
 
     #[test]
@@ -3746,9 +3841,23 @@ mod tests {
     }
 
     #[test]
+    fn row_group_strides_are_the_least_of_their_residue() {
+        let (residue, modulus) = ROW_GROUP_STRIDE_LINES;
+        for bytes in [1, 64, 1087, 1088, 1089, 8192, 18432, 34816, 65536, 139_264] {
+            let stride = row_group_stride(bytes);
+            assert_eq!(stride % 64, 0);
+            assert_eq!(stride / 64 % modulus, residue);
+            assert!(stride >= bytes && stride < bytes + 64 * modulus);
+        }
+        assert_eq!(row_group_stride(u64::MAX), u64::MAX - 63);
+    }
+
+    #[test]
     fn matrix_layout_is_a_bijection_onto_the_words() {
         let (rows, cols) = (48_u32, 32_u32);
-        let mut seen = vec![[false; 2]; (rows * cols / 2) as usize];
+        let stride = f16_row_group_stride(cols) as usize / 4;
+        assert_eq!(f16_matrix_bytes(rows, cols), 3 * 4 * stride as u64);
+        let mut seen = vec![[false; 2]; 3 * stride];
         for row in 0..rows {
             for column in 0..cols {
                 let (word, high) = f16_matrix_word_index(row, column, cols);
@@ -3757,14 +3866,22 @@ mod tests {
                 *slot = true;
             }
         }
-        assert!(seen.iter().all(|halves| halves[0] && halves[1]));
+        let values = cols as usize * 8;
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(word, halves)| { *halves == [word % stride < values; 2] })
+        );
     }
 
     #[test]
     fn q8_0_layout_is_a_bijection_onto_the_bytes() {
         let (rows, cols) = (48_u32, 96_u32);
         let bytes = q8_0_matrix_bytes(rows, cols);
-        assert_eq!(bytes, u64::from(rows * cols) / 32 * 34);
+        let tensor_bytes = u64::from(rows * cols) / 32 * 34;
+        assert_eq!(q8_0_tensor_bytes(rows, cols), tensor_bytes);
+        let stride = q8_0_row_group_stride(cols);
+        assert_eq!(bytes, 3 * stride);
         let mut seen = vec![false; bytes as usize];
         let mut mark = |offset: u64, width: u64| {
             for byte in offset..offset + width {
@@ -3780,7 +3897,12 @@ mod tests {
                 mark(q8_0_quant_byte_offset(row, column, cols), 1);
             }
         }
-        assert!(seen.iter().all(|&taken| taken));
+        // Every byte but the padding of the row groups is taken once.
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(byte, &taken)| { taken == ((byte as u64) % stride < tensor_bytes / 3) })
+        );
     }
 
     #[test]
@@ -3789,7 +3911,7 @@ mod tests {
         // high half of sub-block k, after the 32-byte scale block.
         let cols = 64;
         let (row, column) = (16 + 8 + 3, 32 + 4 * 5 + 2);
-        let block = u64::from((cols / 32) + 1) * 544;
+        let block = q8_0_row_group_stride(cols) + 544;
         assert_eq!(
             q8_0_quant_byte_offset(row, column, cols),
             block + 32 + 5 * 64 + 32 + 3 * 4 + 2
@@ -3802,7 +3924,10 @@ mod tests {
     fn q4_k_layout_is_a_bijection_onto_the_bytes() {
         let (rows, cols) = (48_u32, 512_u32);
         let bytes = q4_k_matrix_bytes(rows, cols);
-        assert_eq!(bytes, u64::from(rows * cols) / 256 * 144);
+        let tensor_bytes = u64::from(rows * cols) / 256 * 144;
+        assert_eq!(q4_k_tensor_bytes(rows, cols), tensor_bytes);
+        let stride = q4_k_row_group_stride(cols);
+        assert_eq!(bytes, 3 * stride);
         let mut seen = vec![false; bytes as usize];
         let mut mark = |offset: u64, width: u64| {
             for byte in offset..offset + width {
@@ -3822,7 +3947,12 @@ mod tests {
                 }
             }
         }
-        assert!(seen.iter().all(|&taken| taken));
+        // Every byte but the padding of the row groups is taken once.
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(byte, &taken)| { taken == ((byte as u64) % stride < tensor_bytes / 3) })
+        );
     }
 
     #[test]
@@ -3830,7 +3960,7 @@ mod tests {
         // Entry 9 c + p (p < 8) of a super-block holds quantised bytes
         // 32 c + 4 p .. of every row; entry 9 c + 8 holds the chunk words.
         let cols = 512;
-        let tile = u64::from(cols / 256 + 1) * 2304;
+        let tile = q4_k_row_group_stride(cols) + 2304;
         let row = 16 + 8 + 5;
         assert_eq!(
             q4_k_quant_byte_offset(row, 1, 2 * 32 + 4 * 3 + 1, cols),
@@ -3847,7 +3977,10 @@ mod tests {
     fn q6_k_layout_is_a_bijection_onto_the_bytes() {
         let (rows, cols) = (48_u32, 512_u32);
         let bytes = q6_k_matrix_bytes(rows, cols);
-        assert_eq!(bytes, u64::from(rows * cols) / 256 * 210);
+        let tensor_bytes = u64::from(rows * cols) / 256 * 210;
+        assert_eq!(q6_k_tensor_bytes(rows, cols), tensor_bytes);
+        let stride = q6_k_row_group_stride(cols);
+        assert_eq!(bytes, 3 * stride);
         let mut seen = vec![false; bytes as usize];
         let mut mark = |offset: u64, width: u64| {
             for byte in offset..offset + width {
@@ -3868,7 +4001,12 @@ mod tests {
                 }
             }
         }
-        assert!(seen.iter().all(|&taken| taken));
+        // Every byte but the padding of the row groups is taken once.
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(byte, &taken)| { taken == ((byte as u64) % stride < tensor_bytes / 3) })
+        );
     }
 
     #[test]
@@ -3876,7 +4014,7 @@ mod tests {
         // Quarter k: entry 13 k holds the scale words, entry 13 k + 1 + 3 j +
         // t word t of group 4 k + j; the factor block follows entry 51.
         let cols = 512;
-        let tile = u64::from(cols / 256 + 1) * 3360;
+        let tile = q6_k_row_group_stride(cols) + 3360;
         let row = 16 + 2;
         assert_eq!(
             q6_k_scale_byte_offset(row, 1, 4 * 2 + 3, cols),
@@ -3903,7 +4041,10 @@ mod tests {
             let (high, high_high) = f16_matrix_word_index(40 + i, 5, cols);
             assert_eq!(low, high);
             assert!(!low_high && high_high);
-            assert_eq!(low, (2 * u64::from(cols) + 5) * 8 + u64::from(i));
+            assert_eq!(
+                low,
+                2 * f16_row_group_stride(cols) / 4 + 5 * 8 + u64::from(i)
+            );
         }
     }
 

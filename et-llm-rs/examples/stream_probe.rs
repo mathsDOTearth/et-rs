@@ -258,7 +258,13 @@ impl Problem {
                 let weight = f64::from(f32_from_f16_bits(bits));
                 let half = u32::from(bits);
                 for (words, (word, high)) in [
-                    (&mut matvec_words, f16_matrix_word_index(row, column, cols)),
+                    (&mut matvec_words, {
+                        // The streams are contiguous, without the padding
+                        // that separates the row groups of a matrix.
+                        let (word, high) = f16_matrix_word_index(row % DECODE_BLOCK, column, cols);
+                        let group_words = u64::from(cols * DECODE_BLOCK / 2);
+                        (u64::from(row / DECODE_BLOCK) * group_words + word, high)
+                    }),
                     (
                         &mut tensor_words,
                         stream_probe_tensor_word_index(row, column, cols),

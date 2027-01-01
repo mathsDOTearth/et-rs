@@ -184,7 +184,7 @@ use et_llm::abi::{
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, ROUTING_BYTES, ROUTING_SCALES_OFFSET, ROUTING_SLOTS,
     block_key_index, decode_attention_chunks, delta_rule_state_index, f16_matrix_bytes,
     key_cache_f16_index, key_cache_index, matvec_splits, matvec_workspace_bytes, ngram_gate_offset,
-    q8_0_matrix_bytes, selection_bytes, selection_mask_offset, value_cache_f16_index,
+    q8_0_tensor_bytes, selection_bytes, selection_mask_offset, value_cache_f16_index,
     value_cache_index,
 };
 use et_llm::decode::{
@@ -1531,7 +1531,7 @@ fn weighted_reference(
 fn q8_0_tensor(generator: &mut XorShift, rows: u32, cols: u32) -> (Vec<u8>, Vec<f32>) {
     const LARGEST_ADMITTED_SCALE: u16 = 0x53ff;
     let blocks_per_row = cols / Q8_0_BLOCK_COLUMNS;
-    let mut tensor = Vec::with_capacity(q8_0_matrix_bytes(rows, cols) as usize);
+    let mut tensor = Vec::with_capacity(q8_0_tensor_bytes(rows, cols) as usize);
     let mut values = Vec::with_capacity((rows * cols) as usize);
     for row in 0..rows {
         for block in 0..blocks_per_row {
@@ -1581,7 +1581,7 @@ fn k_quant_tensor(
     };
     let blocks_per_row = cols / Q4_K_BLOCK_COLUMNS;
     let elements = (rows * cols) as usize;
-    let mut tensor = Vec::with_capacity(format.matrix_bytes(rows, cols) as usize);
+    let mut tensor = Vec::with_capacity(format.tensor_bytes(rows, cols) as usize);
     let (mut weights, mut magnitudes) =
         (Vec::with_capacity(elements), Vec::with_capacity(elements));
     for row in 0..rows {
@@ -1820,7 +1820,7 @@ fn matvec_case(
     }
     Ok(check.report(&format!(
         "{split}, {}",
-        bench.timing(&result, Some(matrix_bytes))
+        bench.timing(&result, Some(format.tensor_bytes(rows, cols)))
     )))
 }
 
@@ -1914,7 +1914,7 @@ fn matvec_prefetch_case(bench: &Bench, format: MatrixFormat, rows: u32, cols: u3
         })
         .collect();
     for ((runs, &median), &lead) in cycles.iter().zip(&medians).zip(&PREFETCH_LEADS) {
-        let rate = bench.rates(matrix_bytes, median);
+        let rate = bench.rates(format.tensor_bytes(rows, cols), median);
         println!(
             "    lead {lead:>5}: median {median} cycles{rate}, {:.3} of lead 0 (min {}, max {})",
             median as f64 / medians[0].max(1) as f64,
@@ -3584,7 +3584,7 @@ impl ExpertMatrices {
     /// Bytes of the weights of `matrices` matrices.
     fn weight_bytes(&self, matrices: usize) -> u64 {
         let MatrixArray { rows, columns, .. } = self.array;
-        self.array.matrix.format.matrix_bytes(rows, columns) * matrices as u64
+        self.array.matrix.format.tensor_bytes(rows, columns) * matrices as u64
     }
 
     /// The product of the composite of the matrices `indices` in f64, and

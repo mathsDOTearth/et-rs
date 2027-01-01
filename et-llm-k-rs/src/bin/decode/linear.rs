@@ -130,7 +130,8 @@ use et_llm::abi::{
     MATVEC_COMBINE_FAN_IN, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES, MatvecArgs,
     Q4_K_BLOCK_COLUMNS, Q4_K_GROUP_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS, Q6_K_GROUP_BLOCK_BYTES,
     Q8_0_BLOCK_COLUMNS, Q8_0_GROUP_BLOCK_BYTES, Q8_0_SCALE_EXPONENT_BIAS, ROUTING_SLOTS,
-    RoutedMatvecArgs, matvec_partial_offset, matvec_splits, routed_matvec_slots,
+    RoutedMatvecArgs, f16_row_group_stride, matvec_partial_offset, matvec_splits,
+    q4_k_row_group_stride, q6_k_row_group_stride, q8_0_row_group_stride, routed_matvec_slots,
 };
 
 use crate::isa::{convert_f16_ps, fp_asm, replicate_high_pi, replicate_low_pi};
@@ -199,24 +200,23 @@ impl WeightFormat {
     /// `group` of a matrix of `cols` columns; `column` is a multiple of the
     /// granularity.
     pub(crate) fn weights_offset(self, group: usize, column: usize, cols: usize) -> usize {
-        match self {
-            WeightFormat::F16 => (group * cols + column) * COLUMN_BYTES,
-            WeightFormat::Q8_0 => {
-                let blocks = cols / Q8_0_BLOCK_COLUMNS as usize;
-                (group * blocks + column / Q8_0_BLOCK_COLUMNS as usize)
-                    * Q8_0_GROUP_BLOCK_BYTES as usize
-            }
-            WeightFormat::Q4_K => {
-                let blocks = cols / Q4_K_BLOCK_COLUMNS as usize;
-                (group * blocks + column / Q4_K_BLOCK_COLUMNS as usize)
-                    * Q4_K_GROUP_BLOCK_BYTES as usize
-            }
-            WeightFormat::Q6_K => {
-                let blocks = cols / Q6_K_BLOCK_COLUMNS as usize;
-                (group * blocks + column / Q6_K_BLOCK_COLUMNS as usize)
-                    * Q6_K_GROUP_BLOCK_BYTES as usize
-            }
-        }
+        let columns = cols as u32;
+        let (stride, column_offset) = match self {
+            WeightFormat::F16 => (f16_row_group_stride(columns), column * COLUMN_BYTES),
+            WeightFormat::Q8_0 => (
+                q8_0_row_group_stride(columns),
+                column / Q8_0_BLOCK_COLUMNS as usize * Q8_0_GROUP_BLOCK_BYTES as usize,
+            ),
+            WeightFormat::Q4_K => (
+                q4_k_row_group_stride(columns),
+                column / Q4_K_BLOCK_COLUMNS as usize * Q4_K_GROUP_BLOCK_BYTES as usize,
+            ),
+            WeightFormat::Q6_K => (
+                q6_k_row_group_stride(columns),
+                column / Q6_K_BLOCK_COLUMNS as usize * Q6_K_GROUP_BLOCK_BYTES as usize,
+            ),
+        };
+        group * stride as usize + column_offset
     }
 }
 
