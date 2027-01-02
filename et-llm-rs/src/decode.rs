@@ -6815,6 +6815,9 @@ pub(crate) trait OperatorQueue {
         tokens: u32,
     ) -> Result<()>;
 
+    /// See [`DecodeProgram::exchange_sum`].
+    fn exchange_sum(&mut self, exchange: &Exchange, output: u64) -> Result<()>;
+
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()>;
 
     fn routed_matvec(
@@ -6928,6 +6931,13 @@ impl<Tr: Transport> OperatorQueue for &DecodeLauncher<'_, Tr> {
         tokens: u32,
     ) -> Result<()> {
         DecodeLauncher::matmul(*self, weights, input, addend, output, shape, tokens).map(drop)
+    }
+
+    fn exchange_sum(&mut self, _: &Exchange, _: u64) -> Result<()> {
+        // The partial sums are carried while a program runs.
+        Err(limit(
+            "an exchange with another card outside a program".to_owned(),
+        ))
     }
 
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {
@@ -7075,6 +7085,10 @@ impl<Tr: Transport> OperatorQueue for DecodeProgram<'_, '_, Tr> {
         tokens: u32,
     ) -> Result<()> {
         DecodeProgram::matmul(self, weights, input, addend, output, shape, tokens)
+    }
+
+    fn exchange_sum(&mut self, exchange: &Exchange, output: u64) -> Result<()> {
+        DecodeProgram::exchange_sum(self, exchange, output)
     }
 
     fn swiglu(&mut self, gate_up: u64, output: u64, length: u32, vectors: u32) -> Result<()> {

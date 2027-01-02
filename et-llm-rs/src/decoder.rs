@@ -191,13 +191,40 @@
 //! prediction layer belongs to the last range. For a trial, every range but the
 //! last evaluates the tokens with [`Decoder::step_batch`].
 //!
+//! # Layers divided between two cards
+//!
+//! Every layer may instead be divided between two cards, each of which holds
+//! half of the heads and half of the feed-forward length and is driven by a
+//! decoder of its own in a host thread of its own
+//! ([`Decoder::with_exchange`]). The [`DecoderShape`] of a card states its own
+//! share: half of the query heads and of the key/value heads, of the heads of
+//! the Gated DeltaNet and of [`DecoderShape::feed_forward_length`], with the
+//! embedding length of the model. The projections that read the residual have
+//! the rows of the share, and the projection that forms the output of each part
+//! of a layer has its columns. The latter product is a partial sum, to which
+//! the partial sum of the other card is added within the program:
+//!
+//! ```text
+//! MATVEC        a -> p (+ x)         half of the columns; x on one card alone
+//! EXCHANGE_SUM  p, p' -> x           p' from the other card
+//! ```
+//!
+//! so that a layer has two exchanges. Both cards then hold the same residual bit
+//! for bit, and everything that depends on the residual alone, such as the
+//! normalisations, the hyper-connections, the injections and the block
+//! indexers, is computed by each. The output projection may be divided by its
+//! rows, each card computing the logits of half of the vocabulary, without an
+//! exchange. The logits equal those of the undivided model up to the rounding
+//! of the divided sums.
+//!
 //! [`pack_f16_matrix`]: crate::decode::pack_f16_matrix
 //! [`pack_q8_0_matrix`]: crate::decode::pack_q8_0_matrix
 //! [`pack_q4_k_matrix`]: crate::decode::pack_q4_k_matrix
 //! [`pack_q6_k_matrix`]: crate::decode::pack_q6_k_matrix
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ops::Range;
+use std::time::Duration;
 
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceBuffer, DeviceRegion, Result};
@@ -209,12 +236,12 @@ use crate::abi::{
 use crate::decode::{
     AttentionBatchBuffers, BatchOperator, BlockSelectBuffers, ConvolutionShape,
     DecodeAttentionBuffers, DecodeLauncher, DecodeOperator, DecodeProgram, DeltaRuleBuffers,
-    DeltaRuleDeferral, DeltaRuleShape, DeviceMatrix, GateActivation, GateNorm, HeadShape,
-    IndexAppendBuffers, IndexerShape, LaunchProfile, MatrixArray, MatrixShape, NgramConvolution,
-    NgramGateBuffers, NgramInjectBuffers, OperatorQueue, PhaseTotal, PositionSelection,
-    RopeAppendBuffers, RopeStyle, RoutedCombination, RoutedMatmulBuffers, RouterShape,
-    StreamAddend, StreamNormBuffers, TokenVectors, attention_batch_tokens, check_whole_lines,
-    limit,
+    DeltaRuleDeferral, DeltaRuleShape, DeviceMatrix, Exchange, ExchangeLink, ExchangePeer,
+    GateActivation, GateNorm, HeadShape, IndexAppendBuffers, IndexerShape, LaunchProfile,
+    MatrixArray, MatrixShape, NgramConvolution, NgramGateBuffers, NgramInjectBuffers,
+    OperatorQueue, PhaseTotal, PositionSelection, RopeAppendBuffers, RopeStyle, RoutedCombination,
+    RoutedMatmulBuffers, RouterShape, StreamAddend, StreamNormBuffers, TokenVectors,
+    attention_batch_tokens, check_whole_lines, limit,
 };
 
 /// How [`Decoder::step`] issues the operators of a token.
@@ -231,10 +258,7 @@ pub enum DecodeSchedule {
 /// Dimensions and constants of the Gated DeltaNet layers of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaNetShape {
-    /// Head counts and head length. The number of value heads must be a
-    /// multiple of [`DECODE_BLOCK`], since the
-    /// inputs of the decay and of the update rate, one per value head, are
-    /// rows of a matrix-vector product.
+    /// Head counts and head length.
     pub heads: DeltaRuleShape,
     /// Tokens spanned by the short convolution.
     pub convolution_length: u32,
@@ -253,12 +277,19 @@ pub struct DeltaNetShape {
 
 impl DeltaNetShape {
     /// Rows of the projections of one token: the queries, keys and values,
-    /// the gate, and the inputs of the decay and of the update rate.
+    /// the gate, and the inputs of the decay and of the update rate
+    /// ([`head_rows`](Self::head_rows) each).
     pub fn projection_length(&self) -> u64 {
         self.heads
             .qkv_elements()
             .saturating_add(self.heads.output_elements())
-            .saturating_add(2 * u64::from(self.heads.value_heads))
+            .saturating_add(2 * self.head_rows())
+    }
+
+    /// Rows of a projection to one element per value head, padded with rows of
+    /// zeros to a multiple of [`DECODE_BLOCK`].
+    pub fn head_rows(&self) -> u64 {
+        u64::from(self.heads.value_heads).next_multiple_of(u64::from(DECODE_BLOCK))
     }
 
     /// The short convolution, over a ring of [`ring_rows`](Self::ring_rows)
@@ -284,11 +315,12 @@ impl DeltaNetShape {
 
     fn validate(&self) -> Result<()> {
         check_whole_lines("head_length", self.heads.head_length)?;
-        check_whole_lines("value_heads", self.heads.value_heads)?;
-        if self.heads.key_heads == 0 || !self.heads.value_heads.is_multiple_of(self.heads.key_heads)
+        if self.heads.key_heads == 0
+            || self.heads.value_heads == 0
+            || !self.heads.value_heads.is_multiple_of(self.heads.key_heads)
         {
             return Err(limit(format!(
-                "value_heads ({}) must be a multiple of key_heads ({})",
+                "value_heads ({}) must be a nonzero multiple of key_heads ({})",
                 self.heads.value_heads, self.heads.key_heads
             )));
         }
@@ -674,10 +706,11 @@ pub struct DeltaNetLayer {
     /// Packed projection of the gate of the output:
     /// [`DeltaRuleShape::output_elements`] rows.
     pub gate: DeviceMatrix,
-    /// Packed projection of the inputs of the decay: `value_heads` rows.
+    /// Packed projection of the inputs of the decay:
+    /// [`DeltaNetShape::head_rows`] rows.
     pub alpha: DeviceMatrix,
-    /// Packed projection of the inputs of the update rate: `value_heads`
-    /// rows.
+    /// Packed projection of the inputs of the update rate:
+    /// [`DeltaNetShape::head_rows`] rows.
     pub beta: DeviceMatrix,
     /// Weights of the short convolution
     /// ([`pack_convolution_kernel`](crate::decode::pack_convolution_kernel)),
@@ -1211,6 +1244,35 @@ pub struct Decoder<'a, Tr: Transport> {
     schedule: DecodeSchedule,
     trials: Option<Trials>,
     prediction: Option<Prediction>,
+    division: Option<CardDivision<'a, Tr>>,
+}
+
+/// The division of every layer of a [`Decoder`] with that of another card.
+struct CardDivision<'a, Tr: Transport> {
+    link: RefCell<ExchangeLink<'a, Tr>>,
+    /// Whether the partial sums of this card include the residual.
+    adds_residual: bool,
+}
+
+/// The source of the exchanges that an [`OperatorIssuer`] issues.
+trait ExchangeSource {
+    /// The next exchange, of `length` elements.
+    fn exchange(&self, length: u32) -> Result<Exchange>;
+}
+
+impl<Tr: Transport> ExchangeSource for RefCell<ExchangeLink<'_, Tr>> {
+    fn exchange(&self, length: u32) -> Result<Exchange> {
+        self.borrow_mut().exchange(length)
+    }
+}
+
+/// Exchanges of a program that is not run, which are not reserved.
+struct UnreservedExchanges<'d, 'a, Tr: Transport>(&'d RefCell<ExchangeLink<'a, Tr>>);
+
+impl<Tr: Transport> ExchangeSource for UnreservedExchanges<'_, '_, Tr> {
+    fn exchange(&self, length: u32) -> Result<Exchange> {
+        self.0.borrow().next_exchange(length)
+    }
 }
 
 /// The records by which the updates of the states of the Gated DeltaNet layers
@@ -1430,6 +1492,7 @@ impl Prediction {
             activations: &self.model_activations,
             trials: None,
             completes_residual: true,
+            division: None,
         }
     }
 }
@@ -1631,7 +1694,53 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             schedule: DecodeSchedule::default(),
             trials,
             prediction: None,
+            division: None,
         })
+    }
+
+    /// The decoder as that of one of two cards between which every layer is
+    /// divided; see "Layers divided between two cards" in the
+    /// [module documentation](self). `peer` is connected to the thread that
+    /// drives the other card, which must run the same steps in the same order.
+    /// The decoder of exactly one of the two cards `adds_residual`.
+    ///
+    /// The steps are run as programs ([`DecodeSchedule::Program`]); an error of
+    /// one of them leaves the exchanges in an unknown state, after which the
+    /// decoder runs no further step.
+    ///
+    /// # Errors
+    /// [`et_soc1::Error::Limit`] for a model with mixtures of experts or a
+    /// decoder with a prediction layer, whose division is not supported;
+    /// otherwise as [`ExchangeLink::new`].
+    pub fn with_exchange(mut self, peer: ExchangePeer, adds_residual: bool) -> Result<Self> {
+        if self.shape.mixture.is_some() || self.prediction.is_some() {
+            return Err(divided_layers_lack(
+                "mixtures of experts and prediction layers",
+            ));
+        }
+        let length = self.activations.batch_capacity * self.shape.embedding_length;
+        self.division = Some(CardDivision {
+            link: RefCell::new(ExchangeLink::new(&self.launcher, peer, length)?),
+            adds_residual,
+        });
+        Ok(self)
+    }
+
+    /// Limits the time from one exchange of a step to the next; see
+    /// [`ExchangeLink::set_timeout`]. Without effect on a decoder that is not
+    /// divided.
+    pub fn set_exchange_timeout(&mut self, timeout: Duration) {
+        if let Some(division) = &mut self.division {
+            division.link.get_mut().set_timeout(timeout);
+        }
+    }
+
+    /// Checks that the layers are not divided, as `operation` requires.
+    fn check_undivided(&self, operation: &str) -> Result<()> {
+        match self.division {
+            Some(_) => Err(divided_layers_lack(operation)),
+            None => Ok(()),
+        }
     }
 
     /// The decoder with the prediction layer `weights`, whose activation
@@ -1657,6 +1766,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         weights: PredictionWeights,
         vocabulary_size: u32,
     ) -> Result<Self> {
+        self.check_undivided("a prediction layer")?;
         let shape = &self.shape;
         check_layer(shape, 0, &weights.layer)?;
         check_input(shape, "the prediction layer", &weights.output_input)?;
@@ -1765,7 +1875,14 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             return Ok(Vec::new());
         }
         // The phases of a step do not depend on its position.
-        let program = self.program(0, self.weights.output.is_some())?;
+        let logits = self.weights.output.is_some();
+        let program = match &self.division {
+            Some(division) => {
+                let exchanges = UnreservedExchanges(&division.link);
+                self.token_program(self.issuer_with(Some(&exchanges)), 0, logits)?
+            }
+            None => self.token_program(self.issuer(), 0, logits)?,
+        };
         Ok(totals
             .into_iter()
             .zip(program.operators().iter().zip(program.matrices()))
@@ -1787,12 +1904,32 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// # Errors
     /// As [`layers`](Self::layers) and [`logits`](Self::logits), before
     /// launch; [`et_soc1::Error::Limit`] when the step exceeds
-    /// [`crate::abi::PROGRAM_MAX_PHASES`] phases.
+    /// [`crate::abi::PROGRAM_MAX_PHASES`] phases, or the layers are divided
+    /// between two cards ([`with_exchange`](Self::with_exchange)).
     pub fn program(&self, position: u32, logits: bool) -> Result<DecodeProgram<'_, 'a, Tr>> {
+        self.check_undivided("a program run by the caller")?;
+        self.token_program(self.issuer(), position, logits)
+    }
+
+    /// The program of the step of one token at `position`, by `issuer`.
+    fn token_program(
+        &self,
+        issuer: OperatorIssuer<'_>,
+        position: u32,
+        logits: bool,
+    ) -> Result<DecodeProgram<'_, 'a, Tr>> {
         let mut program = self.launcher.program();
-        self.issuer()
-            .issue_step(&mut program, position, 1, last_logits(1, logits))?;
+        issuer.issue_step(&mut program, position, 1, last_logits(1, logits))?;
         Ok(program)
+    }
+
+    /// Runs `program`, with its exchanges if the layers are divided.
+    fn run_program(&self, program: &DecodeProgram<'_, 'a, Tr>) -> Result<()> {
+        match &self.division {
+            Some(division) => division.link.borrow_mut().run(program)?,
+            None => program.run()?,
+        };
+        Ok(())
     }
 
     /// The programs of a batch of tokens, to be run in order: the layers, and
@@ -1848,11 +1985,13 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         }
         match self.schedule {
             DecodeSchedule::Launches => {
+                self.check_undivided("a step of single launches")?;
                 self.issuer()
                     .issue_step(&mut &self.launcher, position, tokens, logits)?;
             }
             DecodeSchedule::Program if tokens == 1 => {
-                self.program(position, !logits.is_empty())?.run()?;
+                let program = self.token_program(self.issuer(), position, !logits.is_empty())?;
+                self.run_program(&program)?;
             }
             DecodeSchedule::Program => {
                 let programs = self.batch_programs(position, tokens, logits)?;
@@ -1872,7 +2011,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
         self.launcher.set_phase_profile(false);
         let result = programs
             .iter()
-            .try_for_each(|program| program.run().map(drop));
+            .try_for_each(|program| self.run_program(program));
         self.launcher.set_phase_profile(phase_profile);
         result
     }
@@ -2048,6 +2187,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// `position` is not below the cache capacity; launch and transport
     /// errors.
     pub fn layers(&self, position: u32) -> Result<()> {
+        self.check_undivided("a step of single launches")?;
         self.issuer()
             .issue_step(&mut &self.launcher, position, 1, 0..0)?;
         if let Some(trials) = &self.trials {
@@ -2068,6 +2208,7 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
     /// [`et_soc1::Error::Limit`] when `index` is out of range; as
     /// [`layers`](Self::layers).
     pub fn layer(&self, index: usize, position: u32) -> Result<()> {
+        self.check_undivided("a step of single launches")?;
         self.issuer()
             .issue_layer(&mut &self.launcher, index, position, 1)?;
         if let Some(trials) = &self.trials {
@@ -2090,7 +2231,22 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
 
     /// The issuer of the operators of this decoder.
     fn issuer(&self) -> OperatorIssuer<'_> {
+        self.issuer_with(
+            self.division
+                .as_ref()
+                .map(|division| &division.link as &dyn ExchangeSource),
+        )
+    }
+
+    /// The issuer of the operators of this decoder, which takes the exchanges
+    /// of divided layers from `exchanges`.
+    fn issuer_with<'d>(&'d self, exchanges: Option<&'d dyn ExchangeSource>) -> OperatorIssuer<'d> {
+        let division = self.division.as_ref().zip(exchanges);
         OperatorIssuer {
+            division: division.map(|(division, exchanges)| LayerDivision {
+                exchanges,
+                adds_residual: division.adds_residual,
+            }),
             shape: &self.shape,
             weights: &self.weights,
             activations: &self.activations,
@@ -2098,6 +2254,13 @@ impl<'a, Tr: Transport> Decoder<'a, Tr> {
             completes_residual: self.prediction.is_some() || self.weights.output.is_none(),
         }
     }
+}
+
+/// The error of `operation`, which divided layers do not admit.
+fn divided_layers_lack(operation: &str) -> et_soc1::Error {
+    limit(format!(
+        "layers divided between two cards do not admit {operation}"
+    ))
 }
 
 /// The range of the last of `tokens` tokens if `logits` are to be computed, and
@@ -2242,6 +2405,16 @@ struct OperatorIssuer<'d> {
     /// Whether every step adds the output of the last layer to the streams of
     /// every token.
     completes_residual: bool,
+    /// The division of every layer with another card, if any.
+    division: Option<LayerDivision<'d>>,
+}
+
+/// How an [`OperatorIssuer`] forms the outputs of the parts of divided layers.
+#[derive(Clone, Copy)]
+struct LayerDivision<'d> {
+    exchanges: &'d dyn ExchangeSource,
+    /// Whether the partial sums of this card include the residual.
+    adds_residual: bool,
 }
 
 impl OperatorIssuer<'_> {
@@ -2634,6 +2807,33 @@ impl OperatorIssuer<'_> {
         })
     }
 
+    /// Issues to `queue` the product of `weights` with the vectors `input` of
+    /// `columns` f32 of `tokens` tokens that forms the output of a part of a
+    /// layer ([`part_output`]). In divided layers it is a partial sum, and its
+    /// sum with that of the other card follows.
+    ///
+    /// [`part_output`]: Self::part_output
+    fn issue_part_output<Q: OperatorQueue>(
+        &self,
+        queue: &mut Q,
+        weights: DeviceMatrix,
+        input: TokenVectors,
+        columns: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        let length = self.shape.embedding_length;
+        let (addend, output) = self.part_output()?;
+        let size = (length, columns);
+        let Some(division) = self.division else {
+            return issue_product(queue, weights, input, addend, output, size, tokens);
+        };
+        let exchange = division.exchanges.exchange(tokens * length)?;
+        let partial = TokenVectors::packed(exchange.partial(), length)?;
+        let addend = addend.filter(|_| division.adds_residual);
+        issue_product(queue, weights, input, addend, partial, size, tokens)?;
+        queue.exchange_sum(&exchange, output.address)
+    }
+
     /// Issues the operators of layer `index` to `queue`, for `tokens` tokens
     /// from `position`.
     fn issue_layer<Q: OperatorQueue>(
@@ -2652,7 +2852,6 @@ impl OperatorIssuer<'_> {
         let shape = self.shape;
         let activations = self.activations;
         let normalised = self.normalised()?;
-        let (addend, part_output) = self.part_output()?;
 
         // The output of the preceding layer enters the streams once: at the
         // injection, if there is one, and otherwise at the mixer.
@@ -2686,15 +2885,8 @@ impl OperatorIssuer<'_> {
                 (delta_net.output, delta_shape.heads.output_elements() as u32)
             }
         };
-        issue_product(
-            queue,
-            output,
-            TokenVectors::packed(activations.mixed.addr(), mixed_length)?,
-            addend,
-            part_output,
-            (shape.embedding_length, mixed_length),
-            tokens,
-        )?;
+        let mixed = TokenVectors::packed(activations.mixed.addr(), mixed_length)?;
+        self.issue_part_output(queue, output, mixed, mixed_length, tokens)?;
 
         self.issue_input(
             queue,
@@ -2722,15 +2914,7 @@ impl OperatorIssuer<'_> {
                     tokens,
                 )?;
                 queue.swiglu(gate_up.address, gated.address, length, tokens)?;
-                issue_product(
-                    queue,
-                    down,
-                    gated,
-                    addend,
-                    part_output,
-                    (shape.embedding_length, length),
-                    tokens,
-                )
+                self.issue_part_output(queue, down, gated, length, tokens)
             }
             FeedForward::Mixture(mixture) => {
                 let (Some(mixture_shape), Some(buffers)) = (&shape.mixture, &activations.mixture)
@@ -3110,8 +3294,8 @@ impl OperatorIssuer<'_> {
         let matrices = [
             (layer.qkv, heads.qkv_elements() as u32),
             (layer.gate, heads.output_elements() as u32),
-            (layer.alpha, heads.value_heads),
-            (layer.beta, heads.value_heads),
+            (layer.alpha, shape.head_rows() as u32),
+            (layer.beta, shape.head_rows() as u32),
         ];
         let rows = TokenVectors::packed(layer.ring, convolution.stride)?;
         let mut runs = Vec::new();
@@ -3267,7 +3451,7 @@ fn delta_rule(
 ) -> BatchOperator {
     let heads = &shape.heads;
     let alpha = rows.offset((heads.qkv_elements() + heads.output_elements()) * 4);
-    let beta = alpha.offset(u64::from(heads.value_heads) * 4);
+    let beta = alpha.offset(shape.head_rows() * 4);
     BatchOperator::DeltaRule {
         shape: *heads,
         epsilon: shape.epsilon,
@@ -3352,7 +3536,8 @@ mod tests {
     use crate::abi::rms_norm_workspace_bytes;
     use crate::decode::{
         KvCacheFormat, MatrixFormat, RoutedMatvecBuffers, block_scores_args, block_select_args,
-        index_append_args, matmul_args, ngram_gate_args, ngram_inject_args, routed_matmul_args,
+        exchange_sum_args, index_append_args, matmul_args, ngram_gate_args, ngram_inject_args,
+        routed_matmul_args,
     };
     use et_soc1::Error;
     use et_soc1::transport::{DramInfo, PoppedResponse};
@@ -3470,6 +3655,7 @@ mod tests {
         for change in [
             |shape: &mut DeltaNetShape| shape.heads.head_length = 120,
             |shape: &mut DeltaNetShape| shape.heads.value_heads = 8,
+            |shape: &mut DeltaNetShape| shape.heads.value_heads = 0,
             |shape: &mut DeltaNetShape| shape.heads.key_heads = 0,
             |shape: &mut DeltaNetShape| shape.heads.key_heads = 12,
             |shape: &mut DeltaNetShape| shape.convolution_length = 0,
@@ -4005,6 +4191,18 @@ mod tests {
             block_select_args(32, shape, buffers, position)?;
             self.push(DecodeOperator::BlockSelect, None, buffers.selection)
         }
+        fn exchange_sum(&mut self, exchange: &Exchange, output: u64) -> Result<()> {
+            exchange_sum_args(
+                32,
+                exchange.partial,
+                exchange.incoming,
+                output,
+                exchange.length,
+                exchange.spent,
+            )?;
+            // The addend records the partial sum of this card.
+            self.push(DecodeOperator::ExchangeSum, Some(exchange.partial), output)
+        }
         fn swiglu(&mut self, _: u64, output: u64, _: u32, _: u32) -> Result<()> {
             self.push(DecodeOperator::Swiglu, None, output)
         }
@@ -4121,6 +4319,18 @@ mod tests {
         injections: [Option<NgramInjection>; 2],
         tokens: u32,
     ) -> (Vec<Issued>, DecoderActivations) {
+        issue_divided(shape, input, feed_forward, injections, tokens, None)
+    }
+
+    /// As [`issue_batch`], with the layers divided as `division` gives.
+    fn issue_divided(
+        shape: &DecoderShape,
+        input: ResidualInput,
+        feed_forward: FeedForward,
+        injections: [Option<NgramInjection>; 2],
+        tokens: u32,
+        division: Option<LayerDivision<'_>>,
+    ) -> (Vec<Issued>, DecoderActivations) {
         let matrix = DeviceMatrix::q8_0(0x1000);
         let layer = DecoderLayer {
             injection: None,
@@ -4166,10 +4376,90 @@ mod tests {
             activations: &activations,
             trials: None,
             completes_residual: false,
+            division,
         }
         .issue_step(&mut recorder, POSITION, tokens, last_logits(tokens, true))
         .unwrap();
         (recorder.issued, activations)
+    }
+
+    /// Exchanges of a link that does not exist, each with buffers of its own.
+    #[derive(Default)]
+    struct ExchangeCounter(Cell<u64>);
+
+    impl ExchangeCounter {
+        const PARTIALS: u64 = 0x50_0000_0000;
+        const BYTES: u64 = 1 << 20;
+    }
+
+    impl ExchangeSource for ExchangeCounter {
+        fn exchange(&self, length: u32) -> Result<Exchange> {
+            assert!(u64::from(length) * 4 <= Self::BYTES);
+            let sequence = self.0.get();
+            self.0.set(sequence + 1);
+            let partial = Self::PARTIALS + 2 * sequence * Self::BYTES;
+            Ok(Exchange {
+                sequence,
+                partial,
+                incoming: partial + Self::BYTES,
+                spent: None,
+                length,
+            })
+        }
+    }
+
+    #[test]
+    fn divided_layers_exchange_the_output_of_every_part() {
+        let matrix = DeviceMatrix::q8_0(0x1000);
+        let dense = FeedForward::Dense {
+            gate_up: matrix,
+            down: matrix,
+        };
+        let input = ResidualInput::Norm(0x1000);
+        let shape = qwen2_shape();
+        for (tokens, adds_residual) in [(1, true), (1, false), (3, true), (3, false)] {
+            let (whole, buffers) = issue_batch(&shape, input, dense, [None; 2], tokens);
+            let whole_residual = buffers.residual.addr();
+            let exchanges = ExchangeCounter::default();
+            let division = LayerDivision {
+                exchanges: &exchanges,
+                adds_residual,
+            };
+            let (issued, buffers) =
+                issue_divided(&shape, input, dense, [None; 2], tokens, Some(division));
+            let residual = buffers.residual.addr();
+            // Two for each of the two layers.
+            assert_eq!(exchanges.0.get(), 4);
+
+            let mut partial = ExchangeCounter::PARTIALS;
+            let mut remaining = issued.iter();
+            for expected in &whole {
+                let issued = remaining.next().unwrap();
+                assert_eq!(issued.operator, expected.operator);
+                if expected.output != whole_residual {
+                    continue;
+                }
+                assert_eq!(issued.output, partial);
+                assert_eq!(issued.addend, adds_residual.then_some(residual));
+                let sum = remaining.next().unwrap();
+                assert_eq!(sum.operator, DecodeOperator::ExchangeSum);
+                assert_eq!((sum.addend, sum.output), (Some(partial), residual));
+                partial += 2 * ExchangeCounter::BYTES;
+            }
+            assert!(remaining.next().is_none());
+        }
+    }
+
+    #[test]
+    fn rows_of_a_divided_delta_net_are_padded() {
+        let mut shape = qwen35_shape();
+        let delta_net = shape.delta_net.as_mut().unwrap();
+        delta_net.heads.key_heads = 8;
+        delta_net.heads.value_heads = 8;
+        let delta_net = *delta_net;
+        assert!(shape.validate().is_ok());
+        assert_eq!(delta_net.head_rows(), 16);
+        assert_eq!(delta_net.projection_length(), 3072 + 1024 + 16 + 16);
     }
 
     #[test]
@@ -4564,6 +4854,7 @@ mod tests {
             activations: &activations,
             trials: None,
             completes_residual: false,
+            division: None,
         };
         for (position, tokens, products) in [
             (0, 1, vec![(DecodeOperator::MatvecF16, 0)]),
@@ -4732,6 +5023,7 @@ mod tests {
             activations: &activations,
             trials: Some(&trials),
             completes_residual: false,
+            division: None,
         };
         let delta_rules = |position, tokens| {
             let mut recorder = Recorder::default();
@@ -4966,6 +5258,7 @@ mod tests {
                     activations: &activations,
                     trials: None,
                     completes_residual: weights.output.is_none(),
+                    division: None,
                 }
                 .issue_step(&mut recorder, POSITION, tokens, logits)
                 .map(|()| recorder.issued)
@@ -5031,6 +5324,7 @@ mod tests {
                 activations: &activations,
                 trials: None,
                 completes_residual,
+                division: None,
             }
             .issue_step(&mut recorder, 0, tokens, logits)
             .map(|()| recorder.issued)

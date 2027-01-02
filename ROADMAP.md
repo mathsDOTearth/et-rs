@@ -132,6 +132,13 @@ layers, and `Device::open` already takes the index of a card.
       whose cause is not known; with the host in place of the second card it
       takes 54 to 63 us. The division saves time where one card needs more
       than about 150 us, so that one exchange must serve several products.
+- [ ] `et-llm`: a decoder divided between two cards (`Decoder::with_exchange`,
+      written 2027-01-02). Each card holds half of the heads and of the
+      feed-forward elements of every layer, and the output projections of the
+      layer are products whose partial sums are exchanged within the program.
+      et-llama verifies it in two processes of the emulator, one per card,
+      with a 2-layer hybrid model: the logits agree with those of one device
+      to within 7e-7. Measurement on aifoundry1 is pending.
 - [ ] Optional: messages written by the host directly into the DRAM of the
       other card through BAR0 (`resource0_wc` in sysfs), in place of a DMA
       command of about 30 us. Requires access rights to that file and a test
@@ -143,8 +150,10 @@ layers, and `Device::open` already takes the index of a card.
       its own root port of the processor, and the driver admits neither card
       (2027-01-02), so that the host has to carry the data there.
 
-The emulator provides one device per process, so that work on two cards can be
-verified only on hardware.
+The emulator provides one device per process. The correctness of work on two
+cards is verified with two such processes that pass the messages through a
+socket, as the test `halves_agree_with_the_whole` of et-llama does; its speed is
+measured only on hardware.
 
 Questions for the development team of the platform:
 

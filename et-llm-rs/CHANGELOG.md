@@ -19,12 +19,21 @@ crate and the kernel image must both be of this version.
   sum of the other card, which the host carries while the kernels run
   (`ExchangeLink`, `ExchangePeer`). A program with exchanges is run by
   `ExchangeLink::run`.
+- Decoders of which every layer is divided between two cards
+  (`Decoder::with_exchange`, `Decoder::set_exchange_timeout`): each card holds
+  half of the heads and of the feed-forward elements, and the partial sums of the
+  attention, the Gated DeltaNet and the feed-forward network are exchanged
+  within the program of a step. Mixtures of experts, the prediction layer and
+  `DecodeSchedule::Launches` are refused.
 - The example `divided_matvec`, which verifies the divided products on two cards,
   or on one with the host in place of the other, and measures the cost of an
   exchange and the size of matrix from which the division saves time.
 
 ### Changed
 
+- The number of value heads of a Gated DeltaNet need not be a multiple of 16. The
+  alpha and beta matrices have `DeltaNetShape::head_rows` rows, the number of
+  value heads rounded up to a multiple of 16; the further rows are ignored.
 - The row groups of packed weight matrices in every format begin an odd number of
   64-byte lines apart (`row_group_stride`), so that those read in step are spread
   over the channels and banks of the DRAM. Results are identical. On aifoundry3

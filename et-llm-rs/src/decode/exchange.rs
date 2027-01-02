@@ -165,11 +165,11 @@ fn check_sequence(message: &Message, sequence: u64) -> Result<()> {
 /// An exchange reserved by [`ExchangeLink::exchange`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exchange {
-    sequence: u64,
-    partial: u64,
-    incoming: u64,
-    spent: Option<(u64, u32)>,
-    length: u32,
+    pub(crate) sequence: u64,
+    pub(crate) partial: u64,
+    pub(crate) incoming: u64,
+    pub(crate) spent: Option<(u64, u32)>,
+    pub(crate) length: u32,
 }
 
 impl Exchange {
@@ -220,8 +220,8 @@ struct TransferBuffers<'a> {
 ///
 /// After an error the state of the message buffers is unknown, and the link
 /// refuses further programs.
-pub struct ExchangeLink<'l, 'a, Tr: Transport> {
-    launcher: &'l DecodeLauncher<'a, Tr>,
+pub struct ExchangeLink<'a, Tr: Transport> {
+    dev: &'a Device<Tr>,
     peer: ExchangePeer,
     /// The outgoing buffers, followed by the incoming ones.
     region: DeviceRegion,
@@ -238,16 +238,17 @@ pub struct ExchangeLink<'l, 'a, Tr: Transport> {
     failed: bool,
 }
 
-impl<'l, 'a, Tr: Transport> ExchangeLink<'l, 'a, Tr> {
+impl<'a, Tr: Transport> ExchangeLink<'a, Tr> {
     /// A link for vectors of up to `capacity` elements from the card of
-    /// `launcher` to that of the other end of `peer`.
+    /// `launcher` to that of the other end of `peer`. The link serves every
+    /// launcher of that card.
     ///
     /// # Errors
     /// [`Error::Limit`] when `capacity` is not a nonzero multiple of
     /// [`DECODE_BLOCK`] or the device has a single submission queue;
     /// allocation, launch and transport errors.
     pub fn new(
-        launcher: &'l DecodeLauncher<'a, Tr>,
+        launcher: &DecodeLauncher<'a, Tr>,
         peer: ExchangePeer,
         capacity: u32,
     ) -> Result<Self> {
@@ -268,7 +269,7 @@ impl<'l, 'a, Tr: Transport> ExchangeLink<'l, 'a, Tr> {
         launcher.evict_workspace(region)?;
         dev.fill(region, EXCHANGE_ABSENT as u8)?;
         Ok(Self {
-            launcher,
+            dev,
             peer,
             region,
             capacity,
@@ -297,20 +298,34 @@ impl<'l, 'a, Tr: Transport> ExchangeLink<'l, 'a, Tr> {
     /// not a nonzero multiple of [`DECODE_BLOCK`]; allocation errors of the
     /// host buffers.
     pub fn exchange(&mut self, length: u32) -> Result<Exchange> {
+        let exchange = self.next_exchange(length)?;
+        if !self.buffers.iter().any(|buffers| buffers.length == length) {
+            let bytes = length as usize * 4;
+            self.buffers.push(TransferBuffers {
+                length,
+                from_card: self.dev.alloc_pinned(bytes)?,
+                to_card: self.dev.alloc_pinned(bytes)?,
+            });
+        }
+        let slot = exchange.sequence % u64::from(EXCHANGE_SLOTS);
+        self.lengths[slot as usize] = length;
+        self.reserved += 1;
+        self.pending.push(exchange);
+        Ok(exchange)
+    }
+
+    /// The exchange that [`exchange`](Self::exchange) would reserve next, which
+    /// serves the construction of a program that is not run.
+    ///
+    /// # Errors
+    /// As [`exchange`](Self::exchange), without the allocation.
+    pub(crate) fn next_exchange(&self, length: u32) -> Result<Exchange> {
         check_exchange_length(length)?;
         if length > self.capacity {
             return Err(limit(format!(
                 "an exchange of {length} elements over a link for {}",
                 self.capacity
             )));
-        }
-        if !self.buffers.iter().any(|buffers| buffers.length == length) {
-            let bytes = length as usize * 4;
-            self.buffers.push(TransferBuffers {
-                length,
-                from_card: self.launcher.dev.alloc_pinned(bytes)?,
-                to_card: self.launcher.dev.alloc_pinned(bytes)?,
-            });
         }
         let sequence = self.reserved;
         let slots = u64::from(EXCHANGE_SLOTS);
@@ -319,17 +334,13 @@ impl<'l, 'a, Tr: Transport> ExchangeLink<'l, 'a, Tr> {
             let slot = earlier % slots;
             (self.buffer(slot), self.lengths[slot as usize])
         });
-        let exchange = Exchange {
+        Ok(Exchange {
             sequence,
             partial: self.buffer(slot),
             incoming: self.buffer(slots + slot),
             spent,
             length,
-        };
-        self.lengths[slot as usize] = length;
-        self.reserved += 1;
-        self.pending.push(exchange);
-        Ok(exchange)
+        })
     }
 
     /// Device address of buffer `index`.
@@ -337,46 +348,50 @@ impl<'l, 'a, Tr: Transport> ExchangeLink<'l, 'a, Tr> {
         self.region.addr + index * u64::from(self.capacity) * 4
     }
 
-    /// Launches `program`, of the launcher of this link, and performs its
-    /// exchanges, which must be all those reserved since the last program. The
-    /// thread of the other card must run a program with the same exchanges.
+    /// Launches `program`, of a launcher of the card of this link, and performs
+    /// its exchanges, which must be the earliest of those reserved and not yet
+    /// performed. The thread of the other card must run a program with the same
+    /// exchanges.
     ///
     /// # Errors
-    /// [`Error::Limit`] when the exchanges of the program are not those
-    /// reserved, or the link has failed; [`Error::Protocol`] when the other
+    /// [`Error::Limit`] when the exchanges of the program are not the next of
+    /// those reserved, or the link has failed; [`Error::Protocol`] when the other
     /// thread ends or the limit of [`set_timeout`](Self::set_timeout) is
     /// exceeded; errors as [`DecodeProgram::run`].
     pub fn run(&mut self, program: &DecodeProgram<'_, 'a, Tr>) -> Result<LaunchResult> {
         if self.failed {
             return Err(limit("the link has failed earlier".to_owned()));
         }
-        if !core::ptr::eq(self.launcher, program.launcher) || program.exchanges != self.pending {
+        if !core::ptr::eq(self.dev, program.launcher.dev)
+            || !self.pending.starts_with(&program.exchanges)
+        {
             return Err(limit(
-                "the program does not contain the exchanges reserved from this link, each once \
-                 and in order"
+                "the exchanges of the program are not the next of those reserved from this link, \
+                 each once and in order"
                     .to_owned(),
             ));
         }
-        let launcher = self.launcher;
-        let result = launcher.run_program(program, || self.carry_all());
+        let result = program
+            .launcher
+            .run_program(program, || self.carry_all(&program.exchanges));
         self.failed = result.is_err();
-        self.pending.clear();
+        self.pending.drain(..program.exchanges.len());
         result
     }
 
-    /// Carries the vectors of every pending exchange.
-    fn carry_all(&mut self) -> Result<()> {
+    /// Carries the vectors of `exchanges`.
+    fn carry_all(&mut self, exchanges: &[Exchange]) -> Result<()> {
         let options = DmaOptions::new()
             .on_sq(TRANSFER_QUEUE)
             .with_timeout(self.timeout);
-        for exchange in &self.pending {
+        for exchange in exchanges {
             let buffers = self
                 .buffers
                 .iter_mut()
                 .find(|buffers| buffers.length == exchange.length)
                 .expect("the reservation allocated the buffers of its length");
             carry(
-                self.launcher.dev,
+                self.dev,
                 &self.peer,
                 exchange,
                 buffers,

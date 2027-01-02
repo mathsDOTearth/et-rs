@@ -463,7 +463,7 @@ impl<'l, 'a, Tr: Transport> Case<'l, 'a, Tr> {
     fn divided_program(
         &self,
         half: u32,
-        link: &mut ExchangeLink<'l, 'a, Tr>,
+        link: &mut ExchangeLink<'a, Tr>,
     ) -> Result<DecodeProgram<'l, 'a, Tr>> {
         let mut program = self.launcher.program();
         for (product, output) in self.outputs.iter().enumerate() {
