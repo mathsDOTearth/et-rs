@@ -110,13 +110,32 @@ layers, and `Device::open` already takes the index of a card.
       per KiB; the transfers themselves take about 91 us for 8 KiB. A kernel
       that divides the payload among its Minions is expected to need 95 to
       125 us.
-- [ ] `et-llm`: a matrix-vector product divided between two cards (operator
-      EXCHANGE_SUM, `ExchangeLink`, example `divided_matvec`), to be measured on
-      aifoundry1. No flag is used: a message buffer holds a value that
-      arithmetic never returns until the message is written, so that the data
-      show whether it is complete. An exchange then needs one read and one
-      write, without an assumption about the order of transfers; 65 to 80 us
-      are estimated for 8 KiB.
+- [x] `et-llm`: a matrix-vector product divided between two cards by columns
+      (operator EXCHANGE_SUM, `ExchangeLink`, example `divided_matvec`),
+      verified on aifoundry1 (2027-01-02, fcadac4). The message buffers hold
+      a value that no sum has until they are written, so that no flag is
+      needed and an exchange takes one read and one write. The sums agree
+      with those of the undivided product to within 2.7e-7. Time per product
+      on 32 shires, in us (median of 21 launches of 32 products):
+
+      | Format | Rows | Columns | One card | Half | Divided | Exchange | One card / divided |
+      |---|---:|---:|---:|---:|---:|---:|---:|
+      | Q8_0 | 1024 | 1024 | 42.6 | 33.9 | 70.9 | 37.0 | 0.60 |
+      | Q8_0 | 2048 | 2048 | 90.9 | 57.6 | 125.1 | 67.6 | 0.73 |
+      | Q8_0 | 2048 | 8192 | 268.2 | 150.2 | 207.5 | 57.3 | 1.29 |
+      | Q4_K | 2048 | 2048 | 59.1 | 39.3 | 128.2 | 88.9 | 0.46 |
+      | Q4_K | 2048 | 4096 | 94.3 | 58.9 | 119.8 | 60.9 | 0.79 |
+      | Q4_K | 2048 | 8192 | 166.5 | 99.1 | 153.5 | 54.4 | 1.08 |
+      | Q4_K | 2048 | 16384 | 308.2 | 166.6 | 235.0 | 68.4 | 1.31 |
+
+      An exchange of 2048 values takes 54 to 68 us, with one value of 89 us
+      whose cause is not known; with the host in place of the second card it
+      takes 54 to 63 us. The division saves time where one card needs more
+      than about 150 us, so that one exchange must serve several products.
+- [ ] Optional: messages written by the host directly into the DRAM of the
+      other card through BAR0 (`resource0_wc` in sysfs), in place of a DMA
+      command of about 30 us. Requires access rights to that file and a test
+      of the coherence of such writes with the caches of the card.
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
       through the host proves to matter. The driver and the firmware define
       the commands, but the driver admits them only between cards for which
