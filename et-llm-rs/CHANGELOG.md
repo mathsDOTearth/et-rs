@@ -8,6 +8,23 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 
 ## [Unreleased]
 
+The layout of packed weight matrices on the device has changed, so that the host
+crate and the kernel image must both be of this version.
+
+### Changed
+
+- The row groups of packed weight matrices in every format begin an odd number of
+  64-byte lines apart (`row_group_stride`), so that those read in step are spread
+  over the channels and banks of the DRAM. Results are identical. On aifoundry3
+  (32 shires) Qwen4-35B-A3B Q4_K_M needs 3.2 % fewer cycles per token, and its
+  weights 0.6 % more memory. The environment variable `ET_LLM_ROW_SPREAD`
+  (`none`, `line`, `bank`, `both`) at the build of both selects another distance
+  for measurements.
+- `q8_0_matrix_bytes`, `q4_k_matrix_bytes` and `q6_k_matrix_bytes` return the
+  size of a matrix in the device layout, with this padding. The size of the
+  tensor in the GGUF file is given by the new `q8_0_tensor_bytes`,
+  `q4_k_tensor_bytes` and `q6_k_tensor_bytes`.
+
 ## [0.13.0] - 2027-01-01
 
 Version 0.13.0, requiring the SDK crates at 0.7.1: the evaluation of a prompt

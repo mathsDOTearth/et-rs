@@ -2828,7 +2828,7 @@ pub const fn delta_rule_workspace_bytes(n_shires: u32, head_length: u32) -> u64 
 /// `ET_LLM_ROW_SPREAD` of the build, which must be the same for the host and
 /// the kernel, selects another rule for measurements.
 const ROW_GROUP_STRIDE_LINES: (u64, u64) = match option_env!("ET_LLM_ROW_SPREAD") {
-    None => (17, 32),
+    None => (1, 2),
     Some(rule) => match rule.as_bytes() {
         b"none" => (0, 1),
         b"line" => (1, 2),
@@ -2839,12 +2839,16 @@ const ROW_GROUP_STRIDE_LINES: (u64, u64) = match option_env!("ET_LLM_ROW_SPREAD"
 };
 
 /// Bytes from one row group of a packed matrix to the next, for row groups of
-/// `bytes` bytes: the least number of lines, no smaller than `bytes`, that is
-/// congruent to 17 modulo 32. Address bits 6 to 9 select the DRAM channel
-/// and bits 10 to 12 the bank, so that row groups which begin 17 lines apart,
-/// modulo 32, and are read in step are spread over the channels and the banks;
-/// at multiples of 8 KB they would begin in one bank of one channel. The
-/// padding is never read. Saturates at the greatest multiple of 64.
+/// `bytes` bytes: the least odd number of lines that is no smaller than
+/// `bytes`. Address bits 6 to 9 select the DRAM channel and bits 10 to 12 the
+/// bank, so that of any 128 consecutive row groups no two begin in the same
+/// bank of the same channel; at multiples of 8 KB all of them would. The
+/// padding, at most one line beyond the last one in use, is never read.
+/// Saturates at the greatest multiple of 64.
+///
+/// Padding to 17 lines modulo 32, which also changes the bank from each row
+/// group to the next, needed 0.4 % fewer cycles per token of Qwen 4 on the
+/// ET-SoC-1, but 7.6 % more memory for the weights in place of 0.6 %.
 pub const fn row_group_stride(bytes: u64) -> u64 {
     let (residue, modulus) = ROW_GROUP_STRIDE_LINES;
     let lines = bytes.div_ceil(64);
