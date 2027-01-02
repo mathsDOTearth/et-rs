@@ -69,6 +69,14 @@ name = "attention_timing"
 path = "examples/attention_timing.rs"
 required-features = ["host"]
 
+# Matrix-vector products divided between two cards, whose partial sums the host
+# exchanges while a program runs on each. Run with the `decode-rs` image of
+# et-llm-k-rs.
+[[example]]
+name = "divided_matvec"
+path = "examples/divided_matvec.rs"
+required-features = ["host"]
+
 # Not all features: `emu` needs the SDK.
 [package.metadata.docs.rs]
 features = ["host"]

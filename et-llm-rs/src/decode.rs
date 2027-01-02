@@ -68,6 +68,12 @@
 //! STREAM_SUM forms the gated mean ([`DecodeLauncher::stream_norm`],
 //! [`DecodeLauncher::scaled_silu`], [`DecodeLauncher::stream_sum`]).
 //!
+//! # Products divided between two cards
+//!
+//! Each card may compute a product with half of the columns of its matrix.
+//! EXCHANGE_SUM adds the partial sum of the other card, which the host carries
+//! while the program runs ([`DecodeProgram::exchange_sum`], [`ExchangeLink`]).
+//!
 //! # Injection of an n-gram embedding
 //!
 //! An embedding of the latest tokens, which the host looks up, may be added
@@ -152,18 +158,18 @@ use crate::abi::{
     DECODE_CACHE_F16, DECODE_CACHE_F32, DECODE_GATE_SIGMOID, DECODE_GATE_SILU,
     DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_ATTENTION_BATCH, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT, DECODE_OPERATOR_CONVERT_F16,
-    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
-    DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
-    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
-    DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
-    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
-    DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs,
-    EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS, MATVEC_AWAITS_LINE_FLAGS,
-    MATVEC_COMBINE_FAN_IN, MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS, MATVEC_SLOT_BYTES,
-    MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
+    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_EXCHANGE_SUM,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC,
+    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
+    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
+    DECODE_OPERATOR_SWIGLU, DECODE_ROPE_HALVES, DECODE_ROPE_INTERLEAVED, DecodeAttentionArgs,
+    DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, IndexAppendArgs, MATMUL_MAX_TOKENS,
+    MATVEC_AWAITS_LINE_FLAGS, MATVEC_COMBINE_FAN_IN, MATVEC_JOINS_NEXT, MATVEC_RAISES_LINE_FLAGS,
+    MATVEC_SLOT_BYTES, MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, PROGRAM_MAX_PHASES,
     PROGRAM_PHASE_BYTES, PROGRAM_RECORD_BYTES, PROGRAM_TABLE_OFFSET, ProgramArgs, Q4_K_BLOCK_BYTES,
     Q4_K_BLOCK_COLUMNS, Q4_K_FACTOR_EXPONENT_BIAS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_COLUMNS,
     Q6_K_FACTOR_EXPONENT_BIAS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_COLUMNS, Q8_0_SCALE_EXPONENT_BIAS,
@@ -186,9 +192,11 @@ use crate::abi::{
 use crate::attention::next_launch_epoch;
 
 mod batch;
+mod exchange;
 
 use batch::BatchArgs;
 pub use batch::BatchOperator;
+pub use exchange::{Exchange, ExchangeLink, ExchangePeer, exchange_sum_args};
 
 // ---------------------------------------------------------------------------
 // f16
@@ -4537,6 +4545,8 @@ pub enum DecodeOperator {
     RoutedMatmul,
     /// [`DECODE_OPERATOR_ATTENTION_BATCH`].
     AttentionBatch,
+    /// [`DECODE_OPERATOR_EXCHANGE_SUM`].
+    ExchangeSum,
 }
 
 impl DecodeOperator {
@@ -4572,6 +4582,7 @@ impl DecodeOperator {
         DecodeOperator::Matmul,
         DecodeOperator::RoutedMatmul,
         DecodeOperator::AttentionBatch,
+        DecodeOperator::ExchangeSum,
     ];
 
     /// The `DECODE_OPERATOR_*` code of the operator.
@@ -4607,6 +4618,7 @@ impl DecodeOperator {
             DecodeOperator::Matmul => DECODE_OPERATOR_MATMUL,
             DecodeOperator::RoutedMatmul => DECODE_OPERATOR_ROUTED_MATMUL,
             DecodeOperator::AttentionBatch => DECODE_OPERATOR_ATTENTION_BATCH,
+            DecodeOperator::ExchangeSum => DECODE_OPERATOR_EXCHANGE_SUM,
         }
     }
 
@@ -4643,6 +4655,7 @@ impl DecodeOperator {
             DecodeOperator::Matmul => "MATMUL",
             DecodeOperator::RoutedMatmul => "ROUTED_MATMUL",
             DecodeOperator::AttentionBatch => "ATTENTION_BATCH",
+            DecodeOperator::ExchangeSum => "EXCHANGE_SUM",
         }
     }
 
@@ -5092,8 +5105,30 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
     }
 
     fn launch_bytes(&self, operator: DecodeOperator, args: Vec<u8>) -> Result<LaunchResult> {
+        self.launch_bytes_with(operator, args, || Ok(()))
+    }
+
+    /// Launches the kernel, runs `during` while it executes, and waits for its
+    /// completion, whatever the result of `during`.
+    fn launch_bytes_with(
+        &self,
+        operator: DecodeOperator,
+        args: Vec<u8>,
+        during: impl FnOnce() -> Result<()>,
+    ) -> Result<LaunchResult> {
         let options = LaunchOptions::new((1_u64 << self.n_shires) - 1).with_args(args);
-        let result = self.dev.launch(self.kernel, &options)?;
+        let pending = self.dev.launch_async(self.kernel, &options)?;
+        let accompanied = during();
+        let completed = self.dev.wait_launch(pending);
+        let result = match (accompanied, completed) {
+            (Ok(()), completed) => completed?,
+            (Err(error), Ok(_)) => return Err(error),
+            (Err(error), Err(launch_error)) => {
+                return Err(Error::Protocol(format!(
+                    "{error}; the launch then failed: {launch_error}"
+                )));
+            }
+        };
         let mut profile = self.profile.get();
         profile.record(operator, result.timing.execute_dur);
         self.profile.set(profile);
@@ -5238,11 +5273,17 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
             operators: Vec::new(),
             matrices: Vec::new(),
             last_products: Vec::new(),
+            exchanges: Vec::new(),
         }
     }
 
-    /// Launches `program`, which must be one of this launcher's.
-    fn run_program(&self, program: &DecodeProgram<'_, 'a, Tr>) -> Result<LaunchResult> {
+    /// Launches `program`, which must be one of this launcher's, and runs
+    /// `during` while it executes.
+    fn run_program(
+        &self,
+        program: &DecodeProgram<'_, 'a, Tr>,
+        during: impl FnOnce() -> Result<()>,
+    ) -> Result<LaunchResult> {
         if program.phases.is_empty() {
             return Err(limit("a program without phases".to_owned()));
         }
@@ -5261,9 +5302,10 @@ impl<'a, Tr: Transport> DecodeLauncher<'a, Tr> {
                 0
             },
         };
-        let result = self.launch_bytes(
+        let result = self.launch_bytes_with(
             DecodeOperator::Program,
             program_args(&header, &program.phases),
+            during,
         )?;
         if phase_profile {
             self.phase_profile_phases
@@ -6051,6 +6093,8 @@ pub struct DecodeProgram<'l, 'a, Tr: Transport> {
     /// The products at the end of the program that no barrier separates; empty
     /// unless the last phase is a matrix-vector product.
     last_products: Vec<ProgramProduct>,
+    /// The exchanges with another card, in the order of their phases.
+    exchanges: Vec<Exchange>,
 }
 
 impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
@@ -6081,6 +6125,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.operators.clear();
         self.matrices.clear();
         self.last_products.clear();
+        self.exchanges.clear();
     }
 
     /// Moves the phases of `other`, a program of the same launcher, to the end
@@ -6104,6 +6149,7 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
         self.phases.append(&mut other.phases);
         self.operators.append(&mut other.operators);
         self.matrices.append(&mut other.matrices);
+        self.exchanges.append(&mut other.exchanges);
         if !other_is_empty {
             self.last_products = core::mem::take(&mut other.last_products);
         }
@@ -6114,10 +6160,17 @@ impl<'l, 'a, Tr: Transport> DecodeProgram<'l, 'a, Tr> {
     ///
     /// # Errors
     /// [`Error::Limit`] when the program has no phases or the launcher has
-    /// more than [`BARRIER_MAX_SHIRES`] shires; launch and transport errors,
-    /// including the failure of a phase and a barrier timeout.
+    /// more than [`BARRIER_MAX_SHIRES`] shires, or when it exchanges vectors
+    /// with another card, which requires [`ExchangeLink::run`]; launch and
+    /// transport errors, including the failure of a phase and a barrier
+    /// timeout.
     pub fn run(&self) -> Result<LaunchResult> {
-        self.launcher.run_program(self)
+        if !self.exchanges.is_empty() {
+            return Err(limit(
+                "a program with exchanges is run by its ExchangeLink".to_owned(),
+            ));
+        }
+        self.launcher.run_program(self, || Ok(()))
     }
 
     /// Appends `args` as the next phase, of matrix `matrix` if a

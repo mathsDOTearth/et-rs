@@ -11,6 +11,18 @@ version of the ET-SoC-1 SDK crates (`et-abi`, `et-rs`, `et-k-rs`).
 The layout of packed weight matrices on the device has changed, so that the host
 crate and the kernel image must both be of this version.
 
+### Added
+
+- Matrix-vector products divided between two cards within one launch. Each card
+  computes the product with half of the columns, and the new operator
+  `DECODE_OPERATOR_EXCHANGE_SUM` (`DecodeProgram::exchange_sum`) adds the partial
+  sum of the other card, which the host carries while the kernels run
+  (`ExchangeLink`, `ExchangePeer`). A program with exchanges is run by
+  `ExchangeLink::run`.
+- The example `divided_matvec`, which verifies the divided products on two cards,
+  or on one with the host in place of the other, and measures the cost of an
+  exchange and the size of matrix from which the division saves time.
+
 ### Changed
 
 - The row groups of packed weight matrices in every format begin an odd number of

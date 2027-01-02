@@ -68,6 +68,7 @@ mod attention;
 mod barrier;
 mod delta_net;
 mod elementwise;
+mod exchange;
 mod indexer;
 mod isa;
 mod kquant;
@@ -91,19 +92,19 @@ use et_llm::abi::{
     AttentionBatchArgs, BarrierProbeArgs, BlockScoresArgs, BlockSelectArgs, ConvertF16Args,
     DECODE_OPERATOR_ATTENTION, DECODE_OPERATOR_ATTENTION_BATCH, DECODE_OPERATOR_BARRIER_PROBE,
     DECODE_OPERATOR_BLOCK_SCORES, DECODE_OPERATOR_BLOCK_SELECT, DECODE_OPERATOR_CONVERT_F16,
-    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_GATE,
-    DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL, DECODE_OPERATOR_MATVEC_F16,
-    DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K, DECODE_OPERATOR_MATVEC_Q8_0,
-    DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT, DECODE_OPERATOR_PROGRAM,
-    DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND, DECODE_OPERATOR_ROUTE,
-    DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC, DECODE_OPERATOR_SCALED_SILU,
-    DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION, DECODE_OPERATOR_STREAM_NORM,
-    DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM, DECODE_OPERATOR_SWIGLU,
-    DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs, GateArgs, IndexAppendArgs,
-    MatmulArgs, MatvecArgs, NgramGateArgs, NgramInjectArgs, ProgramArgs, RmsNormArgs,
-    RopeAppendArgs, RouteArgs, RoutedMatmulArgs, RoutedMatvecArgs, ScaledSiluArgs,
-    ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs, StreamProbeArgs, StreamSumArgs,
-    SwigluArgs,
+    DECODE_OPERATOR_DELTA_RULE, DECODE_OPERATOR_EVICT, DECODE_OPERATOR_EXCHANGE_SUM,
+    DECODE_OPERATOR_GATE, DECODE_OPERATOR_INDEX_APPEND, DECODE_OPERATOR_MATMUL,
+    DECODE_OPERATOR_MATVEC_F16, DECODE_OPERATOR_MATVEC_Q4_K, DECODE_OPERATOR_MATVEC_Q6_K,
+    DECODE_OPERATOR_MATVEC_Q8_0, DECODE_OPERATOR_NGRAM_GATE, DECODE_OPERATOR_NGRAM_INJECT,
+    DECODE_OPERATOR_PROGRAM, DECODE_OPERATOR_RMS_NORM, DECODE_OPERATOR_ROPE_APPEND,
+    DECODE_OPERATOR_ROUTE, DECODE_OPERATOR_ROUTED_MATMUL, DECODE_OPERATOR_ROUTED_MATVEC,
+    DECODE_OPERATOR_SCALED_SILU, DECODE_OPERATOR_SCALED_SWIGLU, DECODE_OPERATOR_SHORT_CONVOLUTION,
+    DECODE_OPERATOR_STREAM_NORM, DECODE_OPERATOR_STREAM_PROBE, DECODE_OPERATOR_STREAM_SUM,
+    DECODE_OPERATOR_SWIGLU, DecodeAttentionArgs, DecodeHeader, DeltaRuleArgs, EvictArgs,
+    ExchangeSumArgs, GateArgs, IndexAppendArgs, MatmulArgs, MatvecArgs, NgramGateArgs,
+    NgramInjectArgs, ProgramArgs, RmsNormArgs, RopeAppendArgs, RouteArgs, RoutedMatmulArgs,
+    RoutedMatvecArgs, ScaledSiluArgs, ScaledSwigluArgs, ShortConvolutionArgs, StreamNormArgs,
+    StreamProbeArgs, StreamSumArgs, SwigluArgs,
 };
 
 kernel_entry!();
@@ -124,6 +125,9 @@ pub const STATUS_COMBINE_TIMEOUT: i64 = -3;
 /// Return code when a worker waited too long at a device-wide barrier
 /// (`DECODE_OPERATOR_PROGRAM`, `DECODE_OPERATOR_BARRIER_PROBE`).
 pub const STATUS_BARRIER_TIMEOUT: i64 = -4;
+/// Return code when the host did not deliver the vector of the other card in
+/// time (`DECODE_OPERATOR_EXCHANGE_SUM`).
+pub const STATUS_EXCHANGE_TIMEOUT: i64 = -5;
 
 /// Bytes of one cache line: sixteen f32.
 pub const LINE: usize = CACHE_LINE;
@@ -323,6 +327,9 @@ pub unsafe fn run_operator(operator: u32, pointer: *const u8, worker: Worker) ->
         }
         DECODE_OPERATOR_ATTENTION_BATCH => {
             attention::attention_batch(unsafe { AttentionBatchArgs::from_ptr(pointer) }, worker)
+        }
+        DECODE_OPERATOR_EXCHANGE_SUM => {
+            exchange::exchange_sum(unsafe { ExchangeSumArgs::from_ptr(pointer) }, worker)
         }
         _ => STATUS_UNKNOWN_OPERATOR,
     }

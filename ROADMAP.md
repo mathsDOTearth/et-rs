@@ -110,9 +110,13 @@ layers, and `Device::open` already takes the index of a card.
       per KiB; the transfers themselves take about 91 us for 8 KiB. A kernel
       that divides the payload among its Minions is expected to need 95 to
       125 us.
-- [ ] Payload and flag written by one command of two elements, which would save
-      about 30 us per message. It requires that the device completes the
-      elements in order.
+- [ ] `et-llm`: a matrix-vector product divided between two cards (operator
+      EXCHANGE_SUM, `ExchangeLink`, example `divided_matvec`), to be measured on
+      aifoundry1. No flag is used: a message buffer holds a value that
+      arithmetic never returns until the message is written, so that the data
+      show whether it is complete. An exchange then needs one read and one
+      write, without an assumption about the order of transfers; 65 to 80 us
+      are estimated for 8 KiB.
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
       through the host proves to matter. The driver and the firmware define
       the commands, but the driver admits them only between cards for which

@@ -157,6 +157,15 @@ EVICT launches:
 cargo run --release -p et-llm-rs --example barrier_probe -- $L/decode-rs [n_shires]
 ```
 
+`examples/divided_matvec.rs` divides matrix-vector products between two cards,
+whose partial sums the host exchanges while a program runs on each, or between
+one card and the host. It verifies the sums and reports the cost of an exchange
+and the time against that of the undivided product:
+
+```bash
+cargo run --release -p et-llm-rs --example divided_matvec -- $L/decode-rs [first index] [second index]
+```
+
 `examples/attention_timing.rs` repeats an attention over 4000 positions, with
 several prefetch configurations and idle times between launches, and reports,
 for launches that take far longer than the others, how long each stage of the

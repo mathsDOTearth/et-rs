@@ -206,6 +206,13 @@
 //! expert rather than by token, so that the weights of an expert are read
 //! once for all the tokens that use it.
 //!
+//! # Products divided between two cards
+//!
+//! Each of two cards holds half of the columns of a matrix and computes a
+//! partial sum of the product. [`DECODE_OPERATOR_EXCHANGE_SUM`] adds the
+//! partial sum of the other card, which the host transfers while the kernels
+//! run ([`ExchangeSumArgs`]).
+//!
 //! # Coherence
 //!
 //! The ET-SoC-1 caches are not coherent. Every operator invalidates the
@@ -312,8 +319,11 @@ pub const DECODE_OPERATOR_ROUTED_MATMUL: u32 = 28;
 /// Attention of a batch of consecutive tokens over the key/value cache, each
 /// token over the positions up to its own ([`AttentionBatchArgs`]).
 pub const DECODE_OPERATOR_ATTENTION_BATCH: u32 = 29;
+/// Sum of a vector and its counterpart on another card, which the host
+/// carries between the cards during the launch ([`ExchangeSumArgs`]).
+pub const DECODE_OPERATOR_EXCHANGE_SUM: u32 = 30;
 /// Number of operator codes; every code is below it.
-pub const DECODE_OPERATORS: u32 = 30;
+pub const DECODE_OPERATORS: u32 = 31;
 
 /// [`GateArgs::activation`]: `silu(x) = x / (1 + e^-x)`.
 pub const DECODE_GATE_SILU: u32 = 0;
@@ -2563,6 +2573,78 @@ pub const fn barrier_probe_partner(shire: u32, minion: u32, n_shires: u32, barri
     }
 }
 
+/// Word that marks an element of an exchanged vector as not yet written. As an
+/// f32 it is a NaN with every bit set, which no arithmetic instruction returns:
+/// these return the canonical NaN, `0x7FC0_0000`.
+pub const EXCHANGE_ABSENT: u32 = u32::MAX;
+/// Message buffers of each direction, used in rotation: exchange `k` occupies
+/// buffer `k % EXCHANGE_SLOTS` (see [`ExchangeSumArgs`]).
+pub const EXCHANGE_SLOTS: u32 = 4;
+
+/// Arguments of [`DECODE_OPERATOR_EXCHANGE_SUM`]:
+///
+/// ```text
+/// output[i] = partial[i] + incoming[i]
+/// ```
+///
+/// where `incoming` is the `partial` of the other card. Since the addition
+/// commutes, both cards obtain the same bits.
+///
+/// # Protocol
+///
+/// The host reads `partial` of each card by DMA, repeatedly, until it holds no
+/// word equal to [`EXCHANGE_ABSENT`], and then writes it to `incoming` of the
+/// other card. A worker polls each of its lines of `incoming` in memory until
+/// it, too, holds no such word. Neither direction has a flag: the data show
+/// for themselves that they are complete, whatever the order in which a DMA
+/// transfers them, and an exchange takes one transfer from each card and one
+/// to it. The preceding operator writes `partial` in place.
+///
+/// Every message buffer must therefore be absent in full before it is used
+/// again. During exchange `k` the workers reset
+///
+/// - `incoming`, each line after its use. The other card writes the buffer
+///   again in exchange `k + EXCHANGE_SLOTS`, which follows its receipt of
+///   message `k + 1` of this card, and so the end of this operator here.
+/// - `spent`, the `partial` of exchange `k - 2`. The host has read it, since
+///   message `k - 1` of the other card, already consumed, followed the receipt
+///   of message `k - 2` there. The host polls the buffer again for exchange
+///   `k + 2`, after it has received message `k + 1`, which this card writes
+///   after the end of exchange `k`.
+///
+/// Line `l` of the sum, and line `l` of `spent`, is assigned to Minion
+/// `(l / n_shires) % 32` of shire `l % n_shires`. A worker abandons the
+/// launch if a line does not arrive within half of the limit of a barrier, so
+/// that the barrier after the operator does not expire first.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeSumArgs {
+    /// [`DECODE_OPERATOR_EXCHANGE_SUM`].
+    pub operator: u32,
+    /// Participating shires.
+    pub n_shires: u32,
+    /// Device address of the vector of this card, `length` f32, which the host
+    /// sends to the other card.
+    pub partial: u64,
+    /// Device address at which the host writes the vector of the other card,
+    /// `length` f32.
+    pub incoming: u64,
+    /// Device address of the sum, `length` f32; disjoint from the messages.
+    pub output: u64,
+    /// Device address of the vector sent two exchanges earlier, reset to
+    /// [`EXCHANGE_ABSENT`]; zero for none.
+    pub spent: u64,
+    /// Elements of the sum; a nonzero multiple of [`DECODE_BLOCK`].
+    pub length: u32,
+    /// Elements of `spent`; a multiple of [`DECODE_BLOCK`], zero only if
+    /// `spent` is zero.
+    pub spent_length: u32,
+}
+
+// SAFETY: repr(C), two u32, four u64 and two u32 fields, no padding.
+unsafe impl DeviceArgs for ExchangeSumArgs {}
+const _: () = assert!(core::mem::size_of::<ExchangeSumArgs>() == 48);
+
 /// Arguments of [`DECODE_OPERATOR_PROGRAM`]: the header of a program, a
 /// sequence of `phases` operators run in one launch.
 ///
@@ -2683,6 +2765,7 @@ const _: () = assert!(core::mem::size_of::<BlockSelectArgs>() <= PROGRAM_PHASE_B
 const _: () = assert!(core::mem::size_of::<MatmulArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<RoutedMatmulArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<AttentionBatchArgs>() <= PROGRAM_PHASE_BYTES);
+const _: () = assert!(core::mem::size_of::<ExchangeSumArgs>() <= PROGRAM_PHASE_BYTES);
 const _: () = assert!(core::mem::size_of::<ProgramArgs>() <= PROGRAM_TABLE_OFFSET);
 
 /// Bytes of the arguments of a program of `phases` phases.
@@ -2724,6 +2807,7 @@ pub const fn program_phase_allowed(operator: u32) -> bool {
             | DECODE_OPERATOR_MATMUL
             | DECODE_OPERATOR_ROUTED_MATMUL
             | DECODE_OPERATOR_ATTENTION_BATCH
+            | DECODE_OPERATOR_EXCHANGE_SUM
     )
 }
 
@@ -3716,7 +3800,7 @@ mod tests {
             allowed,
             [
                 0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         assert_eq!(
