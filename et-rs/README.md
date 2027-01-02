@@ -340,6 +340,7 @@ first argument; run one without arguments for its usage line.
 | `reset_device` | none | Full reset of a device whose transfers no longer complete, followed by a verified transfer. |
 | `device_info` | none | Prints every field of `Device::properties()` for each card present. |
 | `multi_card` | `reduce-rs` | Two or more cards in one process: separate memories, simultaneous launches, and the cost of a handover between cards through the host. |
+| `card_exchange` | `channel-bench-rs` | Latency of messages between kernels running on two cards, carried by the host, or answered by it if there is one card; P2P DMA admitted by the driver. |
 
 ## Architecture
 

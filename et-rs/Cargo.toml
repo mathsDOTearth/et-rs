@@ -67,6 +67,12 @@ path = "examples/device_info.rs"
 name = "multi_card"
 path = "examples/multi_card.rs"
 
+# Exchange of data between two cards, through the host, while a kernel runs on
+# each.
+[[example]]
+name = "card_exchange"
+path = "examples/card_exchange.rs"
+
 # Single-precision GEMM end-to-end demonstration.
 [[example]]
 name = "sgemm"

@@ -101,6 +101,10 @@ layers, and `Device::open` already takes the index of a card.
       residual in place of a token and leaves one in place of the logits. The
       kernels are unchanged. et-llama divides a model with it (milestone 10 of
       its roadmap).
+- [ ] The `card_exchange` example: the latency of messages between kernels that
+      run on two cards, carried by the host, and the cards between which the
+      driver admits P2P DMA. To be measured on aifoundry1. It decides whether
+      dividing each product between two cards can accelerate one conversation.
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
       through the host proves to matter. The driver and the firmware define
       the commands, but the driver admits them only between cards for which

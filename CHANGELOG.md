@@ -9,6 +9,13 @@ are recorded in [`et-llm-rs/CHANGELOG.md`](et-llm-rs/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`et-rs`**: the `card_exchange` example measures the latency of messages
+  exchanged between two cards whilst a kernel runs on each, with the host
+  carrying flag and payload by DMA, and reports the cards between which the
+  driver admits P2P DMA. With one card the host answers the messages.
+
 ## [0.7.1] - 2026-12-29
 
 Corrections of errors, timeouts and early termination, verified on aifoundry3
