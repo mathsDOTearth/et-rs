@@ -101,15 +101,24 @@ layers, and `Device::open` already takes the index of a card.
       residual in place of a token and leaves one in place of the logits. The
       kernels are unchanged. et-llama divides a model with it (milestone 10 of
       its roadmap).
-- [ ] The `card_exchange` example: the latency of messages between kernels that
-      run on two cards, carried by the host, and the cards between which the
-      driver admits P2P DMA. To be measured on aifoundry1. It decides whether
-      dividing each product between two cards can accelerate one conversation.
+- [x] The `card_exchange` example: the latency of messages between kernels that
+      run on two cards, carried by the host (aifoundry1, 2027-01-02, 2fe117a).
+      A flag alone takes 61 us, and 1 KiB 91 us if flag and payload are read
+      together. Each transfer takes about 30 us up to 32 KiB, and 44 to 48 us
+      for 128 KiB. Messages of 8 KiB and more take longer (210 us for 8 KiB)
+      because a single Minion writes and verifies the payload, at about 15 us
+      per KiB; the transfers themselves take about 91 us for 8 KiB. A kernel
+      that divides the payload among its Minions is expected to need 95 to
+      125 us.
+- [ ] Payload and flag written by one command of two elements, which would save
+      about 30 us per message. It requires that the device completes the
+      elements in order.
 - [ ] Transfers from card to card without the host (P2P DMA), if the handover
       through the host proves to matter. The driver and the firmware define
       the commands, but the driver admits them only between cards for which
       the kernel of Linux accepts the PCIe path. On aifoundry1 each card has
-      its own root port of the processor, for which acceptance is doubtful.
+      its own root port of the processor, and the driver admits neither card
+      (2027-01-02), so that the host has to carry the data there.
 
 The emulator provides one device per process, so that work on two cards can be
 verified only on hardware.
